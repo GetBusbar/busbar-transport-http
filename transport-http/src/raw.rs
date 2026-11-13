@@ -18,6 +18,17 @@ pub(crate) struct Head<'a> {
     http10: bool,
 }
 
+/// Where a parsed [`Head`]'s parts lie in the bytes it was read from, so the same head is read
+/// back from the same bytes without parsing (and validating) it a second time
+/// ([`Head::from_spans`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Spans {
+    method: usize,
+    path: Option<(usize, usize)>,
+    block: usize,
+    http10: bool,
+}
+
 /// How a request's body is framed, as its head declares it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BodyFraming {
@@ -27,12 +38,37 @@ pub(crate) enum BodyFraming {
     Chunked,
 }
 
-/// The non-empty lines of `block`, each without its CR.
-fn lines(block: &[u8]) -> impl Iterator<Item = &[u8]> {
-    block
-        .split(|b| *b == b'\n')
-        .map(|l| l.strip_suffix(b"\r").unwrap_or(l))
-        .filter(|l| !l.is_empty())
+/// The non-empty lines of `block`, each without its CR: the line feeds are found with `memchr`,
+/// never a byte at a time.
+fn lines(block: &[u8]) -> Lines<'_> {
+    Lines(Some(block))
+}
+
+/// [`lines`]: what is left of the block, `None` once its last line is read.
+struct Lines<'a>(Option<&'a [u8]>);
+
+impl<'a> Iterator for Lines<'a> {
+    type Item = &'a [u8];
+
+    fn next(&mut self) -> Option<&'a [u8]> {
+        loop {
+            let rest = self.0?;
+            let line = match memchr::memchr(b'\n', rest) {
+                Some(at) => {
+                    self.0 = Some(&rest[at + 1..]);
+                    &rest[..at]
+                }
+                None => {
+                    self.0 = None;
+                    rest
+                }
+            };
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            if !line.is_empty() {
+                return Some(line);
+            }
+        }
+    }
 }
 
 /// A field line's name and its value without the optional whitespace (SP, HTAB) around it (RFC
@@ -67,7 +103,9 @@ impl<'a> Head<'a> {
         let first = std::str::from_utf8(all.next().ok_or(UNPARSABLE)?).map_err(|_| UNPARSABLE)?;
 
         for line in all {
-            let (name, _) = split_field(line).ok_or(UNPARSABLE)?;
+            // The name alone is checked here: `split_field`'s name, without trimming a value.
+            let colon = memchr::memchr(b':', line).ok_or(UNPARSABLE)?;
+            let name = &line[..colon];
             let name = std::str::from_utf8(name).map_err(|_| UNPARSABLE)?;
 
             if name != name.trim() {
@@ -96,28 +134,55 @@ impl<'a> Head<'a> {
         })
     }
 
+    /// Where this head's parts lie in `bytes`, the bytes it was parsed from.
+    pub(crate) fn spans(&self, bytes: &[u8]) -> Spans {
+        let at = |part: &[u8]| part.as_ptr() as usize - bytes.as_ptr() as usize;
+        Spans {
+            method: self.method.len(),
+            path: self
+                .path
+                .map(|p| (at(p.as_bytes()), at(p.as_bytes()) + p.len())),
+            block: self.block.len(),
+            http10: self.http10,
+        }
+    }
+
+    /// The head [`Head::parse`] read from `bytes`, where [`Head::spans`] says its parts lie: read
+    /// back in place, not parsed again. `None` when `bytes` are not the bytes it was parsed from
+    /// (a part no longer text where it was).
+    pub(crate) fn from_spans(bytes: &'a [u8], spans: Spans) -> Option<Self> {
+        let text = |r: std::ops::Range<usize>| std::str::from_utf8(bytes.get(r)?).ok();
+        Some(Self {
+            method: text(0..spans.method)?,
+            path: match spans.path {
+                Some((from, to)) => Some(text(from..to)?),
+                None => None,
+            },
+            block: bytes.get(..spans.block)?,
+            http10: spans.http10,
+        })
+    }
+
     /// The header fields, name and value, in the order they appeared.
     pub(crate) fn fields(&self) -> impl Iterator<Item = (&'a [u8], &'a [u8])> {
         lines(self.block).skip(1).filter_map(split_field)
     }
 
-    /// Every member of the list field `name`, across every line carrying it, each trimmed of SP and HTAB only, as `split_field` does (`None`
-    /// for a member that is not text, which no coding or length matches).
+    /// Every member of one list field line's value, each trimmed of SP and HTAB only, as
+    /// `split_field` does (`None` for a member that is not text, which no coding or length
+    /// matches).
     ///
-    /// RFC 9110 5.3 makes this the definition of a repeated field: a sender may split a
-    /// comma-separated list across several lines, and the meaning is the one line those values
-    /// would have made. Reading only the first line reads a different field than the one that was
-    /// sent — and for the framing fields that is a body length: `Transfer-Encoding: chunked`
-    /// followed by `Transfer-Encoding: gzip` is the list `chunked, gzip`.
-    fn members(&self, name: &'static str) -> impl Iterator<Item = Option<&'a str>> {
-        self.fields()
-            .filter(move |(k, _)| k.eq_ignore_ascii_case(name.as_bytes()))
-            .flat_map(|(_, v)| v.split(|b| *b == b','))
-            .map(|m| {
-                std::str::from_utf8(m)
-                    .ok()
-                    .map(|m| m.trim_matches([' ', '\t']))
-            })
+    /// RFC 9110 5.3 makes a repeated field the one list its lines would have made: a sender may
+    /// split a comma-separated list across several lines. Reading only the first line reads a
+    /// different field than the one that was sent — and for the framing fields that is a body
+    /// length: `Transfer-Encoding: chunked` followed by `Transfer-Encoding: gzip` is the list
+    /// `chunked, gzip`. [`Head::framing`] reads every line of both framing fields, in ONE pass.
+    fn members(value: &'a [u8]) -> impl Iterator<Item = Option<&'a str>> {
+        value.split(|b| *b == b',').map(|m| {
+            std::str::from_utf8(m)
+                .ok()
+                .map(|m| m.trim_matches([' ', '\t']))
+        })
     }
 
     /// How the body is framed.  `chunked` ALONE is the coding this transport reads: it must be
@@ -126,11 +191,27 @@ impl<'a> Head<'a> {
     /// and any other coding in the list (`gzip, chunked`) is one this transport does not
     /// implement, so it is refused (RFC 9112 6.1), never dropped while its bytes go on unnamed;
     /// falling through to `Content-Length` would answer a question the sender did not ask.
+    ///
+    /// Both framing fields are read in one walk of the field lines: every `Transfer-Encoding`
+    /// member counted, and every `Content-Length` member held against the first.
     pub(crate) fn framing(&self) -> Result<BodyFraming, &'static str> {
         let (mut codings, mut chunked) = (0_usize, 0_usize);
-        for coding in self.members("transfer-encoding") {
-            codings += 1;
-            chunked += usize::from(coding.is_some_and(|c| c.eq_ignore_ascii_case("chunked")));
+        let (mut first, mut differs) = (None::<Option<&str>>, false);
+        for (name, value) in self.fields() {
+            if name.eq_ignore_ascii_case(b"transfer-encoding") {
+                for coding in Self::members(value) {
+                    codings += 1;
+                    chunked +=
+                        usize::from(coding.is_some_and(|c| c.eq_ignore_ascii_case("chunked")));
+                }
+            } else if name.eq_ignore_ascii_case(b"content-length") {
+                for length in Self::members(value) {
+                    match first {
+                        None => first = Some(length),
+                        Some(held) => differs |= length != held,
+                    }
+                }
+            }
         }
         if codings != 0 {
             // RFC 9112 6.1: a Transfer-Encoding on an HTTP/1.0 request is faulty framing.
@@ -140,17 +221,16 @@ impl<'a> Head<'a> {
             if codings != 1 || chunked != 1 {
                 return Err("unsupported transfer coding");
             }
-            if self.members("content-length").next().is_some() {
+            if first.is_some() {
                 return Err("transfer-encoding with content-length");
             }
             return Ok(BodyFraming::Chunked);
         }
         const INVALID: &str = "invalid content-length";
-        let mut lengths = self.members("content-length");
-        let Some(first) = lengths.next() else {
+        let Some(first) = first else {
             return Ok(BodyFraming::Length(0));
         };
-        if lengths.any(|other| other != first) {
+        if differs {
             return Err(INVALID);
         }
         let first = first
