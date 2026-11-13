@@ -90,6 +90,21 @@ enum Stage {
     Done,
 }
 
+/// Before `incoming` more bytes are appended to `buf`: when they would not fit, move `buf` ONCE
+/// into an allocation that holds the whole `total`-byte message (or what has arrived, when that
+/// is more), the old allocation wiped as [`extend_wiped`] wipes it. A buffer they fit leaves as it
+/// was.
+fn reserve_wiped(buf: &mut Vec<u8>, total: usize, incoming: usize) {
+    let need = buf.len().saturating_add(incoming);
+    if need <= buf.capacity() {
+        return;
+    }
+    let mut grown = Vec::with_capacity(need.max(total));
+    grown.extend_from_slice(buf);
+    zeroize::Zeroize::zeroize(buf);
+    *buf = grown;
+}
+
 /// The most a request's head (its request line and fields) may add to its body in one emitted
 /// message: hyper's own HTTP/1 read-buffer ceiling (`8192 + 4096 * 100`), the largest head hyper
 /// would read back.
@@ -406,17 +421,28 @@ impl Framing {
         if bytes.len() > max.saturating_add(HEAD_MAX_BYTES).saturating_sub(buf.len()) {
             return Err(Failure("request message over the body cap".into()));
         }
+        if let Some((head_end, crate::raw::BodyFraming::Length(declared), _)) = head.head {
+            // The message's whole size is known once its head is read: a buffer that must grow
+            // grows ONCE, to exactly that size (within the cap checked above and when the head
+            // was read), never doubling past it and wiping, copying and holding twice the body.
+            reserve_wiped(buf, head_end.saturating_add(declared), bytes.len());
+        }
         extend_wiped(buf, bytes);
         let raw = complete_message(buf, head, max, HEAD_MAX_BYTES)
             .map_err(|e| Failure(format!("request message: {e}")))?;
         let Some(whole) = raw else { return Ok(()) };
 
-        let parsed = Head::parse(&buf[..whole.head_end])
-            .map_err(|e| Failure(format!("request message: {e}")))?;
+        let parsed = Head::from_spans(&buf[..whole.head_end], whole.spans)
+            .ok_or_else(|| Failure("request message: unparsable request head".into()))?;
 
         let target = request_target(&self.dial, parsed.path, !self.carried)
             .map_err(|e| Failure(format!("request target: {e}")))?;
         let mut b = http::Request::builder().method(parsed.method).uri(target);
+        if let Some(headers) = b.headers_mut() {
+            // Sized once for every line; a head past the map's own ceiling reserves nothing here
+            // and is refused by the map as it was.
+            let _ = headers.try_reserve(parsed.fields().count());
+        }
         for (k, v) in parsed.fields() {
             if k.eq_ignore_ascii_case(b"transfer-encoding") {
                 continue;
@@ -651,14 +677,17 @@ fn target_form(req: &mut http::Request<Full<Bytes>>, proto: Proto) -> Result<(),
         req.headers_mut().remove(http::header::HOST);
         return Ok(());
     }
-    let uri = req.uri().clone();
-    *req.uri_mut() = match uri.path_and_query() {
+    let origin = match req.uri().path_and_query() {
+        // An origin-form target is the path and query alone: the parsed one is shared (a count
+        // taken on its bytes), as reading its text back into a URI would have read it.
+        Some(p) if p.as_str().starts_with('/') && p.as_str() != "/" => http::Uri::from(p.clone()),
         Some(p) if p.as_str() != "/" => p
             .as_str()
             .parse()
             .map_err(|_| Failure("request target: not an origin-form target".into()))?,
         _ => http::Uri::default(),
     };
+    *req.uri_mut() = origin;
     Ok(())
 }
 
