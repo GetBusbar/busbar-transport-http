@@ -130,21 +130,15 @@ impl Lists {
     ) -> Option<Arc<[Line]>> {
         let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(at) = kept.iter().position(|l| same(l)) {
-            // The reused list counts as just used: it moves to the back, the rest keeping their
-            // order.
-            kept[at..].rotate_left(1);
-            return kept.last().cloned();
+            let l = kept.remove(at);
+            kept.push(l.clone());
+            return Some(l);
         }
         let l: Arc<[Line]> = copy()?.into();
         if kept.len() == LISTS_KEPT {
-            // The oldest (the front) goes: it moves to the back, where the new list takes its place.
-            kept.rotate_left(1);
-            if let Some(oldest) = kept.last_mut() {
-                *oldest = l.clone();
-            }
-        } else {
-            kept.push(l.clone());
+            kept.remove(0);
         }
+        kept.push(l.clone());
         Some(l)
     }
 }
