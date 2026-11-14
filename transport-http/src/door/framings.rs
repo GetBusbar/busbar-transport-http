@@ -62,6 +62,7 @@ pub(super) enum Reach {
 
 impl Reach {
     /// The text the op answers with.
+    #[cfg(test)]
     pub(super) fn why(self) -> &'static str {
         match self {
             Self::Gone => "no such framing",
