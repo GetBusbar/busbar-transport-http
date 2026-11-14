@@ -32,18 +32,20 @@ fn is_token(name: &[u8]) -> bool {
         })
 }
 
-/// Render the head of the one HTTP/1.1 request message an outbound envelope (`fields`,
-/// post-decoration) with a `body_len`-byte body makes: the request line and the fields (the
+/// Render the head of the one HTTP/1.1 request message an outbound envelope (the `(name, value)`
+/// pairs `fields` iterates afresh each pass, post-decoration) with a `body_len`-byte body makes: the request line and the fields (the
 /// `content-length` among them, as the host stated it), through the blank line.
-pub(crate) fn render_head(
-    fields: &[(&str, &[u8])],
+pub(crate) fn render_head<'f, I>(
+    fields: impl Fn() -> I,
     body_len: usize,
-) -> Result<Zeroizing<Vec<u8>>, busbar_contract::transport::wire::Encode> {
+) -> Result<Zeroizing<Vec<u8>>, busbar_contract::transport::wire::Encode>
+where
+    I: Iterator<Item = (&'f str, &'f [u8])>,
+{
     let field = |name: &str| {
-        fields
-            .iter()
+        fields()
             .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(_, v)| *v)
+            .map(|(_, v)| v)
     };
     let method = field("method").unwrap_or(b"POST");
 
@@ -55,7 +57,7 @@ pub(crate) fn render_head(
         return Err(busbar_contract::transport::wire::Encode::Unrepresentable);
     }
     let mut size = method.len() + path.len() + 64;
-    for (name, value) in fields {
+    for (name, value) in fields() {
         if name.eq_ignore_ascii_case("method") || name.eq_ignore_ascii_case("path") {
             continue;
         }
@@ -73,7 +75,7 @@ pub(crate) fn render_head(
     out.push(b' ');
     out.extend_from_slice(path);
     out.extend_from_slice(b" HTTP/1.1\r\n");
-    for (name, value) in fields {
+    for (name, value) in fields() {
         if name.eq_ignore_ascii_case("method") || name.eq_ignore_ascii_case("path") {
             continue;
         }
@@ -100,7 +102,7 @@ pub(crate) fn render_envelope(
     fields: &[(&str, &[u8])],
     body: &[u8],
 ) -> Result<Vec<u8>, busbar_contract::transport::wire::Encode> {
-    let mut out = render_head(fields, body.len())?.to_vec();
+    let mut out = render_head(|| fields.iter().copied(), body.len())?.to_vec();
     out.extend_from_slice(body);
     Ok(out)
 }
