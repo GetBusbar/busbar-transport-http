@@ -69,20 +69,20 @@ pub(crate) fn render_head(
     }
 
     let mut out = Zeroizing::new(Vec::with_capacity(size));
-    out.extend_from_slice(method);
-    out.push(b' ');
-    out.extend_from_slice(path);
-    out.extend_from_slice(b" HTTP/1.1\r\n");
+    busbar_contract::secure::append(&mut out, method);
+    busbar_contract::secure::append(&mut out, &[b' ']);
+    busbar_contract::secure::append(&mut out, path);
+    busbar_contract::secure::append(&mut out, b" HTTP/1.1\r\n");
     for (name, value) in fields {
         if name.eq_ignore_ascii_case("method") || name.eq_ignore_ascii_case("path") {
             continue;
         }
-        out.extend_from_slice(name.as_bytes());
-        out.extend_from_slice(b": ");
-        out.extend_from_slice(value);
-        out.extend_from_slice(b"\r\n");
+        busbar_contract::secure::append(&mut out, name.as_bytes());
+        busbar_contract::secure::append(&mut out, b": ");
+        busbar_contract::secure::append(&mut out, value);
+        busbar_contract::secure::append(&mut out, b"\r\n");
     }
-    out.extend_from_slice(b"\r\n");
+    busbar_contract::secure::append(&mut out, b"\r\n");
 
     let framed = crate::raw::Head::parse(&out)
         .ok()
