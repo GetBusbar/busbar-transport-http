@@ -18,6 +18,7 @@ pub(crate) use super::hyper_io::{extend_wiped, field_block, held_bytes};
 use super::hyper_io::{HeadWords, HostIo, Owed, Piece};
 use busbar_contract::abi::transport::sensitive_fields::SensitiveFields;
 use bytes::Bytes;
+use foldhash::HashMap;
 use http_body_util::Full;
 use hyper::body::{Body, Incoming};
 use hyper::client::conn::{http1, http2};
@@ -116,27 +117,12 @@ pub(crate) const HEAD_MAX_BYTES: usize = 8192 + 4096 * 100;
 /// them.
 pub(crate) const BODY_HOLD: u64 = 32 * 1024;
 
-/// The pieces waiting for the host, and how many piece bytes were ever queued: the difference with
-/// what is still queued is what the host has taken (the sink fill drains the front, a piece
-/// at a time or part of one).
-#[derive(Default)]
-struct Queue {
-    pieces: VecDeque<Piece>,
-    pushed: u64,
-}
+/// How many more `Stage::Done` marks than live exchanges a framing keeps before it compacts.
+const MARKS_KEPT: usize = 64;
 
-impl Queue {
-    fn push(&mut self, p: Piece) {
-        self.pushed += p.bytes.len() as u64;
-        self.pieces.push_back(p);
-    }
-
-    /// The bytes ever queued that the host has taken.
-    fn taken(&self) -> u64 {
-        let queued: u64 = self.pieces.iter().map(|p| p.bytes.len() as u64).sum();
-        self.pushed - queued
-    }
-}
+/// The pieces waiting for the host, and how many piece bytes were ever queued (`pushed`) and taken
+/// (`taken`): the sink fill drains the front, a piece at a time or part of one.
+type Queue = super::Counted;
 
 type Task = Pin<Box<dyn Future<Output = ()> + Send>>;
 
@@ -232,8 +218,16 @@ pub struct Framing {
     carried: bool,
     proto: Proto,
     posture: Posture,
-    /// Each stream's exchange, by stream id, in the order the streams began.
-    exchanges: Exchanges,
+    /// Each stream's exchange, in the order the streams began (the order each round drives them and an
+    /// HTTP/1.1 connection sends them). One that went is left as a `Stage::Done` mark until every
+    /// exchange before it went too ([`Framing::settle`]).
+    exchanges: VecDeque<(u64, Stage)>,
+    /// Where each stream's live exchange stands: its sequence number (`base` + its index).
+    at: HashMap<u64, u64>,
+    /// The sequence number of `exchanges`' front.
+    base: u64,
+    /// The queue `settle` compacts into, kept so compaction takes no fresh buffer.
+    spare: VecDeque<(u64, Stage)>,
     out: Queue,
     /// Whether the last drive left an HTTP/2 body unpolled for `BODY_HOLD`: the framing asks to
     /// be called again at once (`Owed::next_deadline`), so the body moves on once the host has
@@ -302,7 +296,10 @@ impl Framing {
             carried: false,
             proto,
             posture,
-            exchanges: Exchanges::default(),
+            exchanges: VecDeque::new(),
+            at: HashMap::default(),
+            base: 0,
+            spare: VecDeque::new(),
             out: Queue::default(),
             held: false,
             failed: None,
@@ -353,11 +350,12 @@ impl Framing {
         if let Some(f) = &self.failed {
             return Err(f.clone());
         }
-        if matches!(self.exchanges.get(&stream), Some(Stage::Refused)) {
+        if self
+            .find(stream)
+            .is_some_and(|i| matches!(self.exchanges[i].1, Stage::Refused))
+        {
             if end {
-                // It goes, the rest keeping the order they began in.
-                self.exchanges[i..].rotate_left(1);
-                self.exchanges.truncate(self.exchanges.len() - 1);
+                self.go(stream);
             }
             return Ok(());
         }
@@ -379,7 +377,9 @@ impl Framing {
         };
 
         let read = read.and_then(|()| {
-            let short = matches!(self.exchanges.get(&stream), Some(Stage::Writing(..)));
+            let short = self
+                .find(stream)
+                .is_some_and(|i| matches!(self.exchanges[i].1, Stage::Writing(..)));
             if end && short {
                 Err(Failure(
                     "request message: it ended short of its stated length".into(),
@@ -391,20 +391,21 @@ impl Framing {
         match read {
             Ok(()) => Ok(()),
             Err(f) if self.proto == Proto::H2 => {
-                let after = if end { Stage::Done } else { Stage::Refused };
                 // A stream ended whole goes; one refused partway stays, to drop the rest of its
                 // message.
-                if matches!(after, Stage::Done) {
-                    self.exchanges.shift_remove(&stream);
-                } else {
-                    self.exchanges.insert(stream, after);
+                match (self.find(stream), end) {
+                    (Some(_), true) => self.go(stream),
+                    (Some(i), false) => self.exchanges[i].1 = Stage::Refused,
+                    (None, true) => {}
+                    (None, false) => {
+                        self.begin(stream, Stage::Refused);
+                    }
                 }
-                super::keep(&mut self.exchanges, |(_, s)| !matches!(s, Stage::Done));
-                self.out.push(Piece::failure(stream, &f.0));
+                self.out.push_back(Piece::failure(stream, &f.0));
                 Ok(())
             }
             Err(f) => {
-                super::keep(&mut self.exchanges, |(s, _)| *s != stream);
+                self.go(stream);
                 self.failed = Some(f.clone());
                 Err(f)
             }
@@ -419,7 +420,7 @@ impl Framing {
         sensitive: Option<&SensitiveFields>,
     ) -> Result<(), Failure> {
         let max = self.posture.max_body_bytes;
-        let idx = match self.exchanges.iter().position(|(s, _)| *s == stream) {
+        let idx = match self.find(stream) {
             Some(i) => {
                 // A request still being assembled keeps the classification it began under.
                 if let (Some(sensitive), Stage::Writing(_, _, _, marked)) =
@@ -434,16 +435,13 @@ impl Framing {
                 i
             }
             None => {
-                self.exchanges.push((
-                    stream,
-                    Stage::Writing(
-                        Zeroizing::default(),
-                        EgressHead::default(),
-                        self.io.timer().sleep_until_ns(deadline),
-                        sensitive.unwrap_or_default(),
-                    ),
-                ));
-                self.exchanges.len() - 1
+                let writing = Stage::Writing(
+                    Zeroizing::default(),
+                    EgressHead::default(),
+                    self.io.timer().sleep_until_ns(deadline),
+                    sensitive.unwrap_or_default(),
+                );
+                self.begin(stream, writing)
             }
         };
         let Stage::Writing(buf, head, _wait, marked) = &mut self.exchanges[idx].1 else {
@@ -545,8 +543,8 @@ impl Framing {
             // busbar:expect(bp::state_scan, reason = "error: the connection failed; whether a stream is still owed its failure is read once, as it fails")
             if self
                 .exchanges
-                .values()
-                .any(|s| !matches!(s, Stage::Refused))
+                .iter()
+                .any(|(_, s)| !matches!(s, Stage::Refused | Stage::Done))
             {
                 self.failed = Some(e);
                 self.fail_streams();
@@ -566,10 +564,12 @@ impl Framing {
         };
         for (id, stage) in &self.exchanges {
             if !matches!(stage, Stage::Done | Stage::Refused) {
-                self.out.push(Piece::failure(*id, why));
+                self.out.push_back(Piece::failure(*id, why));
             }
         }
         self.exchanges.clear();
+        self.at.clear();
+        self.base = 0;
     }
 
     /// One round: the handshake, then every stream as far as it goes. A stream's own failure on
@@ -586,23 +586,12 @@ impl Framing {
             now_unix_secs: self.now_unix_ns / 1_000_000_000,
             hold: taken,
         };
-        // Every stream as far as it goes, in the order they began, and one answered in full let go
-        // as it is passed: one pass. A failure that fails the framing stops the round there.
-        let (sender, out, held, conn_err, proto) = (
-            &mut self.sender,
-            &mut self.out,
-            &mut self.held,
-            &self.conn_err,
-            self.proto,
-        );
-        let mut failed = None;
-        self.exchanges.retain(|id, stage| {
-            if failed.is_some() {
-                return true;
-            }
-            let r = advance(*id, stage, sender, out, &k, cx);
-            if let Err(f) = r.map(|h| *held |= h) {
-                let conn_dead = conn_err
+        for (at, (id, stage)) in self.exchanges.iter_mut().enumerate() {
+            let was_done = matches!(stage, Stage::Done);
+            let r = advance(*id, stage, &mut self.sender, &mut self.out, &k, cx);
+            if let Err(f) = r.map(|held| self.held |= held) {
+                let conn_dead = self
+                    .conn_err
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .is_some();
@@ -615,15 +604,75 @@ impl Framing {
                 } else {
                     Stage::Done
                 };
-                out.push(Piece::failure(*id, &f.0 .0));
+                self.out.push_back(Piece::failure(*id, &f.0 .0));
+            }
+            // A stream that went this round lets go of its place, unless a later exchange on the
+            // same stream id holds it.
+            if !was_done
+                && matches!(stage, Stage::Done)
+                && self.at.get(id) == Some(&(self.base + at as u64))
+            {
+                self.at.remove(id);
             }
             !matches!(stage, Stage::Done)
         });
         if let Some(f) = failed {
             return Err(f);
         }
-        super::keep(&mut self.exchanges, |(_, s)| !matches!(s, Stage::Done));
+        self.settle();
         Ok(())
+    }
+
+    /// Where `stream`'s live exchange stands in `exchanges`.
+    fn find(&self, stream: u64) -> Option<usize> {
+        self.at
+            .get(&stream)
+            .and_then(|seq| usize::try_from(seq - self.base).ok())
+    }
+
+    /// Begin `stream`'s exchange behind every other, at `stage`: where it stands.
+    fn begin(&mut self, stream: u64, stage: Stage) -> usize {
+        let at = self.exchanges.len();
+        self.at.insert(stream, self.base + at as u64);
+        self.exchanges.push_back((stream, stage));
+        at
+    }
+
+    /// `stream`'s exchange goes: its stage is dropped here (its buffers wiped as they go) and its
+    /// place left as a `Stage::Done` mark, the rest keeping the order they began in.
+    fn go(&mut self, stream: u64) {
+        if let Some(at) = self.find(stream) {
+            self.at.remove(&stream);
+            self.exchanges[at].1 = Stage::Done;
+        }
+        self.settle();
+    }
+
+    /// Let go of the marks at the front; and once the marks behind a long-lived front outnumber
+    /// the live exchanges (by more than [`MARKS_KEPT`]), move the live ones into the spare queue in
+    /// one pass, numbered afresh: amortized over the exchanges that went, never per op.
+    fn settle(&mut self) {
+        while self
+            .exchanges
+            .front()
+            .is_some_and(|(_, stage)| matches!(stage, Stage::Done))
+        {
+            self.exchanges.pop_front();
+            self.base += 1;
+        }
+        let live = self.at.len();
+        if self.exchanges.len().saturating_sub(live) <= live + MARKS_KEPT {
+            return;
+        }
+        std::mem::swap(&mut self.exchanges, &mut self.spare);
+        self.base = 0;
+        for (stream, stage) in self.spare.drain(..) {
+            if matches!(stage, Stage::Done) {
+                continue;
+            }
+            self.at.insert(stream, self.exchanges.len() as u64);
+            self.exchanges.push_back((stream, stage));
+        }
     }
 
     /// Why this framing failed, once it has.
@@ -832,7 +881,7 @@ fn advance(
                 }
                 Poll::Ready(r) => {
                     let r = r.map_err(own)?;
-                    out.push(head_piece(id, &r, k.now_unix_secs));
+                    out.push_back(head_piece(id, &r, k.now_unix_secs));
                     let Stage::Asked(_, wait) = std::mem::replace(stage, Stage::Done) else {
                         unreachable!("matched above")
                     };
@@ -860,13 +909,13 @@ fn advance(
                     Poll::Ready(Some(Ok(fr))) => {
                         if let Ok(d) = fr.into_data() {
                             if !d.is_empty() {
-                                out.push(Piece::data(id, d));
+                                out.push_back(Piece::data(id, d));
                                 *last = out.pushed;
                             }
                         }
                     }
                     Poll::Ready(None) => {
-                        out.push(Piece::end(id));
+                        out.push_back(Piece::end(id));
                         *stage = Stage::Done;
                         return Ok(false);
                     }

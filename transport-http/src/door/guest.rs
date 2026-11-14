@@ -134,7 +134,16 @@ const LISTS_KEPT: usize = 16;
 /// list with the one kept under its key, in place, and copies it only when it is new (a
 /// listener's list is the same for every connection; a changed one is copied afresh).
 #[derive(Default)]
-pub struct Lists(Mutex<foldhash::HashMap<usize, Listed>>);
+pub struct Lists(Mutex<Kept>);
+
+/// The kept lists, each stamped with when it was last used: the least recently used goes first.
+#[derive(Default)]
+pub struct Kept {
+    /// The last stamp given.
+    clock: u64,
+    /// Each list and its stamp, in no order.
+    lists: Vec<(u64, Arc<[Line]>)>,
+}
 
 impl Lists {
     /// The list kept under `key` when `same` recognises it, else the one `copy` makes (kept under
@@ -147,21 +156,25 @@ impl Lists {
         copy: impl FnOnce() -> Option<Arc<[Line]>>,
     ) -> Option<Listed> {
         let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(at) = kept.iter().position(|l| same(l)) {
-            // The reused list counts as just used: it moves to the back, the rest keeping their
-            // order.
-            kept[at..].rotate_left(1);
-            return kept.last().cloned();
+        let kept = &mut *kept;
+        kept.clock += 1;
+        let now = kept.clock;
+        // One pass: the list `same` recognises (counted as just used), and the least recently used.
+        let (mut oldest, mut oldest_stamp) = (0, u64::MAX);
+        for (at, (stamp, list)) in kept.lists.iter_mut().enumerate() {
+            if same(&list[..]) {
+                *stamp = now;
+                return Some(Arc::clone(list));
+            }
+            if *stamp < oldest_stamp {
+                (oldest, oldest_stamp) = (at, *stamp);
+            }
         }
         let l: Arc<[Line]> = copy()?.into();
-        if kept.len() == LISTS_KEPT {
-            // The oldest (the front) goes: it moves to the back, where the new list takes its place.
-            kept.rotate_left(1);
-            if let Some(oldest) = kept.last_mut() {
-                *oldest = l.clone();
-            }
+        if kept.lists.len() == LISTS_KEPT {
+            kept.lists[oldest] = (now, Arc::clone(&l));
         } else {
-            kept.push(l.clone());
+            kept.lists.push((now, Arc::clone(&l)));
         }
         Some(l)
     }
