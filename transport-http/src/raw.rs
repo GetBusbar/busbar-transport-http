@@ -18,6 +18,12 @@ pub(crate) struct Head<'a> {
     http10: bool,
 }
 
+/// Heads parsed on this thread (test builds only): `head_parsed_once` reads it.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static HEAD_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// How a request's body is framed, as its head declares it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BodyFraming {
