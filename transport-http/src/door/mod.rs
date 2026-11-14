@@ -12,8 +12,9 @@ pub(crate) mod guest;
 
 busbar_contract::own_seal!(Own);
 
-busbar_contract::hyper_io!(::bytes::Bytes);
+use crate::hyper_io;
 
+use std::fmt::Write as _;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
@@ -58,35 +59,40 @@ use framings::{Framings, Held};
 use hyper_io::field_cut;
 use hyper_io::{fill, mark_stream_full, Owed};
 
-/// An op's texts for both ways a token reaches no framing ([`framings::Reach`]): `<op>: ` and
-/// [`framings::Reach::why`], spelled at compile time.
-macro_rules! reach_texts {
-    ($op:literal) => {
-        framings::ReachTexts {
-            gone: concat!($op, ": no such framing"),
-            busy: concat!($op, ": framing busy: another op holds it"),
-        }
-    };
+/// The text of a failure or refusal that names what the failing op met (a runtime cause, a stream,
+/// an op's name), written once as it fails: only failing paths call it.
+pub(crate) fn words(args: std::fmt::Arguments<'_>) -> String {
+    let mut text = String::new();
+    let _ = text.write_fmt(args);
+    text
 }
 
-/// `cancel`'s [`framings::ReachTexts`].
-const CANCEL_REACH: framings::ReachTexts = reach_texts!("cancel");
-/// `begin`'s [`framings::ReachTexts`].
-const BEGIN_REACH: framings::ReachTexts = reach_texts!("begin");
-/// `detach`'s [`framings::ReachTexts`].
-const DETACH_REACH: framings::ReachTexts = reach_texts!("detach");
-/// `finish`'s [`framings::ReachTexts`].
-const FINISH_REACH: framings::ReachTexts = reach_texts!("finish");
-
-/// A host buffer written as text: `write!` lands in it directly, counted past its capacity as
-/// [`sdk::HostBuf`] counts every value asked of it (the short-buffer rule).
-struct HostText<'b, 'a>(&'b mut sdk::HostBuf<'a, u8>);
-
-impl std::fmt::Write for HostText<'_, '_> {
-    fn write_str(&mut self, s: &str) -> std::fmt::Result {
-        self.0.extend(s.as_bytes());
-        Ok(())
+/// Keep the items of `items` that `keep` holds for, in the order they stand, and let the rest go
+/// once the pass is over (`keep` sees each item once, in order).
+pub(crate) fn keep<T>(items: &mut Vec<T>, mut keep: impl FnMut(&T) -> bool) {
+    let mut kept = 0;
+    for at in 0..items.len() {
+        if keep(&items[at]) {
+            items.swap(kept, at);
+            kept += 1;
+        }
     }
+    items.truncate(kept);
+}
+
+/// [`keep`] over a queue.
+pub(crate) fn keep_queued<T>(
+    items: &mut std::collections::VecDeque<T>,
+    mut keep: impl FnMut(&T) -> bool,
+) {
+    let mut kept = 0;
+    for at in 0..items.len() {
+        if keep(&items[at]) {
+            items.swap(kept, at);
+            kept += 1;
+        }
+    }
+    items.truncate(kept);
 }
 
 /// The settings this transport reads, at their 1.5.5 paths.
@@ -377,7 +383,9 @@ fn read_settings(bytes: &[u8]) -> Result<(Posture, bool, bool), Refusal> {
     })?;
     let flag = |k: &'static str| match v.get(k) {
         None => Ok(false),
-        Some(x) => x.as_bool().ok_or_else(|| Refusal::failed(bad_flag(k))),
+        Some(x) => x.as_bool().ok_or_else(|| {
+            Refusal::failed(words(format_args!("settings: {k} must be true or false")))
+        }),
     };
 
     let count = |k: &'static str| match v.get(k) {
@@ -494,7 +502,10 @@ slot!(
             });
         }
         if skipped && !partial {
-            return o.fail(Refusal::failed(framings::Reach::Busy.text(CANCEL_REACH)));
+            return o.fail(Refusal::failed(words(format_args!(
+                "cancel: {}",
+                framings::Reach::Busy.why()
+            ))));
         }
         o.set(
             |x| &x.disposition,
@@ -640,20 +651,15 @@ fn locate_into(
     }
     let port = uri.port_u16().unwrap_or(if secure { 443 } else { 80 });
     let host = host.trim_start_matches('[').trim_end_matches(']');
+    let mut authority = String::new();
     let _ = if host.contains(':') {
         write!(authority, "[{host}]:{port}")
     } else {
         write!(authority, "{host}:{port}")
     };
-    offered_name(host, name);
-    Ok(secure)
-}
-
-/// [`locate_into`] into fresh strings, for the cells: `(secure, authority, name)`.
-#[cfg(test)]
-fn located(target: &[u8]) -> Result<(bool, String, String), &'static str> {
-    let (mut authority, mut name) = (String::new(), String::new());
-    locate_into(target, &mut authority, &mut name).map(|secure| (secure, authority, name))
+    let mut name = String::new();
+    offered_name(host, &mut name);
+    Ok((secure, authority, name))
 }
 
 /// Whether `uri`'s authority carries userinfo (`user:pass@`): a credential, which never rides a
@@ -663,8 +669,9 @@ fn carries_userinfo(uri: &http::Uri) -> bool {
 }
 
 /// Normalize the peer name for the handshake and certificate check as the 1.5.5 client did,
-/// written into `out`.
-fn offered_name(host: &str, out: &mut impl std::fmt::Write) {
+/// written onto the end of `out`.
+fn offered_name(host: &str, out: &mut String) {
+    let from = out.len();
     if let Ok(v6) = host.parse::<std::net::Ipv6Addr>() {
         let pieces = v6.segments();
         let (mut start, mut longest, mut at) = (0, 0, 0);
@@ -682,8 +689,6 @@ fn offered_name(host: &str, out: &mut impl std::fmt::Write) {
                 longest = at - first;
             }
         }
-        // What was written of this name: anything, and whether it ends in `:`.
-        let (mut wrote, mut colon) = (false, false);
         let mut at = 0;
         while at < pieces.len() {
             if longest != 0 && at == start {
@@ -691,8 +696,8 @@ fn offered_name(host: &str, out: &mut impl std::fmt::Write) {
                 (wrote, colon) = (true, true);
                 at += longest;
             } else {
-                if wrote && !colon {
-                    let _ = out.write_char(':');
+                if out.len() > from && !out.ends_with(':') {
+                    out.push(':');
                 }
                 let _ = write!(out, "{:x}", pieces[at]);
                 (wrote, colon) = (true, false);
@@ -711,9 +716,8 @@ fn offered_name(host: &str, out: &mut impl std::fmt::Write) {
             let _ = write!(out, "{v4}");
         }
         None => {
-            for c in bare.chars() {
-                let _ = out.write_char(c.to_ascii_lowercase());
-            }
+            out.push_str(bare);
+            out[from..].make_ascii_lowercase();
         }
     }
 }
@@ -755,7 +759,7 @@ impl SafeSlot for Locate {
                     offer_for(secure, s.prior_knowledge, s.http1_only)
                 },
             );
-            (secure, offer)
+            (secure, authority, name, offer)
         };
         o.set(|x| &x.secure, u32::from(secure));
         o.set(|x| &x.has_name, u32::from(n.asked() != 0));
@@ -833,12 +837,7 @@ impl SafeSlot for Begin {
             }
             let loans = match Loans::from_initial(i.field(|x| &x.head.extensions).bytes()) {
                 Ok(loans) => loans,
-                Err(why) => {
-                    return failed(
-                        &mut o,
-                        engine::Failure::formatted(format_args!("begin: {why}")).0,
-                    );
-                }
+                Err(why) => return failed(&mut o, words(format_args!("begin: {why}"))),
             };
             let selected = loans.is_some();
 
@@ -849,7 +848,13 @@ impl SafeSlot for Begin {
                     kept.len() == lent.len()
                         && kept.iter().zip(lent.iter()).all(|(k, l)| guest::same(k, l))
                 },
-                || guest::copied(lent.iter()),
+                || {
+                    let mut copied = Vec::with_capacity(lent.len());
+                    for l in lent.iter() {
+                        copied.push(guest::Line::of(l)?);
+                    }
+                    Some(copied)
+                },
             );
             let Some((lines, peers)) = lines else {
                 o.error("begin: a guest-list line's route is not text");
@@ -985,7 +990,7 @@ fn begin_peer(
                     .unwrap_or_else(PoisonError::into_inner)
                     .remove(&head.ticket);
             }
-            return failed(o, why.text(BEGIN_REACH));
+            return failed(o, words(format_args!("begin: {}", why.why())));
         }
     };
     let Held::Accept(a) = slot.held() else {
@@ -1005,9 +1010,11 @@ fn begin_peer(
         return Outcome::Pending;
     }
     let ready = a.peer_ready();
-    let refusal: Option<Cow<'static, str>> = (!ready).then(|| match a.failure_reason() {
-        None => Cow::Borrowed(OPENING_ENDED),
-        Some(why) => engine::Failure::formatted(format_args!("begin: {why}")).0,
+    let refusal = (!ready).then(|| {
+        Refusal::refused(words(format_args!(
+            "begin: {}",
+            a.failure_reason().unwrap_or("the opening connection ended")
+        )))
     });
     if ready {
         a.drive(sink.now_monotonic_ns);
@@ -1020,13 +1027,12 @@ fn begin_peer(
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .remove(&head.ticket);
-    if ready {
-        Outcome::Ready
-    } else {
-        let _ = inst.framings.remove(token);
-        o.fail(Refusal::refused(
-            refusal.unwrap_or(Cow::Borrowed(OPENING_ENDED)),
-        ))
+    match refusal {
+        None => Outcome::Ready,
+        Some(refusal) => {
+            let _ = inst.framings.remove(token);
+            o.fail(refusal)
+        }
     }
 }
 
@@ -1079,12 +1085,7 @@ impl SafeSlot for Emit {
         let sensitive =
             match SensitiveFields::from_extensions(i.field(|x| &x.head.extensions).bytes()) {
                 Ok(sensitive) => sensitive,
-                Err(error) => {
-                    return failed(
-                        &mut o,
-                        engine::Failure::formatted(format_args!("emit: {error}")).0,
-                    );
-                }
+                Err(error) => return failed(&mut o, words(format_args!("emit: {error}"))),
             };
         let mut full = false;
         let r = with(
@@ -1184,7 +1185,7 @@ impl SafeSlot for Detach {
         };
         let mut slot = match inst.framings.reach(i.framing) {
             Ok(slot) => slot,
-            Err(why) => return failed(&mut o, why.text(DETACH_REACH)),
+            Err(why) => return failed(&mut o, words(format_args!("detach: {}", why.why()))),
         };
         let Held::Accept(a) = slot.held() else {
             o.error("detach: a dialled http connection does not switch");
@@ -1229,22 +1230,19 @@ impl SafeSlot for Detach {
             // custody and clears this token after ENDED, so it will never call Finish on it.
             drop(slot);
             if let Err(why) = inst.framings.remove(i.framing) {
-                return failed(&mut o, why.text(DETACH_REACH));
+                return failed(&mut o, words(format_args!("detach: {}", why.why())));
             }
         }
         Outcome::Ready
     }
 }
 
-/// Hand the first `n` detached bytes of `rest` to `into` where they lie (its one or two
-/// contiguous runs, no copy of our own), then wipe them and let them go.
-fn hand_detached(rest: &mut std::collections::VecDeque<u8>, n: usize, mut into: impl FnMut(&[u8])) {
-    let (front, back) = rest.as_slices();
-    let first = n.min(front.len());
-    into(&front[..first]);
-    if n > first {
-        into(&back[..n - first]);
-    }
+fn take_detached(
+    rest: &mut std::collections::VecDeque<u8>,
+    n: usize,
+) -> zeroize::Zeroizing<Vec<u8>> {
+    let mut taken = zeroize::Zeroizing::new(Vec::with_capacity(n));
+    taken.extend(rest.range(..n).copied());
     for byte in rest.range_mut(..n) {
         zeroize::Zeroize::zeroize(byte);
     }
@@ -1284,7 +1282,7 @@ impl SafeSlot for Finish {
                 o.set(|x| &x.yielded.flags, YIELD_ENDED);
                 Outcome::Ready
             }
-            Err(why) => failed(&mut o, why.text(FINISH_REACH)),
+            Err(why) => failed(&mut o, words(format_args!("finish: {}", why.why()))),
         }
     }
 }
@@ -1322,7 +1320,10 @@ impl SafeSlot for Encode {
         .map(dest_head::encode_target)
         .transpose();
         let Ok(target) = target else {
-            return failed(&mut o, ENCODE_REFUSED);
+            return failed(
+                &mut o,
+                words(format_args!("encode: {}", dest_head::REFUSED)),
+            );
         };
         let target = target.map(zeroize::Zeroizing::new);
         if fields
@@ -1435,7 +1436,7 @@ fn with(
 
     let mut slot = match inst.framings.reach(token) {
         Ok(slot) => slot,
-        Err(why) => return failed(o, why.text(op.reach)),
+        Err(why) => return failed(o, words(format_args!("{}: {}", op.name, why.why()))),
     };
     let h = slot.held();
     let resumed = head.flags & FLAG_RESUME != 0
@@ -1695,10 +1696,10 @@ fn check_emit_status(i: &EmitIn, answers_head: bool) -> Result<(), Fault> {
 
 /// An emit whose status breaks [`check_emit_status`], as the failure its op answers.
 fn refused_status(f: Fault) -> engine::Failure {
-    engine::Failure::formatted(format_args!(
+    engine::Failure(words(format_args!(
         "emit: the status breaks {:?} at {}",
         f.rule, f.field
-    ))
+    )))
 }
 
 fn failed(o: &mut Out<'_, FramerOut>, text: impl Into<Cow<'static, str>>) -> Outcome {
