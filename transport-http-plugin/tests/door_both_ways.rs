@@ -32,7 +32,6 @@ use busbar_contract::abi::mechanism::lifecycle::{
     slot as life, CancelIn, CancelOut, OpenIn, OpenOut,
 };
 use busbar_contract::abi::mechanism::ticket::{HostCtx, HostTables, Ticket};
-use busbar_contract::abi::mechanism::DOOR_SYMBOL;
 use busbar_contract::abi::transport::check::{check_framer, check_framer_fields, check_head_slots};
 use busbar_contract::abi::transport::route::{
     FieldPredicate, LineEntry, RouteMatch, FIELD_PRESENT, FIELD_VALUE_PREFIX, METHOD_ANY,
@@ -46,6 +45,7 @@ use busbar_contract::abi::transport::{
     YIELD_HAS_DEADLINE, YIELD_MORE, YIELD_STREAM_FULL,
 };
 use busbar_contract::abi::transport::{FAULT_NONE, STATUS_CALLER_FAULT, STATUS_SUCCESS};
+use busbar_plugin_loader::dispatch::load::{open_dropped_image, OpenedImage};
 use bytes::Bytes;
 use hyper::body::{Body, Frame, Incoming};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -801,7 +801,7 @@ fn linked() -> &'static Ops {
     unsafe { &*(*d).ops().cast::<Ops>() }
 }
 
-fn dropped() -> (&'static Ops, &'static libloading::Library) {
+fn dropped() -> (&'static Ops, &'static OpenedImage) {
     let exe = std::env::current_exe().expect("the test binary has a path");
     let profile = exe
         .parent()
@@ -821,14 +821,15 @@ fn dropped() -> (&'static Ops, &'static libloading::Library) {
         "build this product's actual cdylib before testing: {}",
         path.display()
     );
-    // SAFETY: our own cdylib, built by this `cargo test`.
-    let lib: &'static libloading::Library = Box::leak(Box::new(
-        unsafe { libloading::Library::new(path) }.expect("load"),
+    // The test runner supplies this freshly built product cdylib; local runs use the same product's
+    // target/profile path. The loader opens it (its one dlopen, LINT-RULES LR-123), runs the door
+    // function and validates the door; the image is held open (leaked) for the test binary's life.
+    let lib: &'static OpenedImage = Box::leak(Box::new(
+        open_dropped_image(&path)
+            .expect("load")
+            .expect("the door symbol"),
     ));
-    // SAFETY: the one exported symbol, a `DoorFn`.
-    let door: libloading::Symbol<'_, extern "C" fn() -> *const Door> =
-        unsafe { lib.get(DOOR_SYMBOL) }.expect("the door symbol");
-    let d = door();
+    let d: *const Door = lib.door();
     // SAFETY: the dropped-in door's `'static` table.
     (unsafe { &*(*d).ops().cast::<Ops>() }, lib)
 }
@@ -4649,11 +4650,8 @@ fn a_pending_auth_call_parks_only_its_own_stream_on_its_own_ticket() {
 #[test]
 fn the_door_offers_the_peer_point_linked_and_dropped_in() {
     let (_, lib) = dropped();
-    // SAFETY: the one exported symbol, a `DoorFn`.
-    let dropped: libloading::Symbol<'_, extern "C" fn() -> *const Door> =
-        unsafe { lib.get(DOOR_SYMBOL) }.expect("the door symbol");
     offers_the_peer_point("linked", busbar_transport_http_plugin::door());
-    offers_the_peer_point("dropped", dropped());
+    offers_the_peer_point("dropped", lib.door());
 }
 
 #[test]
