@@ -105,27 +105,9 @@ pub(crate) const BODY_HOLD: u64 = 32 * 1024;
 /// How many more `Stage::Done` marks than live exchanges a framing keeps before it compacts.
 const MARKS_KEPT: usize = 64;
 
-/// The pieces waiting for the host, and how many piece bytes were ever queued: the difference with
-/// what is still queued is what the host has taken (the sink fill drains the front, a piece
-/// at a time or part of one).
-#[derive(Default)]
-struct Queue {
-    pieces: VecDeque<Piece>,
-    pushed: u64,
-}
-
-impl Queue {
-    fn push(&mut self, p: Piece) {
-        self.pushed += p.bytes.len() as u64;
-        self.pieces.push_back(p);
-    }
-
-    /// The bytes ever queued that the host has taken.
-    fn taken(&self) -> u64 {
-        let queued: u64 = self.pieces.iter().map(|p| p.bytes.len() as u64).sum();
-        self.pushed - queued
-    }
-}
+/// The pieces waiting for the host, and how many piece bytes were ever queued (`pushed`) and taken
+/// (`taken`): the sink fill drains the front, a piece at a time or part of one.
+type Queue = super::Counted;
 
 type Task = Pin<Box<dyn Future<Output = ()> + Send>>;
 
@@ -384,7 +366,7 @@ impl Framing {
                         self.begin(stream, Stage::Refused);
                     }
                 }
-                self.out.push(Piece::failure(stream, &f.0));
+                self.out.push_back(Piece::failure(stream, &f.0));
                 Ok(())
             }
             Err(f) => {
@@ -535,7 +517,7 @@ impl Framing {
         };
         for (id, stage) in &self.exchanges {
             if !matches!(stage, Stage::Done | Stage::Refused) {
-                self.out.push(Piece::failure(*id, why));
+                self.out.push_back(Piece::failure(*id, why));
             }
         }
         self.exchanges.clear();
@@ -574,7 +556,7 @@ impl Framing {
                 } else {
                     Stage::Done
                 };
-                self.out.push(Piece::failure(*id, &f.0 .0));
+                self.out.push_back(Piece::failure(*id, &f.0 .0));
             }
             // A stream that went this round lets go of its place, unless a later exchange on the
             // same stream id holds it.
@@ -831,7 +813,7 @@ fn advance(
                 }
                 Poll::Ready(r) => {
                     let r = r.map_err(own)?;
-                    out.push(head_piece(id, &r, k.now_unix_secs));
+                    out.push_back(head_piece(id, &r, k.now_unix_secs));
                     let Stage::Asked(_, wait) = std::mem::replace(stage, Stage::Done) else {
                         unreachable!("matched above")
                     };
@@ -859,13 +841,13 @@ fn advance(
                     Poll::Ready(Some(Ok(fr))) => {
                         if let Ok(d) = fr.into_data() {
                             if !d.is_empty() {
-                                out.push(Piece::data(id, d));
+                                out.push_back(Piece::data(id, d));
                                 *last = out.pushed;
                             }
                         }
                     }
                     Poll::Ready(None) => {
-                        out.push(Piece::end(id));
+                        out.push_back(Piece::end(id));
                         *stage = Stage::Done;
                         return Ok(false);
                     }

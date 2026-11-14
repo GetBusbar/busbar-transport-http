@@ -272,7 +272,7 @@ struct Answer {
     claim: Option<Claim>,
     /// The auth handle a connection-point call is parked on for this stream (`policy_peer_parked`).
     peer_wait: Option<AuthRef>,
-    /// Where its head piece stands in the order pieces reach `Accepted::out` (`Accepted::moved`).
+    /// Where its head piece stands in the order pieces reach `Accepted::out` (`Counted::count`).
     head_seq: u64,
     /// The body held for a `HeadBody` auth; zeroised once handed on, and every allocation it
     /// outgrew zeroised as it grew ([`extend_wiped`]).
@@ -411,7 +411,7 @@ fn request_gate(points: u32, line: usize) -> Gate {
 
 /// What the service and the framing share.
 struct Shared {
-    out: VecDeque<Piece>,
+    out: super::Counted,
     next: u64,
     streams: HashMap<u64, Answer>,
     /// The streams not yet through the guest list, in arrival order.
@@ -509,7 +509,7 @@ pub struct Accepted {
     /// every stream it ended is told after its own.
     ended_by: Option<String>,
     shared: Arc<Mutex<Shared>>,
-    out: VecDeque<Piece>,
+    out: super::Counted,
     ended: bool,
     /// What the far side sent after a switched request, waiting for `detach`.
     leftover: Option<VecDeque<u8>>,
@@ -526,8 +526,6 @@ pub struct Accepted {
     /// Heads handed in but not yet completely copied to a READY answer: `(stream, head_seq)`, in
     /// the order the heads were queued.
     publishing: VecDeque<(u64, u64)>,
-    /// How many pieces were ever put into `out`: the host has taken `moved - out.len()` of them.
-    moved: u64,
     /// Unpublished stream custody held by active operations, absent on ordinary body chunks: each
     /// op's first stream of the list linked through [`Answer::claim`].
     claims: HashMap<Ticket, u64>,
@@ -588,7 +586,7 @@ impl Accepted {
         let lines = lines.into();
         let io = HostIo::new(now_ns);
         let shared = Arc::new(Mutex::new(Shared {
-            out: VecDeque::new(),
+            out: super::Counted::default(),
             next: 1,
             streams: HashMap::default(),
             waiting: Vec::new(),
@@ -628,7 +626,7 @@ impl Accepted {
             body_total_ns: u64::MAX,
             ended_by: None,
             shared,
-            out: VecDeque::new(),
+            out: super::Counted::default(),
             ended: false,
             leftover: None,
             raw: Some(Vec::new()),
@@ -637,7 +635,6 @@ impl Accepted {
             policy_input: HashSet::default(),
             last_policy: None,
             publishing: VecDeque::new(),
-            moved: 0,
             claims: HashMap::default(),
             peer_auths,
             peer_done: 0,
@@ -904,16 +901,15 @@ impl Accepted {
         if !aborted.is_empty() {
             let aborted_stream = |id: u64| aborted.iter().any(|(stream, _)| *stream == id);
             // What the host has taken so far stands; the pieces still queued are numbered afresh.
-            let taken = self.moved.saturating_sub(self.out.len() as u64);
-            super::keep_queued(&mut sh.out, |piece| !aborted_stream(piece.stream));
-            super::keep_queued(&mut self.out, |piece| !aborted_stream(piece.stream));
+            let taken = self.out.count() - self.out.len() as u64;
+            sh.out.keep(|piece| !aborted_stream(piece.stream));
+            self.out.keep(|piece| !aborted_stream(piece.stream));
             for (id, up) in &aborted {
                 if *up {
                     self.out
                         .push_back(Piece::failure(*id, "the opening operation was cancelled"));
                 }
             }
-            self.moved = taken + self.out.len() as u64;
             let mut was = std::mem::take(&mut self.publishing);
             for (stream, seq) in was.drain(..) {
                 if aborted_stream(stream) {
@@ -1305,12 +1301,10 @@ impl Accepted {
     /// selecting a yield so bytes copied into that yield are counted only by the host.
     pub fn retained_input(&self) -> usize {
         let shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
-        self.out
-            .iter()
-            .chain(&shared.out)
-            .fold(self.io.pending_input(), |n, p| {
-                n.saturating_add(p.bytes.len())
-            })
+        let queued = self.out.queued().saturating_add(shared.out.queued());
+        self.io
+            .pending_input()
+            .saturating_add(usize::try_from(queued).unwrap_or(usize::MAX))
     }
 
     /// Drive the connection at host time `now_ns` until nothing inside it has more to do.
@@ -1445,7 +1439,6 @@ impl Accepted {
                 let_held_go(&mut a.held);
             }
         }
-        self.moved += sh.out.len() as u64;
         self.out.append(&mut sh.out);
         drop(sh);
         self.bound_raw();
@@ -1570,7 +1563,7 @@ impl Owed for Accepted {
         self.io.wire_pending() || !self.owed.is_empty()
     }
     fn pieces(&mut self) -> &mut VecDeque<Piece> {
-        &mut self.out
+        &mut self.out.pieces
     }
     fn next_deadline(&self) -> Option<u64> {
         self.io.next_deadline()
@@ -2069,7 +2062,7 @@ impl Accepted {
         }
         // Heads were queued in order, so those the host has taken are at the front; a head still
         // in a queue (even partly copied) is still pending.
-        let taken = self.moved.saturating_sub(self.out.len() as u64);
+        let taken = self.out.count() - self.out.len() as u64;
         let mut sh = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
         while let Some(&(stream, seq)) = self.publishing.front() {
             if seq >= taken {
@@ -2089,7 +2082,7 @@ impl Accepted {
         &mut self,
         id: u64,
         a: &mut Answer,
-        out: &mut VecDeque<Piece>,
+        out: &mut super::Counted,
         streams: &mut HashMap<u64, Answer>,
         k: &mut dyn Kernel,
         did: &mut Admitted,
@@ -2294,7 +2287,7 @@ impl Accepted {
                                     did,
                                 );
                             }
-                            a.head_seq = self.moved + out.len() as u64;
+                            a.head_seq = self.out.count() + out.len() as u64;
                             go_up(id, a, out);
                             did.moved = true;
                         }
@@ -2446,7 +2439,7 @@ fn fail(a: &mut Answer, did: &mut Admitted) {
 
 /// Request `id` is admitted: its stripped head goes up, then any body held for its auth (whole),
 /// and the rest of its body follows as it arrives.
-fn go_up(id: u64, a: &mut Answer, out: &mut VecDeque<Piece>) {
+fn go_up(id: u64, a: &mut Answer, out: &mut super::Counted) {
     let Some(parts) = a.parts.take() else {
         return;
     };
