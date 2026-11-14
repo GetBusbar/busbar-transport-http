@@ -4,16 +4,12 @@
 //! THE ACCEPTED SIDE: hyper's server, run as a sans-IO framer over a connection the connector
 //! accepted (under the TLS server wrap when configured; the ALPN offer is the framer's).
 
-use std::borrow::Cow;
-use std::collections::VecDeque;
-use std::fmt::Write as _;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
-
-use foldhash::{HashMap, HashSet};
 
 use busbar_contract::abi::auth::{AuthPoint, POINT_HEAD, POINT_HEAD_BODY, POINT_PEER};
 use busbar_contract::abi::host::service::{
@@ -26,7 +22,6 @@ use busbar_contract::abi::sdk::transport::policy::Loans;
 use busbar_contract::abi::transport::fields;
 use busbar_contract::abi::transport::guest_policy::Policy;
 use bytes::Bytes;
-use foldhash::{HashMap, HashSet};
 use hyper::body::{Body, Frame, Incoming, SizeHint};
 use hyper_util::server::conn::auto;
 use zeroize::Zeroize;
@@ -39,22 +34,22 @@ use super::hyper_io::{HeadWords, HostIo, HostTimer, Owed, Piece};
 pub const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The accepted-side idle timeout uses the host's clock and matches the 1.5.5 data listener.
-pub(crate) const IDLE_TIMEOUT: Duration = HEADER_READ_TIMEOUT;
+pub const IDLE_TIMEOUT: Duration = HEADER_READ_TIMEOUT;
 /// An idle connection is first asked to close gracefully (HTTP/2: GOAWAY); one that has not
 /// closed this long after is dropped.
-pub(crate) const CLOSE_GRACE: Duration = Duration::from_secs(10);
+pub const CLOSE_GRACE: Duration = Duration::from_secs(10);
 /// A request body the framing reads (carried up, or held for a `HeadBody` auth) that delivers
 /// nothing for this long fails (v1.5.5's `body_read_timeout`).
-pub(crate) const BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
+pub const BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// After this grace, a request body below [`MIN_BODY_BYTES_PER_SEC`] fails, matching 1.5.5.
 pub const BODY_THROUGHPUT_GRACE: Duration = Duration::from_secs(10);
 /// The throughput floor a request body keeps past its grace.
-pub(crate) const MIN_BODY_BYTES_PER_SEC: u64 = 1024;
+pub const MIN_BODY_BYTES_PER_SEC: u64 = 1024;
 
 /// An answer body holds at most this many queued bytes before its `emit` answers the stream full.
-pub(crate) const REPLY_HIGH_WATER: usize = 256 * 1024;
+pub const REPLY_HIGH_WATER: usize = 256 * 1024;
 /// A stream answered full is writable again once its queue drains below this.
-pub(crate) const REPLY_LOW_WATER: usize = 64 * 1024;
+pub const REPLY_LOW_WATER: usize = 64 * 1024;
 
 /// The status that switches protocols.
 const SWITCHING_PROTOCOLS: u16 = 101;
@@ -238,6 +233,12 @@ impl Body for Reply {
     }
 }
 
+/// An immutable stream loan and its once-decoded local route rows.
+struct StreamPolicy {
+    loan: Arc<Policy>,
+    lines: Arc<[Line]>,
+}
+
 /// One request's answer side.
 struct Answer {
     /// Hyper's HTTP/1 trailer negotiation is fixed by the original request, before auth strips.
@@ -260,16 +261,9 @@ struct Answer {
     parts: Option<http::request::Parts>,
     /// Where the request stands on its way through the guest list.
     gate: Gate,
-    /// The stream's immutable policy loan: its lines are matched where the loan holds them.
-    policy: Option<Arc<Policy>>,
+    policy: Option<Arc<StreamPolicy>>,
     loan_ticket: Option<Ticket>,
     opened_on: Option<Ticket>,
-    /// Its place in the list of streams its `opened_on` op opened ([`Claim`]).
-    claim: Option<Claim>,
-    /// The auth handle a connection-point call is parked on for this stream (`policy_peer_parked`).
-    peer_wait: Option<AuthRef>,
-    /// Where its head piece stands in the order pieces reach `Accepted::out` (`Counted::count`).
-    head_seq: u64,
     /// The body held for a `HeadBody` auth; zeroised once handed on, and every allocation it
     /// outgrew zeroised as it grew ([`extend_wiped`]).
     held: Vec<u8>,
@@ -283,98 +277,10 @@ struct Answer {
     unit: UnitRef,
     /// A pending `auth.call`'s handle, `(ticket, seq)`: re-issued only on that ticket's resume.
     parked: Option<(Ticket, u32)>,
-    /// The auth handle a pending connection verdict of this stream's is kept under
-    /// ([`Accepted::policy_peer_parked`]).
-    peer_key: Option<(u64, u64)>,
     /// The head went up to the host.
     up: bool,
     /// The host was told the stream ended (its failure piece went), or ended it itself.
     told: bool,
-}
-
-/// A stream's place in the list of streams one op opened (`Answer::opened_on`), linked through the
-/// streams themselves: an op's list is exactly the streams whose `opened_on` is that op.
-#[derive(Debug, Clone, Copy)]
-struct Claim {
-    /// The op.
-    ticket: Ticket,
-    /// The stream before it in the op's list.
-    prev: Option<u64>,
-    /// The stream after it.
-    next: Option<u64>,
-}
-
-/// An auth handle as a map key: its id and MAC.
-const fn auth_key(auth: AuthRef) -> (u64, u64) {
-    (auth.id, auth.mac)
-}
-
-/// Stream `id` joins the front of `ticket`'s list; its old front points back at it.
-fn claim(
-    streams: &mut HashMap<u64, Answer>,
-    claims: &mut HashMap<Ticket, u64>,
-    id: u64,
-    ticket: Ticket,
-) -> Claim {
-    let next = claims.insert(ticket, id);
-    if let Some(c) = next
-        .and_then(|n| streams.get_mut(&n))
-        .and_then(|a| a.claim.as_mut())
-    {
-        c.prev = Some(id);
-    }
-    Claim {
-        ticket,
-        prev: None,
-        next,
-    }
-}
-
-/// A stream leaves the list `old` placed it in: its neighbours (or the op's front) are joined.
-fn unclaim(
-    streams: &mut HashMap<u64, Answer>,
-    claims: &mut HashMap<Ticket, u64>,
-    old: Option<Claim>,
-) {
-    let Some(old) = old else {
-        return;
-    };
-    match old.prev {
-        Some(p) => {
-            if let Some(c) = streams.get_mut(&p).and_then(|a| a.claim.as_mut()) {
-                c.next = old.next;
-            }
-        }
-        None => match old.next {
-            Some(n) => {
-                claims.insert(old.ticket, n);
-            }
-            None => {
-                claims.remove(&old.ticket);
-            }
-        },
-    }
-    if let Some(c) = old
-        .next
-        .and_then(|n| streams.get_mut(&n))
-        .and_then(|a| a.claim.as_mut())
-    {
-        c.prev = old.prev;
-    }
-}
-
-/// Stream `id` (its `opened_on` and `claim`, the stream itself out of `streams`) is now opened on
-/// `ticket`: it leaves any list it was in and joins `ticket`'s.
-fn opened(
-    streams: &mut HashMap<u64, Answer>,
-    claims: &mut HashMap<Ticket, u64>,
-    id: u64,
-    (opened_on, place): (&mut Option<Ticket>, &mut Option<Claim>),
-    ticket: Ticket,
-) {
-    unclaim(streams, claims, place.take());
-    *opened_on = Some(ticket);
-    *place = Some(claim(streams, claims, id, ticket));
 }
 
 /// Where a request stands on its way through the guest list.
@@ -410,7 +316,7 @@ fn request_gate(points: u32, line: usize) -> Gate {
 
 /// What the service and the framing share.
 struct Shared {
-    out: super::Counted,
+    out: VecDeque<Piece>,
     next: u64,
     streams: HashMap<u64, Answer>,
     /// The streams not yet through the guest list, in arrival order.
@@ -418,9 +324,6 @@ struct Shared {
     /// A request asking no upgrade was decoded: the connection can no longer be handed over as
     /// sent, so the copy kept for that goes.
     no_hand_over: bool,
-    /// The stream whose answer switched protocols (a `101` to a request that asked to upgrade):
-    /// what `detach` hands over.
-    switched: Option<u64>,
 }
 
 /// What an inbound `auth.call` answers the accepted side: the flow (`FLOW_*`), the request's
@@ -446,10 +349,7 @@ pub trait Kernel {
     }
 
     /// `auth.call`: the flow, the request's unit and the names to strip.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the host service call's own arguments, one for one"
-    )]
+    #[allow(clippy::too_many_arguments)]
     fn auth_call(
         &mut self,
         seq: u32,
@@ -461,6 +361,7 @@ pub trait Kernel {
         body: Option<&[u8]>,
     ) -> Pend<AuthCalled>;
     /// `unit.hand_in`: the flow and the request's unit.  # Errors  The service's.
+    #[allow(clippy::too_many_arguments)]
     fn hand_in(
         &mut self,
         seq: u32,
@@ -471,6 +372,7 @@ pub trait Kernel {
         request: &HeadViewArgs<'_>,
     ) -> Result<(u32, UnitRef), ServiceError>;
     /// `unit.refuse`: the kernel's refusal, copied.  # Errors  The service's.
+    #[allow(clippy::too_many_arguments)]
     fn refuse(
         &mut self,
         seq: u32,
@@ -512,9 +414,9 @@ pub struct Accepted {
     /// Why hyper ended the connection, when it ended in an error (its own text: a header-read
     /// timeout, a protocol violation, a malformed request; it repeats no request byte): the words
     /// every stream it ended is told after its own.
-    ended_by: Option<Cow<'static, str>>,
+    ended_by: Option<String>,
     shared: Arc<Mutex<Shared>>,
-    out: super::Counted,
+    out: VecDeque<Piece>,
     ended: bool,
     /// What the far side sent after a switched request, waiting for `detach`.
     leftover: Option<VecDeque<u8>>,
@@ -527,20 +429,21 @@ pub struct Accepted {
     loans: Option<Loans>,
     /// Operations whose original input was consumed before a policy roundtrip.
     policy_input: HashSet<Ticket>,
+    last_policy: Option<Arc<StreamPolicy>>,
     /// Heads handed in but not yet completely copied to a READY answer.
     publishing: Vec<u64>,
     /// Unpublished stream custody held by active operations, absent on ordinary body chunks.
     claimed: Vec<(Ticket, u64)>,
     /// The distinct auth handles the lines call at the peer point, in list order.
-    peer_auths: Arc<[AuthRef]>,
+    peer_auths: Vec<AuthRef>,
     /// How many of them answered CONTINUE.
     peer_done: usize,
     /// A pending peer call's handle, `(ticket, seq)`.
     peer_parked: Option<(Ticket, u32)>,
     /// Successful connection verdicts are reusable only for the exact sealed auth handle.
-    checked_peers: HashSet<(u64, u64)>,
+    checked_peers: Vec<AuthRef>,
     /// A generation's pending connection verdict belongs to one stream and operation.
-    policy_peer_parked: HashMap<(u64, u64), (Ticket, u32, u64)>,
+    policy_peer_parked: Vec<(AuthRef, Ticket, u32, u64)>,
     /// The last completion sequence number issued.
     seq: u32,
     /// The upstream's scheme the auth handle is shown (`SCHEME_*`, never `0`), as the host stated
@@ -560,23 +463,16 @@ pub struct Accepted {
     lead: Vec<u8>,
     /// Bytes owed to the far side that are not hyper's: a whole-connection refusal's.
     owed: VecDeque<u8>,
-    /// The text a stripped request target is spelled in before it is copied into the request
-    /// ([`strip`]): cleared per use, its allocation kept.
-    strip_target: String,
 }
 
 impl Drop for Accepted {
     fn drop(&mut self) {
         self.let_raw_go();
         self.let_leftover_go();
-    }
-}
-
-/// A request's record wipes the body it held as it goes, wherever it goes from (the framing's
-/// drop included): no walk over the streams is needed to wipe them.
-impl Drop for Answer {
-    fn drop(&mut self) {
-        let_held_go(&mut self.held);
+        let mut sh = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        for a in sh.streams.values_mut() {
+            let_held_go(&mut a.held);
+        }
     }
 }
 
@@ -588,32 +484,27 @@ impl Accepted {
         self
     }
 
-    /// Serve an accepted connection at host time `now_ns`, under guest list `lines`, for the cells
-    /// (`begin` takes the list and its peer auths as the instance keeps them: [`Accepted::listed`]).
-    #[cfg(test)]
+    /// Serve an accepted connection at host time `now_ns`, under guest list `lines`.
     #[must_use]
     pub fn accept(now_ns: u64, lines: impl Into<Arc<[Line]>>) -> Self {
         let lines = lines.into();
-        let peers = guest::peers_of(&lines);
-        Self::listed(now_ns, lines, peers)
-    }
-
-    /// Serve an accepted connection at host time `now_ns`, under guest list `lines`, whose
-    /// distinct peer-point auths are `peer_auths` (in list order, [`guest::peers_of`]).
-    #[must_use]
-    pub fn listed(now_ns: u64, lines: Arc<[Line]>, peer_auths: Arc<[AuthRef]>) -> Self {
         let io = HostIo::new(now_ns);
         let shared = Arc::new(Mutex::new(Shared {
-            out: super::Counted::default(),
+            out: VecDeque::new(),
             next: 1,
-            streams: HashMap::default(),
+            streams: HashMap::new(),
             waiting: Vec::new(),
             no_hand_over: false,
-            switched: None,
         }));
+        let mut peer_auths: Vec<AuthRef> = Vec::new();
+        for l in lines.iter().filter(|l| l.points & POINT_PEER != 0) {
+            if !peer_auths.contains(&l.auth) {
+                peer_auths.push(l.auth);
+            }
+        }
         let sh = shared.clone();
         let service =
-            hyper::service::service_fn(move |req: http::Request<Incoming>| serve(&sh, req));
+            hyper::service::service_fn(move |req: http::Request<Incoming>| serve(sh.clone(), req));
         let tasks = Tasks::default();
         let mut builder = auto::Builder::new(tasks.spawner());
         builder
@@ -639,20 +530,21 @@ impl Accepted {
             body_total_ns: u64::MAX,
             ended_by: None,
             shared,
-            out: super::Counted::default(),
+            out: VecDeque::new(),
             ended: false,
             leftover: None,
             raw: Some(Vec::new()),
             lines,
             loans: None,
-            policy_input: HashSet::default(),
+            policy_input: HashSet::new(),
+            last_policy: None,
             publishing: Vec::new(),
             claimed: Vec::new(),
             peer_auths,
             peer_done: 0,
             peer_parked: None,
-            checked_peers: HashSet::default(),
-            policy_peer_parked: HashMap::default(),
+            checked_peers: Vec::new(),
+            policy_peer_parked: Vec::new(),
             seq: 0,
             scheme: SCHEME_PLAIN,
             refused_whole: false,
@@ -661,7 +553,6 @@ impl Accepted {
             spoken: None,
             lead: Vec::new(),
             owed: VecDeque::new(),
-            strip_target: String::new(),
         }
     }
 
@@ -866,19 +757,14 @@ impl Accepted {
     /// cancel is partial).
     pub fn cancel(&mut self, ticket: Ticket) -> bool {
         let mut any = self.policy_input.remove(&ticket);
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: cancel is the host aborting an op; only it sweeps what that op held"
-        )]
-        self.policy_peer_parked.retain(|_, (owner, _, _)| {
+        self.policy_peer_parked.retain(|(_, owner, _, _)| {
             if *owner == ticket {
-                parked_on.push(*auth);
+                any = true;
+                false
+            } else {
+                true
             }
-        }
-        for auth in parked_on {
-            self.policy_peer_parked.remove(&auth);
-            any = true;
-        }
+        });
         if let Some(loans) = &mut self.loans {
             any |= loans.cancel(ticket).is_some();
         }
@@ -887,9 +773,7 @@ impl Accepted {
             any = true;
         }
         let mut sh = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
-        // busbar:expect(bp::fresh_buffer, reason = "error: cancel is the host aborting an op; only it sweeps what that op held")
         let mut aborted = Vec::new();
-        // busbar:expect(bp::state_scan, reason = "error: cancel is the host aborting an op; only it sweeps what that op held")
         for (id, a) in &mut sh.streams {
             if a.loan_ticket == Some(ticket) || a.opened_on == Some(ticket) {
                 aborted.push((*id, a.up && !a.told));
@@ -910,56 +794,16 @@ impl Accepted {
                 any = true;
             }
         }
-        // Each aborted stream leaves its op's list, one at a time, so each unlink reads the links as
-        // the one before left them.
-        for (id, _) in &aborted {
-            let old = sh.streams.get_mut(id).and_then(|a| a.claim.take());
-            unclaim(&mut sh.streams, &mut self.claims, old);
-        }
         if !aborted.is_empty() {
             let aborted_stream = |id: u64| aborted.iter().any(|(stream, _)| *stream == id);
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: cancel is the host aborting an op; only it sweeps what that op held"
-            )]
             sh.out.retain(|piece| !aborted_stream(piece.stream));
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: cancel is the host aborting an op; only it sweeps what that op held"
-            )]
             self.out.retain(|piece| !aborted_stream(piece.stream));
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: cancel is the host aborting an op; only it sweeps what that op held"
-            )]
             self.publishing.retain(|stream| !aborted_stream(*stream));
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: cancel is the host aborting an op; only it sweeps what that op held"
-            )]
             self.claimed.retain(|(_, stream)| !aborted_stream(*stream));
             for (id, up) in aborted {
                 if up {
                     self.out
-                        .push_back(Piece::failure(*id, "the opening operation was cancelled"));
-                }
-            }
-            let mut was = std::mem::take(&mut self.publishing);
-            for (stream, seq) in was.drain(..) {
-                if aborted_stream(stream) {
-                    continue;
-                }
-                if seq < taken {
-                    self.publishing.push_back((stream, seq));
-                    continue;
-                }
-                let head = self
-                    .out
-                    .iter()
-                    .chain(sh.out.iter())
-                    .position(|piece| piece.stream == stream && piece.fields);
-                if let Some(j) = head {
-                    self.publishing.push_back((stream, taken + j as u64));
+                        .push_back(Piece::failure(id, "the opening operation was cancelled"));
                 }
             }
         }
@@ -1017,15 +861,11 @@ impl Accepted {
         }
         let mut sh = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(a) = sh.streams.get_mut(&stream).filter(|a| a.up) else {
-            return Err(Failure::formatted(format_args!(
-                "refuse: no request on stream {stream}"
-            )));
+            return Err(Failure(format!("refuse: no request on stream {stream}")));
         };
         if head_sent {
             let Some(q) = a.reply.as_ref() else {
-                return Err(Failure::formatted(format_args!(
-                    "refuse: stream {stream} sent no head"
-                )));
+                return Err(Failure(format!("refuse: stream {stream} sent no head")));
             };
             let mut q = q.lock().unwrap_or_else(PoisonError::into_inner);
 
@@ -1045,15 +885,15 @@ impl Accepted {
             if bytes.is_empty() && a.gate == Gate::Refused {
                 return Ok(());
             }
-            return Err(Failure::formatted(format_args!(
+            return Err(Failure(format!(
                 "refuse: stream {stream}'s answer already went"
-            ))));
+            )));
         }
         if status == 0 {
             if self.h2 {
-                return Err(Failure::formatted(format_args!(
+                return Err(Failure(format!(
                     "refuse: stream {stream}: an HTTP/1.1 envelope on an HTTP/2 connection"
-                ))));
+                )));
             }
             a.respond = None;
             a.gate = Gate::Refused;
@@ -1067,22 +907,16 @@ impl Accepted {
             return Ok(());
         }
         let status = final_status(status, false).map_or(500, |s| s.as_u16());
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the host refusing a stream answers its refusal body, copied once into the answer"
-        )]
         let framed = frame_refusal(
             a,
             RefusalCopy {
                 status: u32::from(status),
                 fields: Vec::new(),
-                body: Vec::from(bytes),
+                body: bytes.to_vec(),
             },
         );
         if !framed {
-            return Err(Failure::formatted(format_args!(
-                "refuse: {status} is no answer"
-            )));
+            return Err(Failure(format!("refuse: {status} is no answer")));
         }
         let_unread_body_go(a);
         a.gate = Gate::Refused;
@@ -1130,15 +964,13 @@ impl Accepted {
         let mut sh = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
 
         let Some(a) = sh.streams.get_mut(&stream).filter(|a| a.up) else {
-            return Err(Failure::formatted(format_args!(
-                "emit: no request on stream {stream}"
-            )));
+            return Err(Failure(format!("emit: no request on stream {stream}")));
         };
         if a.respond.is_some() {
             let code = final_status(status, a.upgrade.is_some()).ok_or_else(|| {
-                Failure::formatted(format_args!(
+                Failure(format!(
                     "emit: {status} is not a supported final HTTP status"
-                )))
+                ))
             })?;
             let mut b = http::Response::builder().status(code);
 
@@ -1157,9 +989,9 @@ impl Accepted {
                 ended: end,
                 ..ReplyQ::default()
             }));
-            let resp = b.body(Reply(q.clone(), None)).map_err(|e| {
-                Failure::formatted(format_args!("emit: the head is not an answer: {e}"))
-            })?;
+            let resp = b
+                .body(Reply(q.clone(), None))
+                .map_err(|e| Failure(format!("emit: the head is not an answer: {e}")))?;
             {
                 let mut queue = q.lock().unwrap_or_else(PoisonError::into_inner);
                 queue.bodyless = a.head_method
@@ -1190,8 +1022,7 @@ impl Accepted {
                     && code != http::StatusCode::NOT_MODIFIED
                     && (!a.h1 || !resp.headers().contains_key(http::header::CONTENT_LENGTH));
                 if a.h1 {
-                    let mut names = HashSet::default();
-                    names.extend(
+                    queue.trailer_names = Some(
                         resp.headers()
                             .get_all(http::header::TRAILER)
                             .iter()
@@ -1199,9 +1030,9 @@ impl Accepted {
                             .flat_map(|value| value.split(','))
                             .filter_map(|name| {
                                 http::HeaderName::from_bytes(name.trim().as_bytes()).ok()
-                            }),
+                            })
+                            .collect(),
                     );
-                    queue.trailer_names = Some(names);
                 }
             }
             let Some(respond) = a.respond.take() else {
@@ -1211,29 +1042,23 @@ impl Accepted {
             if let Some(mut raw) = self.raw.take() {
                 raw.zeroize();
             }
-            let switched = code.as_u16() == SWITCHING_PROTOCOLS && a.upgrade.is_some();
-            a.switched = switched;
+            a.switched = code.as_u16() == SWITCHING_PROTOCOLS && a.upgrade.is_some();
             a.reply = Some(q);
 
             let _ = respond.send(resp);
             if end {
                 let_unread_body_go(a);
             }
-            if switched {
-                sh.switched = Some(stream);
-            }
             return Ok(false);
         }
         let Some(q) = a.reply.as_ref() else {
-            return Err(Failure::formatted(format_args!(
-                "emit: stream {stream} has no answer"
-            )));
+            return Err(Failure(format!("emit: stream {stream} has no answer")));
         };
         let mut q = q.lock().unwrap_or_else(PoisonError::into_inner);
         if q.ended {
-            return Err(Failure::formatted(format_args!(
+            return Err(Failure(format!(
                 "emit: stream {stream}'s answer already ended"
-            ))));
+            )));
         }
         // Hyper can release a fixed-length body as soon as its declared bytes are consumed.
         // Only the host's empty logical End may follow that completed wire body.
@@ -1280,9 +1105,7 @@ impl Accepted {
         }
         let mut shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(answer) = shared.streams.get_mut(&stream).filter(|answer| answer.up) else {
-            return Err(Failure::formatted(format_args!(
-                "emit: no request on stream {stream}"
-            )));
+            return Err(Failure(format!("emit: no request on stream {stream}")));
         };
         if answer.respond.is_some() {
             return Err(Failure("emit: trailers precede the answer head".into()));
@@ -1341,10 +1164,12 @@ impl Accepted {
     /// selecting a yield so bytes copied into that yield are counted only by the host.
     pub fn retained_input(&self) -> usize {
         let shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
-        let queued = self.out.queued().saturating_add(shared.out.queued());
-        self.io
-            .pending_input()
-            .saturating_add(usize::try_from(queued).unwrap_or(usize::MAX))
+        self.out
+            .iter()
+            .chain(&shared.out)
+            .fold(self.io.pending_input(), |n, p| {
+                n.saturating_add(p.bytes.len())
+            })
     }
 
     /// Drive the connection at host time `now_ns` until nothing inside it has more to do.
@@ -1369,7 +1194,7 @@ impl Accepted {
             if let Some(c) = conn.as_mut() {
                 if let Poll::Ready(r) = c.as_mut().poll(cx) {
                     if let Err(e) = r {
-                        *ended_by = Some(Failure::formatted(format_args!("{e}")).0);
+                        *ended_by = Some(e.to_string());
                     }
                     *conn = None;
                     *ended = true;
@@ -1384,70 +1209,92 @@ impl Accepted {
             Ok::<(), Failure>(())
         });
         let mut sh = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
-        let Shared { out, streams, .. } = &mut *sh;
-        let (ended, cause) = (self.ended, self.ended_by.as_deref());
-        // ONE pass over the streams: each one's end with the connection, abandonment by the far
-        // side and writability settled in turn, and a finished record taken out as it is met.
-        let gone = streams.extract_if(|s, a| {
-            let s = *s;
-            if ended && a.up && !a.asked && !a.told && !a.switched {
-                a.asked = true;
-                a.told = true;
-                out.push_back(Piece::failure(
+        if self.ended {
+            let open: Vec<u64> = sh
+                .streams
+                .iter()
+                .filter(|(_, a)| a.up && !a.asked && !a.told && !a.switched)
+                .map(|(s, _)| *s)
+                .collect();
+            for s in open {
+                if let Some(a) = sh.streams.get_mut(&s) {
+                    a.asked = true;
+                    a.told = true;
+                }
+                sh.out.push_back(Piece::failure(
                     s,
-                    &with_cause("the connection ended before the request was whole", cause),
+                    &with_cause(
+                        "the connection ended before the request was whole",
+                        self.ended_by.as_deref(),
+                    ),
                 ));
             }
-            if given_up(a) {
-                let tell = (a.up || a.policy.is_some() || a.loan_ticket.is_some()) && !a.told;
-                a.told = true;
-                a.respond = None;
-                a.body = None;
-                a.asked = true;
-                if let Some(q) = a.reply.as_ref() {
-                    let mut q = q.lock().unwrap_or_else(PoisonError::into_inner);
-                    q.chunks.clear();
-                    q.queued = 0;
-                    q.ended = true;
-                }
-                if !matches!(a.gate, Gate::Admitted | Gate::Refused) {
-                    a.gate = Gate::Failed;
-                }
-                let_held_go(&mut a.held);
-                if tell {
-                    out.push_back(Piece::failure(
-                        s,
-                        &with_cause("the far side gave the stream up", cause),
-                    ));
-                }
+        }
+
+        let abandoned: Vec<u64> = sh
+            .streams
+            .iter()
+            .filter(|(_, a)| given_up(a))
+            .map(|(s, _)| *s)
+            .collect();
+        for s in abandoned {
+            let Some(a) = sh.streams.get_mut(&s) else {
+                continue;
+            };
+            let tell = (a.up || a.policy.is_some() || a.loan_ticket.is_some()) && !a.told;
+            a.told = true;
+            a.respond = None;
+            a.body = None;
+            a.asked = true;
+            if let Some(q) = a.reply.as_ref() {
+                let mut q = q.lock().unwrap_or_else(PoisonError::into_inner);
+                q.chunks.clear();
+                q.queued = 0;
+                q.ended = true;
             }
+            if !matches!(a.gate, Gate::Admitted | Gate::Refused) {
+                a.gate = Gate::Failed;
+            }
+            let_held_go(&mut a.held);
+            if tell {
+                sh.out.push_back(Piece::failure(
+                    s,
+                    &with_cause("the far side gave the stream up", self.ended_by.as_deref()),
+                ));
+            }
+        }
+        let mut writable = Vec::new();
+        for (s, a) in &sh.streams {
             if let Some(q) = &a.reply {
                 let mut q = q.lock().unwrap_or_else(PoisonError::into_inner);
                 if q.full && q.queued < REPLY_LOW_WATER {
                     q.full = false;
-                    out.push_back(Piece::writable(s));
+                    writable.push(*s);
                 }
             }
-            finished(a)
-        });
-        for (s, mut a) in gone {
-            if let (Some(loans), Some(ticket)) = (&mut self.loans, a.loan_ticket) {
-                loans.cancel(ticket);
-            }
-            if let Some(key) = a.peer_key {
-                if self
-                    .policy_peer_parked
-                    .get(&key)
-                    .is_some_and(|(_, _, stream)| *stream == s)
-                {
-                    self.policy_peer_parked.remove(&key);
-                }
-            }
-            self.claimed.retain(|(_, stream)| *stream != s);
-            self.publishing.retain(|stream| *stream != s);
-            let_held_go(&mut a.held);
         }
-        self.out.append(out);
+        for s in writable {
+            sh.out.push_back(Piece::writable(s));
+        }
+        let gone: Vec<u64> = sh
+            .streams
+            .iter()
+            .filter(|(_, a)| finished(a))
+            .map(|(s, _)| *s)
+            .collect();
+        for s in gone {
+            if let Some(mut a) = sh.streams.remove(&s) {
+                if let (Some(loans), Some(ticket)) = (&mut self.loans, a.loan_ticket) {
+                    loans.cancel(ticket);
+                }
+                self.policy_peer_parked
+                    .retain(|(_, _, _, stream)| *stream != s);
+                self.claimed.retain(|(_, stream)| *stream != s);
+                self.publishing.retain(|stream| *stream != s);
+                let_held_go(&mut a.held);
+            }
+        }
+        self.out.append(&mut sh.out);
         drop(sh);
         self.bound_raw();
         self.arm_idle(now_ns);
@@ -1467,8 +1314,9 @@ impl Accepted {
             .shared
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .switched
-            .is_some();
+            .streams
+            .values()
+            .any(|a| a.switched);
         if self.leftover.is_none() && !switched {
             if let Some(raw) = self.raw.take() {
                 let mut raw = zeroize::Zeroizing::new(raw);
@@ -1484,12 +1332,13 @@ impl Accepted {
             }
         }
         if self.leftover.is_none() {
-            let owed = {
-                let sh = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
-                sh.switched
-                    .and_then(|s| sh.streams.get(&s))
-                    .is_some_and(|a| a.upgrade.is_some())
-            };
+            let owed = self
+                .shared
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .streams
+                .values()
+                .any(|a| a.switched && a.upgrade.is_some());
             if !owed {
                 return Ok(None);
             }
@@ -1507,8 +1356,7 @@ impl Accepted {
                 }
                 if got.is_none() {
                     let mut sh = shared.lock().unwrap_or_else(PoisonError::into_inner);
-                    let switched = sh.switched;
-                    if let Some(a) = switched.and_then(|s| sh.streams.get_mut(&s)) {
+                    if let Some(a) = sh.streams.values_mut().find(|a| a.switched) {
                         if let Some(up) = a.upgrade.as_mut() {
                             if let Poll::Ready(r) = Pin::new(up).poll(cx) {
                                 a.upgrade = None;
@@ -1522,8 +1370,8 @@ impl Accepted {
             let Some(upgraded) = got else {
                 return Err(Failure("detach: the switch has not completed".into()));
             };
-            let mut upgraded = upgraded
-                .map_err(|e| Failure::formatted(format_args!("detach: the switch failed: {e}")))?;
+            let mut upgraded =
+                upgraded.map_err(|e| Failure(format!("detach: the switch failed: {e}")))?;
 
             let mut rest = zeroize::Zeroizing::new(Vec::new());
             let waker = Waker::noop();
@@ -1569,7 +1417,7 @@ impl Owed for Accepted {
         self.io.wire_pending() || !self.owed.is_empty()
     }
     fn pieces(&mut self) -> &mut VecDeque<Piece> {
-        &mut self.out.pieces
+        &mut self.out
     }
     fn next_deadline(&self) -> Option<u64> {
         self.io.next_deadline()
@@ -1583,7 +1431,7 @@ impl Owed for Accepted {
 /// up once admitted, its body pumped up as it arrives), and the answer waits for the host's first
 /// emit on its stream, or is the kernel's refusal.
 fn serve(
-    sh: &Mutex<Shared>,
+    sh: Arc<Mutex<Shared>>,
     mut req: http::Request<Incoming>,
 ) -> BoxFut<Result<http::Response<Reply>, std::io::Error>> {
     let h1 = req.version() != http::Version::HTTP_2;
@@ -1623,16 +1471,12 @@ fn serve(
                 policy: None,
                 loan_ticket: None,
                 opened_on: None,
-                claim: None,
-                peer_wait: None,
-                head_seq: 0,
                 held: Vec::new(),
                 held_whole: false,
                 held_over: false,
                 clock: None,
                 unit: UnitRef::NONE,
                 parked: None,
-                peer_key: None,
                 up: false,
                 told: false,
             },
@@ -1670,9 +1514,9 @@ fn carry_bodies(sh: &mut Shared, lines: &[Line], bounds: &Bounds<'_>, cx: &mut C
             continue;
         }
         while let Some(body) = a.body.as_mut() {
-            let broke: Cow<'static, str> = match Pin::new(&mut *body).poll_frame(cx) {
+            let broke = match Pin::new(&mut *body).poll_frame(cx) {
                 Poll::Pending => match bounds.polled(a, None) {
-                    Some(why) => Cow::Borrowed(why),
+                    Some(why) => why.to_owned(),
                     None => break,
                 },
 
@@ -1685,11 +1529,11 @@ fn carry_bodies(sh: &mut Shared, lines: &[Line], bounds: &Bounds<'_>, cx: &mut C
                         }
                     }
                     match bounds.polled(a, Some(got)) {
-                        Some(why) => Cow::Borrowed(why),
+                        Some(why) => why.to_owned(),
                         None => continue,
                     }
                 }
-                Poll::Ready(Some(Err(e))) => Failure::formatted(format_args!("{e}")).0,
+                Poll::Ready(Some(Err(e))) => e.to_string(),
                 Poll::Ready(None) => {
                     out.push_back(Piece::end(*id));
                     a.body = None;
@@ -1793,41 +1637,37 @@ fn head_view<'a>(
 /// The head's field lines as `(name, value)`: names lowercased, a repeated name's lines grouped at
 /// its first position (the header map's order), not in arrival order.
 fn field_lines(parts: &http::request::Parts) -> Vec<(&str, &[u8])> {
-    let mut lines = Vec::with_capacity(parts.headers.len());
-    lines.extend(
-        parts
-            .headers
-            .iter()
-            .map(|(n, v)| (n.as_str(), v.as_bytes())),
-    );
-    lines
+    parts
+        .headers
+        .iter()
+        .map(|(n, v)| (n.as_str(), v.as_bytes()))
+        .collect()
 }
 
 /// Strip from `parts` what the auth named: every field line it names (ASCII case-insensitively)
-/// and every query key (case-sensitively), the target rewritten without those keys: spelled in
-/// `target` (the framing's own text, its allocation kept from request to request), then copied
-/// into the request's.
-fn strip(
-    parts: &mut http::request::Parts,
-    names: &[(String, Place)],
-    target: &mut String,
-) -> Result<(), Failure> {
-    guest::strip_fields(&mut parts.headers, names);
+/// and every query key (case-sensitively), the target rewritten without those keys.
+fn strip(parts: &mut http::request::Parts, names: &[(String, Place)]) -> Result<(), Failure> {
+    let gone: Vec<http::HeaderName> = parts
+        .headers
+        .keys()
+        .filter(|n| guest::strips_field(n.as_str(), names))
+        .cloned()
+        .collect();
+    for n in gone {
+        parts.headers.remove(&n);
+    }
     if names.iter().any(|(_, p)| *p == Place::Query) {
         if let Some(q) = parts.uri.query() {
-            target.clear();
-            target.push_str(parts.uri.path());
-            target.push('?');
-            if !guest::stripped_query(q, names, target) {
-                target.pop();
-            }
+            let target = match guest::stripped_query(q, names) {
+                Some(kept) => format!("{}?{kept}", parts.uri.path()),
+                None => parts.uri.path().to_owned(),
+            };
             let mut up = parts.uri.clone().into_parts();
             up.path_and_query = Some(
-                http::uri::PathAndQuery::try_from(target.as_str())
-                    .map_err(|e| Failure::formatted(format_args!("strip: {e}")))?,
+                http::uri::PathAndQuery::try_from(target)
+                    .map_err(|e| Failure(format!("strip: {e}")))?,
             );
-            parts.uri = http::Uri::from_parts(up)
-                .map_err(|e| Failure::formatted(format_args!("strip: {e}")))?;
+            parts.uri = http::Uri::from_parts(up).map_err(|e| Failure(format!("strip: {e}")))?;
         }
     }
     Ok(())
@@ -1857,7 +1697,6 @@ fn frame_refusal(a: &mut Answer, r: RefusalCopy) -> bool {
         chunks: if r.body.is_empty() {
             VecDeque::new()
         } else {
-            // busbar:expect(bp::into_alloc, reason = "error: a refused request's answer is the refusal's body, queued once as it is framed")
             VecDeque::from([Bytes::from(r.body)])
         },
         ..ReplyQ::default()
@@ -1906,20 +1745,17 @@ impl Accepted {
                     return did;
                 }
                 Poll::Ready(Ok((FLOW_CONTINUE, ..))) => {
-                    self.checked_peers.insert(auth_key(auth));
+                    if !self.checked_peers.contains(&auth) {
+                        self.checked_peers.push(auth);
+                    }
                     self.peer_done += 1;
                     did.moved = true;
                 }
 
                 Poll::Ready(result) => {
                     self.ended_by = Some(match result {
-                        Err(error) => {
-                            Failure::formatted(format_args!(
-                                "the opening peer policy service failed: {error:?}"
-                            ))
-                            .0
-                        }
-                        Ok(_) => Cow::Borrowed("the opening peer policy was refused"),
+                        Err(error) => format!("the opening peer policy service failed: {error:?}"),
+                        Ok(_) => "the opening peer policy was refused".to_owned(),
                     });
                     self.conn = None;
                     self.ended = true;
@@ -1975,15 +1811,19 @@ impl Accepted {
                 a.loan_ticket = Some(k.ticket());
                 match k.open_policy(loans, id) {
                     Ok(Some(loan)) => {
-                        a.policy = Some(loan);
+                        let policy = match &self.last_policy {
+                            Some(cached) if Arc::ptr_eq(&cached.loan, &loan) => Arc::clone(cached),
+                            _ => {
+                                let lines = loan.lines.iter().map(Line::from_policy).collect();
+                                let policy = Arc::new(StreamPolicy { loan, lines });
+                                self.last_policy = Some(Arc::clone(&policy));
+                                policy
+                            }
+                        };
+                        a.policy = Some(policy);
                         a.loan_ticket = None;
-                        opened(
-                            &mut sh.streams,
-                            &mut self.claims,
-                            id,
-                            (&mut a.opened_on, &mut a.claim),
-                            k.ticket(),
-                        );
+                        a.opened_on = Some(k.ticket());
+                        self.claimed.push((k.ticket(), id));
                     }
                     Ok(None) => {
                         self.policy_input.insert(k.ticket());
@@ -2008,13 +1848,12 @@ impl Accepted {
                 }
             }
 
-            let held = &mut *sh;
-            self.admit_one(id, &mut a, &mut held.out, &mut held.streams, k, &mut did);
+            self.admit_one(id, &mut a, &mut sh.out, k, &mut did);
 
             did.moved |= a.gate != before;
             let done = matches!(a.gate, Gate::Admitted | Gate::Refused | Gate::Failed);
             if a.gate == Gate::Admitted && before != Gate::Admitted && a.opened_on.is_some() {
-                self.publishing.push_back((id, a.head_seq));
+                self.publishing.push(id);
             }
             if a.gate == Gate::Refused {
                 self.let_raw_go();
@@ -2030,21 +1869,21 @@ impl Accepted {
     /// A completed operation no longer owns an unadmitted stream's cancellation.
     pub fn operation_done(&mut self, ticket: Ticket) {
         self.policy_input.remove(&ticket);
-        // The op's own list: exactly the streams whose `opened_on` it is.
-        let Some(first) = self.claims.remove(&ticket) else {
+        if self.claimed.is_empty() {
             return;
-        };
-        let mut sh = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut at = Some(first);
-        while let Some(stream) = at {
-            let Some(a) = sh.streams.get_mut(&stream) else {
-                break;
-            };
-            at = a.claim.take().and_then(|claim| claim.next);
-            if a.opened_on == Some(ticket) {
-                a.opened_on = None;
-            }
         }
+        let mut sh = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        self.claimed.retain(|(owner, stream)| {
+            if *owner != ticket {
+                return true;
+            }
+            if let Some(a) = sh.streams.get_mut(stream) {
+                if a.opened_on == Some(ticket) {
+                    a.opened_on = None;
+                }
+            }
+            false
+        });
     }
 
     /// A whole head copied into READY is no longer owned by the opening operation's cancel.
@@ -2052,21 +1891,20 @@ impl Accepted {
         if self.publishing.is_empty() {
             return;
         }
-        // Heads were queued in order, so those the host has taken are at the front; a head still
-        // in a queue (even partly copied) is still pending.
-        let taken = self.out.count() - self.out.len() as u64;
         let mut sh = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
-        while let Some(&(stream, seq)) = self.publishing.front() {
-            if seq >= taken {
-                break;
+        let out = &self.out;
+        self.publishing.retain(|stream| {
+            let pending = out
+                .iter()
+                .chain(sh.out.iter())
+                .any(|piece| piece.stream == *stream && piece.fields);
+            if !pending {
+                if let Some(a) = sh.streams.get_mut(stream) {
+                    a.opened_on = None;
+                }
             }
-            self.publishing.pop_front();
-            let old = sh.streams.get_mut(&stream).and_then(|a| {
-                a.opened_on = None;
-                a.claim.take()
-            });
-            unclaim(&mut sh.streams, &mut self.claims, old);
-        }
+            pending
+        });
     }
 
     /// Take request `id` as far through the guest list as it can go now.
@@ -2074,8 +1912,7 @@ impl Accepted {
         &mut self,
         id: u64,
         a: &mut Answer,
-        out: &mut super::Counted,
-        streams: &mut HashMap<u64, Answer>,
+        out: &mut VecDeque<Piece>,
         k: &mut dyn Kernel,
         did: &mut Admitted,
     ) {
@@ -2084,7 +1921,7 @@ impl Accepted {
         let default_lines = self.lines.clone();
         let lines = policy
             .as_ref()
-            .map_or_else(|| default_lines.as_ref(), |p| p.lines.as_slice());
+            .map_or(default_lines.as_ref(), |p| p.lines.as_ref());
         loop {
             let Some(parts) = a.parts.as_ref() else {
                 return;
@@ -2124,7 +1961,7 @@ impl Accepted {
                         Matched::Line(n) => {
                             let points = lines[n].points;
                             if points & POINT_PEER != 0
-                                && !self.checked_peers.contains(&auth_key(lines[n].auth))
+                                && !self.checked_peers.contains(&lines[n].auth)
                             {
                                 Gate::Peer(n)
                             } else {
@@ -2136,27 +1973,28 @@ impl Accepted {
                 }
                 Gate::Peer(n) => {
                     let auth = lines[n].auth;
-                    if self.checked_peers.contains(&auth_key(auth)) {
+                    if self.checked_peers.contains(&auth) {
                         a.gate = request_gate(lines[n].points, n);
                         continue;
                     }
                     if k.ticket().is_none() {
                         return;
                     }
-                    let pending = self.policy_peer_parked.get(&auth_key(auth)).copied();
+                    let pending = self
+                        .policy_peer_parked
+                        .iter()
+                        .find(|(held, _, _, _)| *held == auth)
+                        .copied();
                     let seq = match pending {
-                        Some((ticket, seq, stream)) if ticket == k.ticket() && stream == id => seq,
+                        Some((_, ticket, seq, stream)) if ticket == k.ticket() && stream == id => {
+                            seq
+                        }
                         Some(_) => return,
                         None => self.next_seq(),
                     };
                     if a.opened_on != Some(k.ticket()) {
-                        opened(
-                            streams,
-                            &mut self.claims,
-                            id,
-                            (&mut a.opened_on, &mut a.claim),
-                            k.ticket(),
-                        );
+                        a.opened_on = Some(k.ticket());
+                        self.claimed.push((k.ticket(), id));
                     }
                     a.parked = None;
                     let answer = k.auth_call(
@@ -2168,18 +2006,17 @@ impl Accepted {
                         &HeadViewArgs::default(),
                         None,
                     );
-                    self.policy_peer_parked.remove(&auth_key(auth));
+                    self.policy_peer_parked
+                        .retain(|(held, _, _, _)| *held != auth);
                     match answer {
                         Poll::Pending => {
-                            self.policy_peer_parked
-                                .insert(auth_key(auth), (k.ticket(), seq, id));
-                            a.peer_key = Some(auth_key(auth));
+                            self.policy_peer_parked.push((auth, k.ticket(), seq, id));
                             a.parked = Some((k.ticket(), seq));
                             did.parked = true;
                             return;
                         }
                         Poll::Ready(Ok((FLOW_CONTINUE, ..))) => {
-                            self.checked_peers.insert(auth_key(auth));
+                            self.checked_peers.push(auth);
                             a.gate = request_gate(lines[n].points, n);
                         }
                         Poll::Ready(Ok(_)) => {
@@ -2219,13 +2056,8 @@ impl Accepted {
                     };
                     a.parked = None;
                     if a.policy.is_some() && a.opened_on != Some(k.ticket()) {
-                        opened(
-                            streams,
-                            &mut self.claims,
-                            id,
-                            (&mut a.opened_on, &mut a.claim),
-                            k.ticket(),
-                        );
+                        a.opened_on = Some(k.ticket());
+                        self.claimed.push((k.ticket(), id));
                     }
                     let fields = field_lines(parts);
                     let view = head_view(parts, &fields, self.scheme);
@@ -2240,10 +2072,7 @@ impl Accepted {
                         }
                         Poll::Ready(Ok((flow, unit, names))) => {
                             a.unit = unit;
-                            let stripped = a
-                                .parts
-                                .as_mut()
-                                .map_or(Ok(()), |p| strip(p, &names, &mut self.strip_target));
+                            let stripped = a.parts.as_mut().map_or(Ok(()), |p| strip(p, &names));
                             if stripped.is_err() {
                                 return fail(a, did);
                             }
@@ -2282,7 +2111,6 @@ impl Accepted {
                                     did,
                                 );
                             }
-                            a.head_seq = self.out.count() + out.len() as u64;
                             go_up(id, a, out);
                             did.moved = true;
                         }
@@ -2373,11 +2201,6 @@ fn final_status(status: u32, upgrade_asked: bool) -> Option<http::StatusCode> {
     ok.then(|| http::StatusCode::from_u16(code).ok()).flatten()
 }
 
-/// An auth handle as a set key: its id and its mac, the two words that name it.
-const fn auth_key(auth: AuthRef) -> (u64, u64) {
-    (auth.id, auth.mac)
-}
-
 /// Let a held body go: zeroised, and its allocation freed, not kept for a record that may outlive
 /// it.
 fn let_held_go(held: &mut Vec<u8>) {
@@ -2419,10 +2242,10 @@ fn given_up(a: &Answer) -> bool {
 
 /// A stream's failure `words`, followed by why hyper ended the connection, where it ended in an
 /// error.
-fn with_cause(words: &'static str, cause: Option<&str>) -> Cow<'static, str> {
+fn with_cause(words: &str, cause: Option<&str>) -> String {
     match cause {
-        Some(cause) => Failure::formatted(format_args!("{words}: {cause}")).0,
-        None => Cow::Borrowed(words),
+        Some(cause) => format!("{words}: {cause}"),
+        None => words.to_owned(),
     }
 }
 
@@ -2439,7 +2262,7 @@ fn fail(a: &mut Answer, did: &mut Admitted) {
 
 /// Request `id` is admitted: its stripped head goes up, then any body held for its auth (whole),
 /// and the rest of its body follows as it arrives.
-fn go_up(id: u64, a: &mut Answer, out: &mut super::Counted) {
+fn go_up(id: u64, a: &mut Answer, out: &mut VecDeque<Piece>) {
     let Some(parts) = a.parts.take() else {
         return;
     };
@@ -2464,14 +2287,19 @@ fn go_up(id: u64, a: &mut Answer, out: &mut super::Counted) {
 
 /// The accepted request keeps every decoded field left after the auth's declared stripping.
 /// `unit.hand_in` accepted this exact head, and the host claims that same request before serving
-/// it. Its field block, target and authority share ONE wiped buffer.
+/// it.
 fn head_piece(stream: u64, parts: &http::request::Parts) -> Piece {
+    let target = parts
+        .uri
+        .path_and_query()
+        .map_or_else(|| parts.uri.to_string(), |p| p.as_str().to_owned());
     let authority = head_view(
         parts,
         &[],
         busbar_contract::abi::host::service::SCHEME_UNDECLARED,
     )
-    .authority;
+    .authority
+    .to_owned();
     let mut block = zeroize::Zeroizing::new(Vec::new());
     for (name, value) in &parts.headers {
         extend_wiped(&mut block, name.as_str().as_bytes());
@@ -2479,34 +2307,14 @@ fn head_piece(stream: u64, parts: &http::request::Parts) -> Piece {
         extend_wiped(&mut block, value.as_bytes());
         extend_wiped(&mut block, fields::LINE_END);
     }
-    let fields_end = block.len();
-    match parts.uri.path_and_query() {
-        Some(p) => extend_wiped(&mut block, p.as_str().as_bytes()),
-        None => {
-            let _ = write!(Wiped(&mut block), "{}", parts.uri);
-        }
-    }
-    let target_end = block.len();
-    extend_wiped(&mut block, authority.as_bytes());
-    let held = super::engine::held_bytes(block);
     Piece {
         head: Some(HeadWords {
             method: Bytes::copy_from_slice(parts.method.as_str().as_bytes()),
-            target: held.slice(fields_end..target_end),
-            authority: held.slice(target_end..),
+            target: super::engine::held_bytes(zeroize::Zeroizing::new(target.into_bytes())),
+            authority: super::engine::held_bytes(zeroize::Zeroizing::new(authority.into_bytes())),
             reason: Bytes::new(),
         }),
-        ..Piece::fields(stream, held.slice(..fields_end))
-    }
-}
-
-/// Text written onto the end of a wiped buffer ([`extend_wiped`]).
-struct Wiped<'a>(&'a mut Vec<u8>);
-
-impl std::fmt::Write for Wiped<'_> {
-    fn write_str(&mut self, s: &str) -> std::fmt::Result {
-        extend_wiped(self.0, s.as_bytes());
-        Ok(())
+        ..Piece::fields(stream, super::engine::held_bytes(block))
     }
 }
 
