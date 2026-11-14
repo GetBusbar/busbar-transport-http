@@ -22,7 +22,6 @@ use hyper::client::conn::{http1, http2};
 use hyper::rt::{Executor, Sleep};
 use zeroize::Zeroizing;
 
-use crate::raw::Head;
 use crate::{complete_message, request_target, retry_after_secs, EgressHead};
 
 /// Which HTTP a framing speaks, as connection security (or the operator's cleartext key) agreed it.
@@ -432,8 +431,8 @@ impl Framing {
             .map_err(|e| Failure(format!("request message: {e}")))?;
         let Some(whole) = raw else { return Ok(()) };
 
-        let parsed = Head::from_spans(&buf[..whole.head_end], whole.spans)
-            .ok_or_else(|| Failure("request message: unparsable request head".into()))?;
+        // The head complete_message parsed once (LINT-RULES R27), viewed over the same bytes.
+        let parsed = whole.head.view(&buf[..whole.head_end]);
 
         let target = request_target(&self.dial, parsed.path, !self.carried)
             .map_err(|e| Failure(format!("request target: {e}")))?;
