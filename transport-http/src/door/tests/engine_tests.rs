@@ -1399,3 +1399,38 @@ fn an_expired_h2_request_discards_remaining_fragments_until_end() {
     assert!(!h2_frame_types(&f.take_wire(usize::MAX)).contains(&1));
     assert_eq!(f.pieces().iter().filter(|piece| piece.failed).count(), 1);
 }
+
+/// LINT-RULES R27 `head-parsed-twice` (LR-126): an HTTP request head is parsed once per message,
+/// however many `emit` calls it arrives in; the request built for the far end reads that parse.
+#[test]
+fn head_parsed_once() {
+    let message: &[u8] =
+        b"POST /x?q=1 HTTP/1.1\r\nHost: h\r\nx-one: 1\r\nContent-Length: 2\r\n\r\nhi";
+    for cuts in [vec![message.len()], vec![5, 30, message.len()]] {
+        let mut f = Framing::dial("http://127.0.0.1:9", Proto::H1, posture(30), 0).expect("dial");
+        crate::raw::HEAD_PARSES.with(|n| n.set(0));
+        let mut from = 0;
+        for (i, to) in cuts.iter().enumerate() {
+            f.emit(1, &message[from..*to], i + 1 == cuts.len(), 0, 0)
+                .expect("emit");
+            from = *to;
+        }
+        assert_eq!(
+            crate::raw::HEAD_PARSES.with(std::cell::Cell::get),
+            1,
+            "one head, one parse (cuts {cuts:?})"
+        );
+        let Stage::Queued(request, _) = &f
+            .exchanges
+            .iter()
+            .find(|(stream, _)| *stream == 1)
+            .expect("the exchange")
+            .1
+        else {
+            panic!("the request was not built")
+        };
+        assert_eq!(request.method(), http::Method::POST);
+        assert_eq!(request.uri().path_and_query().unwrap().as_str(), "/x?q=1");
+        assert_eq!(request.headers()["x-one"], "1");
+    }
+}

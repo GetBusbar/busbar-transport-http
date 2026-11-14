@@ -18,15 +18,10 @@ pub(crate) struct Head<'a> {
     http10: bool,
 }
 
-/// Where a parsed [`Head`]'s parts lie in the bytes it was read from, so the same head is read
-/// back from the same bytes without parsing (and validating) it a second time
-/// ([`Head::from_spans`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Spans {
-    method: usize,
-    path: Option<(usize, usize)>,
-    block: usize,
-    http10: bool,
+/// Heads parsed on this thread (test builds only): `head_parsed_once` reads it.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static HEAD_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// How a request's body is framed, as its head declares it.
@@ -89,6 +84,8 @@ impl<'a> Head<'a> {
     /// Read the head at the front of `bytes`, which may end exactly at the header terminator or
     /// carry the body after it.
     pub(crate) fn parse(bytes: &'a [u8]) -> Result<Self, &'static str> {
+        #[cfg(test)]
+        HEAD_PARSES.with(|n| n.set(n.get() + 1));
         const UNPARSABLE: &str = "unparsable request head";
         let block = memchr::memmem::find(bytes, b"\r\n\r\n").map_or(bytes, |p| &bytes[..p + 2]);
         // `lines` drops empty elements, so a blank line partway through the block would otherwise
