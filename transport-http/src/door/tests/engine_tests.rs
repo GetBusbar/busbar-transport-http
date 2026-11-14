@@ -21,26 +21,14 @@ fn credential_flags_reach_the_final_header_values_after_partial_head_reparse() {
     )
     .unwrap();
     f.emit(1, &bytes[7..], true, 0, 0).unwrap();
-    let Stage::Queued(request, _) = &f
-        .exchanges
-        .iter()
-        .find(|(stream, _)| *stream == 1)
-        .unwrap()
-        .1
-    else {
+    let Stage::Queued(request, _) = &f.exchanges[&1_u64] else {
         panic!("the real HTTP request was not built")
     };
     let values: Vec<_> = request.headers().get_all("x-api-key").iter().collect();
     assert_eq!(values.len(), 2);
     assert!(values.iter().all(|value| value.is_sensitive()));
     assert!(!request.headers()["x-public"].is_sensitive());
-    let Stage::Queued(public, _) = &f
-        .exchanges
-        .iter()
-        .find(|(stream, _)| *stream == 3)
-        .unwrap()
-        .1
-    else {
+    let Stage::Queued(public, _) = &f.exchanges[&3_u64] else {
         panic!("the public request was not built")
     };
     assert!(!public.headers()["x-api-key"].is_sensitive());
@@ -66,7 +54,7 @@ fn an_empty_opening_emit_retains_its_classification_for_the_later_head() {
         0,
     )
     .unwrap();
-    let Stage::Queued(request, _) = &f.exchanges[0].1 else {
+    let Stage::Queued(request, _) = &f.exchanges[0] else {
         panic!("the request head was not built")
     };
     assert!(request.headers()["x-key"].is_sensitive());
@@ -1332,7 +1320,7 @@ fn queued_request_body_ownership_is_wiped_when_the_framing_is_dropped() {
             b"POST / HTTP/1.1\r\nhost: peer.test\r\ncontent-length: 14\r\n\r\nrequest-secret"
         };
         framing.emit(1, request, true, 0, 0).unwrap();
-        assert!(matches!(framing.exchanges[0].1, Stage::Queued(..)));
+        assert!(matches!(framing.exchanges[0], Stage::Queued(..)));
         drop(framing);
 
         probe.finish().assert_wiped_on_linux(&[if chunked {
@@ -1384,7 +1372,7 @@ fn an_expired_h2_request_discards_remaining_fragments_until_end() {
     )
     .unwrap();
     f.drive(2 * SEC, 0);
-    assert!(matches!(f.exchanges[0].1, Stage::Refused));
+    assert!(matches!(f.exchanges[0], Stage::Refused));
     assert_eq!(f.pieces().iter().filter(|piece| piece.failed).count(), 1);
     f.emit(
         1,

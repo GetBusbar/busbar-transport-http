@@ -64,6 +64,11 @@ pub use door::{door, MACRO_DOOR};
 )]
 mod message;
 mod meta;
+
+// The SDK's sans-IO hyper drive (`busbar_contract::hyper_io!`), expanded at the crate root as the
+// contract's own code: its single real-clock read and its executor and timer tables are the SDK's
+// (`busbar-contract` `sdk_hyper`), judged by core's rules, not this transport's.
+busbar_contract::hyper_io!(::bytes::Bytes);
 // busbar:request-path
 #[cfg_attr(
     not(test),

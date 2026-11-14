@@ -68,41 +68,43 @@ pub fn encode_target(target: &[u8]) -> Result<Vec<u8>, &'static str> {
     let path = absolute;
     #[cfg(test)]
     crate::wipe_probe::watch("target path", &path);
-    let mut segments: Vec<&[u8]> = Vec::new();
-    let raw: Vec<&[u8]> = path.split(|b| *b == b'/').skip(1).collect();
-    let last = raw.len().saturating_sub(1);
-    for (i, seg) in raw.iter().enumerate() {
-        if is_dot_dot(seg) {
-            segments.pop();
-            if i == last {
-                segments.push(b"");
-            }
-        } else if is_dot(seg) {
-            if i == last {
-                segments.push(b"");
-            }
-        } else {
-            segments.push(seg);
-        }
-    }
-
+    // The segments after the leading `/`, resolved as they are met: each kept one is written as
+    // `/` and its encoded bytes, and a `..` takes back the last one written (to its `/`; no
+    // encoded byte is a `/`), so no list of segments is kept.
+    let last = path
+        .iter()
+        .filter(|b| **b == b'/')
+        .count()
+        .saturating_sub(1);
     let mut out = zeroize::Zeroizing::new(Vec::with_capacity(
         target.len().saturating_mul(3).saturating_add(1),
     ));
-    if segments.is_empty() {
-        out.push(b'/');
-    }
-    for seg in segments {
-        out.push(b'/');
-        for &b in seg {
-            #[cfg(test)]
-            crate::wipe_probe::watch("target encoded", &out);
-            if in_path_set(b) {
-                hex(&mut out, b);
-            } else {
-                out.push(b);
+    for (i, seg) in path.split(|b| *b == b'/').skip(1).enumerate() {
+        if is_dot_dot(seg) {
+            let back = out.iter().rposition(|b| *b == b'/').unwrap_or(0);
+            out.truncate(back);
+            if i == last {
+                out.push(b'/');
+            }
+        } else if is_dot(seg) {
+            if i == last {
+                out.push(b'/');
+            }
+        } else {
+            out.push(b'/');
+            for &b in seg {
+                #[cfg(test)]
+                crate::wipe_probe::watch("target encoded", &out);
+                if in_path_set(b) {
+                    hex(&mut out, b);
+                } else {
+                    out.push(b);
+                }
             }
         }
+    }
+    if out.is_empty() {
+        out.push(b'/');
     }
     if let Some(query) = query {
         out.push(b'?');

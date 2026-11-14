@@ -522,3 +522,29 @@ fn locate_rejects_explicit_invalid_ports_without_defaulting() {
     assert_eq!(located(b"http://example.com/").unwrap().1, "example.com:80");
     assert_eq!(located(b"https://[::1]:443/").unwrap().1, "[::1]:443");
 }
+
+/// Every text spelled at compile time reads exactly as the words it stands for would be joined.
+#[test]
+fn the_compile_time_texts_read_as_their_parts() {
+    for (texts, op) in [
+        (CANCEL_REACH, "cancel"),
+        (BEGIN_REACH, "begin"),
+        (DETACH_REACH, "detach"),
+        (FINISH_REACH, "finish"),
+        (INGEST.reach, "ingest"),
+        (EMIT.reach, "emit"),
+        (REFUSE.reach, "refuse"),
+        (TIMER.reach, "timer"),
+    ] {
+        for why in [framings::Reach::Gone, framings::Reach::Busy] {
+            assert_eq!(why.text(texts), format!("{op}: {}", why.why()));
+        }
+    }
+    assert_eq!(ENCODE_REFUSED, format!("encode: {}", dest_head::REFUSED));
+    for path in [setting::H2_PRIOR_KNOWLEDGE, setting::HTTP1_ONLY] {
+        assert_eq!(
+            bad_flag(path),
+            format!("settings: {path} must be true or false")
+        );
+    }
+}

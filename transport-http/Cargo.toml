@@ -47,6 +47,10 @@ serde_json = { workspace = true }
 # Every buffer of this crate's own that held a request's credential lines (the request message
 # `emit` collects, the accepted side's bytes kept for a hand-over, a held body) is zeroed before it
 # is freed.
+# The request path's hash maps and sets (`door`): the fleet's shared foldhash aliases, not SipHash.
+foldhash = { workspace = true }
+# A framing's exchanges, keyed by stream in the order the streams began (`door::engine`).
+indexmap = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]

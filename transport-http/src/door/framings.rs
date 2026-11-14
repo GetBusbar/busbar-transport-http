@@ -68,11 +68,28 @@ impl Reach {
             Self::Busy => "framing busy: another op holds it",
         }
     }
+
+    /// The text `op` answers with: `<op>: ` and [`Reach::why`], spelled once at compile time.
+    pub(super) fn text(self, op: ReachTexts) -> &'static str {
+        match self {
+            Self::Gone => op.gone,
+            Self::Busy => op.busy,
+        }
+    }
+}
+
+/// One op's [`Reach`] texts (`door`'s `reach_texts!`).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ReachTexts {
+    /// `<op>: no such framing`.
+    pub(super) gone: &'static str,
+    /// `<op>: framing busy: another op holds it`.
+    pub(super) busy: &'static str,
 }
 
 /// The framings an instance holds.
 pub(super) struct Framings {
-    segments: [OnceLock<Box<[Slot]>>; SEGMENTS],
+    segments: [OnceLock<Vec<Slot>>; SEGMENTS],
     free: Mutex<Free>,
 }
 
@@ -122,8 +139,12 @@ impl Framings {
             }
         };
         let (k, at) = place(index as usize);
-        let segment =
-            self.segments[k].get_or_init(|| (0..BASE << k).map(|_| Slot::default()).collect());
+        let segment = self.segments[k].get_or_init(|| {
+            // One allocation per segment, sized once, the first time a slot in it is minted.
+            let mut slots = Vec::new();
+            slots.resize_with(BASE << k, Slot::default);
+            slots
+        });
 
         let mut slot = segment[at]
             .0
@@ -163,6 +184,7 @@ impl Framings {
     /// as one with nothing on it.
     pub(super) fn each(&self, mut f: impl FnMut(&mut Held)) -> bool {
         let mut skipped = false;
+        // busbar:expect(bp::state_scan, reason = "error: only cancel visits every framing, the host aborting a parked op; no request or chunk op walks the table")
         for segment in self.segments.iter().filter_map(OnceLock::get) {
             for slot in segment.iter() {
                 match slot.0.try_lock() {
