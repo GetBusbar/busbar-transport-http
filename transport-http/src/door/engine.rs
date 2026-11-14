@@ -17,6 +17,7 @@ pub(crate) use super::hyper_io::{extend_wiped, field_block, held_bytes};
 use super::hyper_io::{HeadWords, HostIo, Owed, Piece};
 use busbar_contract::abi::transport::sensitive_fields::SensitiveFields;
 use bytes::Bytes;
+use foldhash::HashMap;
 use http_body_util::Full;
 use hyper::body::{Body, Incoming};
 use hyper::client::conn::{http1, http2};
@@ -100,6 +101,9 @@ pub(crate) const HEAD_MAX_BYTES: usize = 8192 + 4096 * 100;
 /// ahead of (and including) its last one, its body is not polled again until the host has taken
 /// them.
 pub(crate) const BODY_HOLD: u64 = 32 * 1024;
+
+/// How many more `Stage::Done` marks than live exchanges a framing keeps before it compacts.
+const MARKS_KEPT: usize = 64;
 
 /// The pieces waiting for the host, and how many piece bytes were ever queued: the difference with
 /// what is still queued is what the host has taken (the sink fill drains the front, a piece
@@ -197,7 +201,16 @@ pub struct Framing {
     carried: bool,
     proto: Proto,
     posture: Posture,
-    exchanges: Vec<(u64, Stage)>,
+    /// Each stream's exchange, in the order the streams began (the order each round drives them and an
+    /// HTTP/1.1 connection sends them). One that went is left as a `Stage::Done` mark until every
+    /// exchange before it went too ([`Framing::settle`]).
+    exchanges: VecDeque<(u64, Stage)>,
+    /// Where each stream's live exchange stands: its sequence number (`base` + its index).
+    at: HashMap<u64, u64>,
+    /// The sequence number of `exchanges`' front.
+    base: u64,
+    /// The queue `settle` compacts into, kept so compaction takes no fresh buffer.
+    spare: VecDeque<(u64, Stage)>,
     out: Queue,
     /// Whether the last drive left an HTTP/2 body unpolled for `BODY_HOLD`: the framing asks to
     /// be called again at once (`Owed::next_deadline`), so the body moves on once the host has
@@ -266,7 +279,10 @@ impl Framing {
             carried: false,
             proto,
             posture,
-            exchanges: Vec::new(),
+            exchanges: VecDeque::new(),
+            at: HashMap::default(),
+            base: 0,
+            spare: VecDeque::new(),
             out: Queue::default(),
             held: false,
             failed: None,
@@ -317,13 +333,12 @@ impl Framing {
         if let Some(f) = &self.failed {
             return Err(f.clone());
         }
-        if let Some(i) = self
-            .exchanges
-            .iter()
-            .position(|(s, st)| *s == stream && matches!(st, Stage::Refused))
+        if self
+            .find(stream)
+            .is_some_and(|i| matches!(self.exchanges[i].1, Stage::Refused))
         {
             if end {
-                self.exchanges.remove(i);
+                self.go(stream);
             }
             return Ok(());
         }
@@ -346,9 +361,8 @@ impl Framing {
 
         let read = read.and_then(|()| {
             let short = self
-                .exchanges
-                .iter()
-                .any(|(s, st)| *s == stream && matches!(st, Stage::Writing(..)));
+                .find(stream)
+                .is_some_and(|i| matches!(self.exchanges[i].1, Stage::Writing(..)));
             if end && short {
                 Err(Failure(
                     "request message: it ended short of its stated length".into(),
@@ -360,17 +374,21 @@ impl Framing {
         match read {
             Ok(()) => Ok(()),
             Err(f) if self.proto == Proto::H2 => {
-                let after = if end { Stage::Done } else { Stage::Refused };
-                match self.exchanges.iter_mut().find(|(s, _)| *s == stream) {
-                    Some(slot) => slot.1 = after,
-                    None => self.exchanges.push((stream, after)),
+                // A stream ended whole goes; one refused partway stays, to drop the rest of its
+                // message.
+                match (self.find(stream), end) {
+                    (Some(_), true) => self.go(stream),
+                    (Some(i), false) => self.exchanges[i].1 = Stage::Refused,
+                    (None, true) => {}
+                    (None, false) => {
+                        self.begin(stream, Stage::Refused);
+                    }
                 }
-                super::keep(&mut self.exchanges, |(_, s)| !matches!(s, Stage::Done));
                 self.out.push(Piece::failure(stream, &f.0));
                 Ok(())
             }
             Err(f) => {
-                super::keep(&mut self.exchanges, |(s, _)| *s != stream);
+                self.go(stream);
                 self.failed = Some(f.clone());
                 Err(f)
             }
@@ -385,7 +403,7 @@ impl Framing {
         sensitive: Option<SensitiveFields>,
     ) -> Result<(), Failure> {
         let max = self.posture.max_body_bytes;
-        let idx = match self.exchanges.iter().position(|(s, _)| *s == stream) {
+        let idx = match self.find(stream) {
             Some(i) => {
                 // A request still being assembled keeps the classification it began under.
                 if let (Some(sensitive), Stage::Writing(_, _, _, marked)) =
@@ -400,16 +418,13 @@ impl Framing {
                 i
             }
             None => {
-                self.exchanges.push((
-                    stream,
-                    Stage::Writing(
-                        Zeroizing::default(),
-                        EgressHead::default(),
-                        self.io.timer().sleep_until_ns(deadline),
-                        sensitive.unwrap_or_default(),
-                    ),
-                ));
-                self.exchanges.len() - 1
+                let writing = Stage::Writing(
+                    Zeroizing::default(),
+                    EgressHead::default(),
+                    self.io.timer().sleep_until_ns(deadline),
+                    sensitive.unwrap_or_default(),
+                );
+                self.begin(stream, writing)
             }
         };
         let Stage::Writing(buf, head, _wait, marked) = &mut self.exchanges[idx].1 else {
@@ -500,7 +515,7 @@ impl Framing {
             if self
                 .exchanges
                 .iter()
-                .any(|(_, s)| !matches!(s, Stage::Refused))
+                .any(|(_, s)| !matches!(s, Stage::Refused | Stage::Done))
             {
                 self.failed = Some(Failure(e));
                 self.fail_streams();
@@ -524,6 +539,8 @@ impl Framing {
             }
         }
         self.exchanges.clear();
+        self.at.clear();
+        self.base = 0;
     }
 
     /// One round: the handshake, then every stream as far as it goes. A stream's own failure on
@@ -540,7 +557,8 @@ impl Framing {
             now_unix_secs: self.now_unix_ns / 1_000_000_000,
             hold: taken,
         };
-        for (id, stage) in &mut self.exchanges {
+        for (at, (id, stage)) in self.exchanges.iter_mut().enumerate() {
+            let was_done = matches!(stage, Stage::Done);
             let r = advance(*id, stage, &mut self.sender, &mut self.out, &k, cx);
             if let Err(f) = r.map(|held| self.held |= held) {
                 let conn_dead = self
@@ -558,9 +576,69 @@ impl Framing {
                 };
                 self.out.push(Piece::failure(*id, &f.0 .0));
             }
+            // A stream that went this round lets go of its place, unless a later exchange on the
+            // same stream id holds it.
+            if !was_done
+                && matches!(stage, Stage::Done)
+                && self.at.get(id) == Some(&(self.base + at as u64))
+            {
+                self.at.remove(id);
+            }
         }
-        self.exchanges.retain(|(_, s)| !matches!(s, Stage::Done));
+        self.settle();
         Ok(())
+    }
+
+    /// Where `stream`'s live exchange stands in `exchanges`.
+    fn find(&self, stream: u64) -> Option<usize> {
+        self.at
+            .get(&stream)
+            .and_then(|seq| usize::try_from(seq - self.base).ok())
+    }
+
+    /// Begin `stream`'s exchange behind every other, at `stage`: where it stands.
+    fn begin(&mut self, stream: u64, stage: Stage) -> usize {
+        let at = self.exchanges.len();
+        self.at.insert(stream, self.base + at as u64);
+        self.exchanges.push_back((stream, stage));
+        at
+    }
+
+    /// `stream`'s exchange goes: its stage is dropped here (its buffers wiped as they go) and its
+    /// place left as a `Stage::Done` mark, the rest keeping the order they began in.
+    fn go(&mut self, stream: u64) {
+        if let Some(at) = self.find(stream) {
+            self.at.remove(&stream);
+            self.exchanges[at].1 = Stage::Done;
+        }
+        self.settle();
+    }
+
+    /// Let go of the marks at the front; and once the marks behind a long-lived front outnumber
+    /// the live exchanges (by more than [`MARKS_KEPT`]), move the live ones into the spare queue in
+    /// one pass, numbered afresh: amortized over the exchanges that went, never per op.
+    fn settle(&mut self) {
+        while self
+            .exchanges
+            .front()
+            .is_some_and(|(_, stage)| matches!(stage, Stage::Done))
+        {
+            self.exchanges.pop_front();
+            self.base += 1;
+        }
+        let live = self.at.len();
+        if self.exchanges.len().saturating_sub(live) <= live + MARKS_KEPT {
+            return;
+        }
+        std::mem::swap(&mut self.exchanges, &mut self.spare);
+        self.base = 0;
+        for (stream, stage) in self.spare.drain(..) {
+            if matches!(stage, Stage::Done) {
+                continue;
+            }
+            self.at.insert(stream, self.exchanges.len() as u64);
+            self.exchanges.push_back((stream, stage));
+        }
     }
 
     /// Why this framing failed, once it has.

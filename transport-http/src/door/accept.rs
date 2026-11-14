@@ -268,6 +268,12 @@ struct Answer {
     policy: Option<Arc<StreamPolicy>>,
     loan_ticket: Option<Ticket>,
     opened_on: Option<Ticket>,
+    /// Its place in the list of streams its `opened_on` op opened ([`Claim`]).
+    claim: Option<Claim>,
+    /// The auth handle a connection-point call is parked on for this stream (`policy_peer_parked`).
+    peer_wait: Option<AuthRef>,
+    /// Where its head piece stands in the order pieces reach `Accepted::out` (`Accepted::moved`).
+    head_seq: u64,
     /// The body held for a `HeadBody` auth; zeroised once handed on, and every allocation it
     /// outgrew zeroised as it grew ([`extend_wiped`]).
     held: Vec<u8>,
@@ -285,6 +291,91 @@ struct Answer {
     up: bool,
     /// The host was told the stream ended (its failure piece went), or ended it itself.
     told: bool,
+}
+
+/// A stream's place in the list of streams one op opened (`Answer::opened_on`), linked through the
+/// streams themselves: an op's list is exactly the streams whose `opened_on` is that op.
+#[derive(Debug, Clone, Copy)]
+struct Claim {
+    /// The op.
+    ticket: Ticket,
+    /// The stream before it in the op's list.
+    prev: Option<u64>,
+    /// The stream after it.
+    next: Option<u64>,
+}
+
+/// An auth handle as a map key: its id and MAC.
+const fn auth_key(auth: AuthRef) -> (u64, u64) {
+    (auth.id, auth.mac)
+}
+
+/// Stream `id` joins the front of `ticket`'s list; its old front points back at it.
+fn claim(
+    streams: &mut HashMap<u64, Answer>,
+    claims: &mut HashMap<Ticket, u64>,
+    id: u64,
+    ticket: Ticket,
+) -> Claim {
+    let next = claims.insert(ticket, id);
+    if let Some(c) = next
+        .and_then(|n| streams.get_mut(&n))
+        .and_then(|a| a.claim.as_mut())
+    {
+        c.prev = Some(id);
+    }
+    Claim {
+        ticket,
+        prev: None,
+        next,
+    }
+}
+
+/// A stream leaves the list `old` placed it in: its neighbours (or the op's front) are joined.
+fn unclaim(
+    streams: &mut HashMap<u64, Answer>,
+    claims: &mut HashMap<Ticket, u64>,
+    old: Option<Claim>,
+) {
+    let Some(old) = old else {
+        return;
+    };
+    match old.prev {
+        Some(p) => {
+            if let Some(c) = streams.get_mut(&p).and_then(|a| a.claim.as_mut()) {
+                c.next = old.next;
+            }
+        }
+        None => match old.next {
+            Some(n) => {
+                claims.insert(old.ticket, n);
+            }
+            None => {
+                claims.remove(&old.ticket);
+            }
+        },
+    }
+    if let Some(c) = old
+        .next
+        .and_then(|n| streams.get_mut(&n))
+        .and_then(|a| a.claim.as_mut())
+    {
+        c.prev = old.prev;
+    }
+}
+
+/// Stream `id` (its `opened_on` and `claim`, the stream itself out of `streams`) is now opened on
+/// `ticket`: it leaves any list it was in and joins `ticket`'s.
+fn opened(
+    streams: &mut HashMap<u64, Answer>,
+    claims: &mut HashMap<Ticket, u64>,
+    id: u64,
+    (opened_on, place): (&mut Option<Ticket>, &mut Option<Claim>),
+    ticket: Ticket,
+) {
+    unclaim(streams, claims, place.take());
+    *opened_on = Some(ticket);
+    *place = Some(claim(streams, claims, id, ticket));
 }
 
 /// Where a request stands on its way through the guest list.
@@ -432,10 +523,14 @@ pub struct Accepted {
     /// Operations whose original input was consumed before a policy roundtrip.
     policy_input: HashSet<Ticket>,
     last_policy: Option<Arc<StreamPolicy>>,
-    /// Heads handed in but not yet completely copied to a READY answer.
-    publishing: Vec<u64>,
-    /// Unpublished stream custody held by active operations, absent on ordinary body chunks.
-    claimed: Vec<(Ticket, u64)>,
+    /// Heads handed in but not yet completely copied to a READY answer: `(stream, head_seq)`, in
+    /// the order the heads were queued.
+    publishing: VecDeque<(u64, u64)>,
+    /// How many pieces were ever put into `out`: the host has taken `moved - out.len()` of them.
+    moved: u64,
+    /// Unpublished stream custody held by active operations, absent on ordinary body chunks: each
+    /// op's first stream of the list linked through [`Answer::claim`].
+    claims: HashMap<Ticket, u64>,
     /// The distinct auth handles the lines call at the peer point, in list order.
     peer_auths: Vec<AuthRef>,
     /// How many of them answered CONTINUE.
@@ -444,8 +539,9 @@ pub struct Accepted {
     peer_parked: Option<(Ticket, u32)>,
     /// Successful connection verdicts are reusable only for the exact sealed auth handle.
     checked_peers: Vec<AuthRef>,
-    /// A generation's pending connection verdict belongs to one stream and operation.
-    policy_peer_parked: Vec<(AuthRef, Ticket, u32, u64)>,
+    /// A generation's pending connection verdict belongs to one stream and operation: by auth
+    /// handle ([`auth_key`]), its `(ticket, seq, stream)`.
+    policy_peer_parked: HashMap<(u64, u64), (Ticket, u32, u64)>,
     /// The last completion sequence number issued.
     seq: u32,
     /// The upstream's scheme the auth handle is shown (`SCHEME_*`, never `0`), as the host stated
@@ -540,13 +636,14 @@ impl Accepted {
             loans: None,
             policy_input: HashSet::default(),
             last_policy: None,
-            publishing: Vec::new(),
-            claimed: Vec::new(),
+            publishing: VecDeque::new(),
+            moved: 0,
+            claims: HashMap::default(),
             peer_auths,
             peer_done: 0,
             peer_parked: None,
             checked_peers: Vec::new(),
-            policy_peer_parked: Vec::new(),
+            policy_peer_parked: HashMap::default(),
             seq: 0,
             scheme: SCHEME_PLAIN,
             refused_whole: false,
@@ -759,14 +856,16 @@ impl Accepted {
     /// cancel is partial).
     pub fn cancel(&mut self, ticket: Ticket) -> bool {
         let mut any = self.policy_input.remove(&ticket);
-        super::keep(&mut self.policy_peer_parked, |(_, owner, _, _)| {
+        let mut parked_on = Vec::new();
+        for (auth, (owner, _, _)) in &self.policy_peer_parked {
             if *owner == ticket {
-                any = true;
-                false
-            } else {
-                true
+                parked_on.push(*auth);
             }
-        });
+        }
+        for auth in parked_on {
+            self.policy_peer_parked.remove(&auth);
+            any = true;
+        }
         if let Some(loans) = &mut self.loans {
             any |= loans.cancel(ticket).is_some();
         }
@@ -796,16 +895,41 @@ impl Accepted {
                 any = true;
             }
         }
+        // Each aborted stream leaves its op's list, one at a time, so each unlink reads the links as
+        // the one before left them.
+        for (id, _) in &aborted {
+            let old = sh.streams.get_mut(id).and_then(|a| a.claim.take());
+            unclaim(&mut sh.streams, &mut self.claims, old);
+        }
         if !aborted.is_empty() {
             let aborted_stream = |id: u64| aborted.iter().any(|(stream, _)| *stream == id);
+            // What the host has taken so far stands; the pieces still queued are numbered afresh.
+            let taken = self.moved.saturating_sub(self.out.len() as u64);
             super::keep_queued(&mut sh.out, |piece| !aborted_stream(piece.stream));
             super::keep_queued(&mut self.out, |piece| !aborted_stream(piece.stream));
-            super::keep(&mut self.publishing, |stream| !aborted_stream(*stream));
-            super::keep(&mut self.claimed, |(_, stream)| !aborted_stream(*stream));
-            for (id, up) in aborted {
-                if up {
+            for (id, up) in &aborted {
+                if *up {
                     self.out
-                        .push_back(Piece::failure(id, "the opening operation was cancelled"));
+                        .push_back(Piece::failure(*id, "the opening operation was cancelled"));
+                }
+            }
+            self.moved = taken + self.out.len() as u64;
+            let mut was = std::mem::take(&mut self.publishing);
+            for (stream, seq) in was.drain(..) {
+                if aborted_stream(stream) {
+                    continue;
+                }
+                if seq < taken {
+                    self.publishing.push_back((stream, seq));
+                    continue;
+                }
+                let head = self
+                    .out
+                    .iter()
+                    .chain(sh.out.iter())
+                    .position(|piece| piece.stream == stream && piece.fields);
+                if let Some(j) = head {
+                    self.publishing.push_back((stream, taken + j as u64));
                 }
             }
         }
@@ -1304,13 +1428,24 @@ impl Accepted {
                 if let (Some(loans), Some(ticket)) = (&mut self.loans, a.loan_ticket) {
                     loans.cancel(ticket);
                 }
-                self.policy_peer_parked
-                    .retain(|(_, _, _, stream)| *stream != s);
-                self.claimed.retain(|(_, stream)| *stream != s);
-                self.publishing.retain(|stream| *stream != s);
+                // Its parked connection-point call, if it is still the one parked on that handle.
+                if let Some(auth) = a.peer_wait {
+                    let key = auth_key(auth);
+                    if self
+                        .policy_peer_parked
+                        .get(&key)
+                        .is_some_and(|(_, _, stream)| *stream == s)
+                    {
+                        self.policy_peer_parked.remove(&key);
+                    }
+                }
+                // Its op's list lets go of it; a `publishing` entry left behind pops as its head is
+                // taken, finding no stream (ids are never reused).
+                unclaim(&mut sh.streams, &mut self.claims, a.claim.take());
                 let_held_go(&mut a.held);
             }
         }
+        self.moved += sh.out.len() as u64;
         self.out.append(&mut sh.out);
         drop(sh);
         self.bound_raw();
@@ -1489,6 +1624,9 @@ fn serve(
                 policy: None,
                 loan_ticket: None,
                 opened_on: None,
+                claim: None,
+                peer_wait: None,
+                head_seq: 0,
                 held: Vec::new(),
                 held_whole: false,
                 held_over: false,
@@ -1854,8 +1992,13 @@ impl Accepted {
                         };
                         a.policy = Some(policy);
                         a.loan_ticket = None;
-                        a.opened_on = Some(k.ticket());
-                        self.claimed.push((k.ticket(), id));
+                        opened(
+                            &mut sh.streams,
+                            &mut self.claims,
+                            id,
+                            (&mut a.opened_on, &mut a.claim),
+                            k.ticket(),
+                        );
                     }
                     Ok(None) => {
                         self.policy_input.insert(k.ticket());
@@ -1880,12 +2023,13 @@ impl Accepted {
                 }
             }
 
-            self.admit_one(id, &mut a, &mut sh.out, k, &mut did);
+            let held = &mut *sh;
+            self.admit_one(id, &mut a, &mut held.out, &mut held.streams, k, &mut did);
 
             did.moved |= a.gate != before;
             let done = matches!(a.gate, Gate::Admitted | Gate::Refused | Gate::Failed);
             if a.gate == Gate::Admitted && before != Gate::Admitted && a.opened_on.is_some() {
-                self.publishing.push(id);
+                self.publishing.push_back((id, a.head_seq));
             }
             if a.gate == Gate::Refused {
                 self.let_raw_go();
@@ -1901,21 +2045,21 @@ impl Accepted {
     /// A completed operation no longer owns an unadmitted stream's cancellation.
     pub fn operation_done(&mut self, ticket: Ticket) {
         self.policy_input.remove(&ticket);
-        if self.claimed.is_empty() {
+        // The op's own list: exactly the streams whose `opened_on` it is.
+        let Some(first) = self.claims.remove(&ticket) else {
             return;
-        }
+        };
         let mut sh = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
-        self.claimed.retain(|(owner, stream)| {
-            if *owner != ticket {
-                return true;
+        let mut at = Some(first);
+        while let Some(stream) = at {
+            let Some(a) = sh.streams.get_mut(&stream) else {
+                break;
+            };
+            at = a.claim.take().and_then(|claim| claim.next);
+            if a.opened_on == Some(ticket) {
+                a.opened_on = None;
             }
-            if let Some(a) = sh.streams.get_mut(stream) {
-                if a.opened_on == Some(ticket) {
-                    a.opened_on = None;
-                }
-            }
-            false
-        });
+        }
     }
 
     /// A whole head copied into READY is no longer owned by the opening operation's cancel.
@@ -1923,20 +2067,21 @@ impl Accepted {
         if self.publishing.is_empty() {
             return;
         }
+        // Heads were queued in order, so those the host has taken are at the front; a head still
+        // in a queue (even partly copied) is still pending.
+        let taken = self.moved.saturating_sub(self.out.len() as u64);
         let mut sh = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
-        let out = &self.out;
-        self.publishing.retain(|stream| {
-            let pending = out
-                .iter()
-                .chain(sh.out.iter())
-                .any(|piece| piece.stream == *stream && piece.fields);
-            if !pending {
-                if let Some(a) = sh.streams.get_mut(stream) {
-                    a.opened_on = None;
-                }
+        while let Some(&(stream, seq)) = self.publishing.front() {
+            if seq >= taken {
+                break;
             }
-            pending
-        });
+            self.publishing.pop_front();
+            let old = sh.streams.get_mut(&stream).and_then(|a| {
+                a.opened_on = None;
+                a.claim.take()
+            });
+            unclaim(&mut sh.streams, &mut self.claims, old);
+        }
     }
 
     /// Take request `id` as far through the guest list as it can go now.
@@ -1945,6 +2090,7 @@ impl Accepted {
         id: u64,
         a: &mut Answer,
         out: &mut VecDeque<Piece>,
+        streams: &mut HashMap<u64, Answer>,
         k: &mut dyn Kernel,
         did: &mut Admitted,
     ) {
@@ -2012,21 +2158,20 @@ impl Accepted {
                     if k.ticket().is_none() {
                         return;
                     }
-                    let pending = self
-                        .policy_peer_parked
-                        .iter()
-                        .find(|(held, _, _, _)| *held == auth)
-                        .copied();
+                    let pending = self.policy_peer_parked.get(&auth_key(auth)).copied();
                     let seq = match pending {
-                        Some((_, ticket, seq, stream)) if ticket == k.ticket() && stream == id => {
-                            seq
-                        }
+                        Some((ticket, seq, stream)) if ticket == k.ticket() && stream == id => seq,
                         Some(_) => return,
                         None => self.next_seq(),
                     };
                     if a.opened_on != Some(k.ticket()) {
-                        a.opened_on = Some(k.ticket());
-                        self.claimed.push((k.ticket(), id));
+                        opened(
+                            streams,
+                            &mut self.claims,
+                            id,
+                            (&mut a.opened_on, &mut a.claim),
+                            k.ticket(),
+                        );
                     }
                     a.parked = None;
                     let answer = k.auth_call(
@@ -2038,11 +2183,12 @@ impl Accepted {
                         &HeadViewArgs::default(),
                         None,
                     );
-                    self.policy_peer_parked
-                        .retain(|(held, _, _, _)| *held != auth);
+                    self.policy_peer_parked.remove(&auth_key(auth));
                     match answer {
                         Poll::Pending => {
-                            self.policy_peer_parked.push((auth, k.ticket(), seq, id));
+                            self.policy_peer_parked
+                                .insert(auth_key(auth), (k.ticket(), seq, id));
+                            a.peer_wait = Some(auth);
                             a.parked = Some((k.ticket(), seq));
                             did.parked = true;
                             return;
@@ -2088,8 +2234,13 @@ impl Accepted {
                     };
                     a.parked = None;
                     if a.policy.is_some() && a.opened_on != Some(k.ticket()) {
-                        a.opened_on = Some(k.ticket());
-                        self.claimed.push((k.ticket(), id));
+                        opened(
+                            streams,
+                            &mut self.claims,
+                            id,
+                            (&mut a.opened_on, &mut a.claim),
+                            k.ticket(),
+                        );
                     }
                     let fields = field_lines(parts);
                     let view = head_view(parts, &fields, self.scheme);
@@ -2143,6 +2294,7 @@ impl Accepted {
                                     did,
                                 );
                             }
+                            a.head_seq = self.moved + out.len() as u64;
                             go_up(id, a, out);
                             did.moved = true;
                         }
