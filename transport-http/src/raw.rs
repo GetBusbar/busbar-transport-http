@@ -18,17 +18,6 @@ pub(crate) struct Head<'a> {
     http10: bool,
 }
 
-/// Where a parsed [`Head`]'s parts lie in the bytes it was read from, so the same head is read
-/// back from the same bytes without parsing (and validating) it a second time
-/// ([`Head::from_spans`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Spans {
-    method: usize,
-    path: Option<(usize, usize)>,
-    block: usize,
-    http10: bool,
-}
-
 /// How a request's body is framed, as its head declares it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BodyFraming {
@@ -133,35 +122,6 @@ impl<'a> Head<'a> {
             path: (!b.is_empty()).then_some(b),
             block,
             http10: c == "HTTP/1.0",
-        })
-    }
-
-    /// Where this head's parts lie in `bytes`, the bytes it was parsed from.
-    pub(crate) fn spans(&self, bytes: &[u8]) -> Spans {
-        let at = |part: &[u8]| part.as_ptr() as usize - bytes.as_ptr() as usize;
-        Spans {
-            method: self.method.len(),
-            path: self
-                .path
-                .map(|p| (at(p.as_bytes()), at(p.as_bytes()) + p.len())),
-            block: self.block.len(),
-            http10: self.http10,
-        }
-    }
-
-    /// The head [`Head::parse`] read from `bytes`, where [`Head::spans`] says its parts lie: read
-    /// back in place, not parsed again. `None` when `bytes` are not the bytes it was parsed from
-    /// (a part no longer text where it was).
-    pub(crate) fn from_spans(bytes: &'a [u8], spans: Spans) -> Option<Self> {
-        let text = |r: std::ops::Range<usize>| std::str::from_utf8(bytes.get(r)?).ok();
-        Some(Self {
-            method: text(0..spans.method)?,
-            path: match spans.path {
-                Some((from, to)) => Some(text(from..to)?),
-                None => None,
-            },
-            block: bytes.get(..spans.block)?,
-            http10: spans.http10,
         })
     }
 
