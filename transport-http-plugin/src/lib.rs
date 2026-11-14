@@ -4,7 +4,7 @@
 //! The **`http` transport as a droppable busbar plugin**: the `cdylib` a signed tarball of the
 //! wire carries (`kind: transport`, key `http`).
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 pub use busbar_transport_http::{door, linked, MACRO_DOOR};
 
