@@ -32,6 +32,15 @@ fn is_token(name: &[u8]) -> bool {
         })
 }
 
+/// Whether `value` is one `http::HeaderValue::from_bytes` takes (every byte visible ASCII, SP,
+/// HTAB or obs-text; no other control byte, no DEL), judged in place: that constructor copies
+/// the value into a fresh buffer only to be dropped here.
+pub(crate) fn is_field_value(value: &[u8]) -> bool {
+    value
+        .iter()
+        .all(|&b| (b >= 0x20 && b != 0x7f) || b == b'\t')
+}
+
 /// Render the head of the one HTTP/1.1 request message an outbound envelope (`fields`,
 /// post-decoration) with a `body_len`-byte body makes: the request line and the fields (the
 /// `content-length` among them, as the host stated it), through the blank line.
@@ -59,10 +68,7 @@ pub(crate) fn render_head(
         if name.eq_ignore_ascii_case("method") || name.eq_ignore_ascii_case("path") {
             continue;
         }
-        if !is_token(name.as_bytes())
-            || !clean(value)
-            || http::HeaderValue::from_bytes(value).is_err()
-        {
+        if !is_token(name.as_bytes()) || !clean(value) || !is_field_value(value) {
             return Err(busbar_contract::transport::wire::Encode::Unrepresentable);
         }
         size += name.len() + value.len() + 4;
