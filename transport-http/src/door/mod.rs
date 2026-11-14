@@ -12,7 +12,7 @@ pub(crate) mod guest;
 
 busbar_contract::own_seal!(Own);
 
-busbar_contract::hyper_io!(::bytes::Bytes);
+use crate::hyper_io;
 
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
