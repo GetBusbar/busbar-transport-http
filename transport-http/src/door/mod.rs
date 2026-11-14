@@ -403,7 +403,7 @@ impl Life for Instance {
 /// One slot body on the SDK's safe surface, over this framer's [`State`].
 macro_rules! slot {
     ($(#[$doc:meta])* $name:ident, $in:ty, $out:ty,
-     |$inst:pat_param, $input:pat_param, $o:ident| $body:block) => {
+     |$inst:pat_param, $input:pat_param, $o:pat_param| $body:block) => {
         $(#[$doc])*
         pub struct $name;
         impl SafeSlot for $name {
@@ -414,7 +414,7 @@ macro_rules! slot {
             fn call(
                 $inst: sdk::Instance<'_, State, busbar_contract::plugin::markers::TransportKind>,
                 $input: Lent<'_, $in>,
-                #[allow(unused_mut)] mut $o: Out<'_, $out>,
+                $o: Out<'_, $out>,
             ) -> Outcome $body
         }
     };
@@ -428,7 +428,7 @@ slot!(
     /// is parked on moved nothing. A framing another op holds right now cannot be looked at (it is
     /// never waited for): with nothing found elsewhere the cancel is FAILED, the framing busy, so
     /// the host cancels again rather than read NOTHING_MOVED.
-    Cancel, CancelIn, CancelOut, |instance, i, o| {
+    Cancel, CancelIn, CancelOut, |instance, i, mut o| {
         let ticket = i.ticket;
         // The parked op answered PENDING and holds no framing, so every framing a parked call
         // sits on is visited ([`framings::Framings::each`]); none is waited for.
