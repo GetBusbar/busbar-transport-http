@@ -213,6 +213,7 @@ dependencies = [
  "busbar-contract",
  "bytes",
  "criterion",
+ "foldhash",
  "futures",
  "futures-channel",
  "h2",
