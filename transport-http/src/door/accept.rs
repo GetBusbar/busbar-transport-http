@@ -4,12 +4,14 @@
 //! THE ACCEPTED SIDE: hyper's server, run as a sans-IO framer over a connection the connector
 //! accepted (under the TLS server wrap when configured; the ALPN offer is the framer's).
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
+
+use foldhash::{HashMap, HashSet};
 
 use busbar_contract::abi::auth::{AuthPoint, POINT_HEAD, POINT_HEAD_BODY, POINT_PEER};
 use busbar_contract::abi::host::service::{
@@ -492,7 +494,7 @@ impl Accepted {
         let shared = Arc::new(Mutex::new(Shared {
             out: VecDeque::new(),
             next: 1,
-            streams: HashMap::new(),
+            streams: HashMap::default(),
             waiting: Vec::new(),
             no_hand_over: false,
         }));
@@ -536,7 +538,7 @@ impl Accepted {
             raw: Some(Vec::new()),
             lines,
             loans: None,
-            policy_input: HashSet::new(),
+            policy_input: HashSet::default(),
             last_policy: None,
             publishing: Vec::new(),
             claimed: Vec::new(),
