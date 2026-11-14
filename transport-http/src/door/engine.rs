@@ -323,9 +323,7 @@ impl Framing {
             .position(|(s, st)| *s == stream && matches!(st, Stage::Refused))
         {
             if end {
-                // It goes, the rest keeping the order they began in.
-                self.exchanges[i..].rotate_left(1);
-                self.exchanges.truncate(self.exchanges.len() - 1);
+                self.exchanges.remove(i);
             }
             return Ok(());
         }
@@ -561,7 +559,7 @@ impl Framing {
                 self.out.push(Piece::failure(*id, &f.0 .0));
             }
         }
-        super::keep(&mut self.exchanges, |(_, s)| !matches!(s, Stage::Done));
+        self.exchanges.retain(|(_, s)| !matches!(s, Stage::Done));
         Ok(())
     }
 

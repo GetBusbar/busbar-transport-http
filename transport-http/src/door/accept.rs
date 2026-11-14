@@ -1304,11 +1304,10 @@ impl Accepted {
                 if let (Some(loans), Some(ticket)) = (&mut self.loans, a.loan_ticket) {
                     loans.cancel(ticket);
                 }
-                super::keep(&mut self.policy_peer_parked, |(_, _, _, stream)| {
-                    *stream != s
-                });
-                super::keep(&mut self.claimed, |(_, stream)| *stream != s);
-                super::keep(&mut self.publishing, |stream| *stream != s);
+                self.policy_peer_parked
+                    .retain(|(_, _, _, stream)| *stream != s);
+                self.claimed.retain(|(_, stream)| *stream != s);
+                self.publishing.retain(|stream| *stream != s);
                 let_held_go(&mut a.held);
             }
         }
@@ -1906,7 +1905,7 @@ impl Accepted {
             return;
         }
         let mut sh = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
-        super::keep(&mut self.claimed, |(owner, stream)| {
+        self.claimed.retain(|(owner, stream)| {
             if *owner != ticket {
                 return true;
             }
@@ -1926,7 +1925,7 @@ impl Accepted {
         }
         let mut sh = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
         let out = &self.out;
-        super::keep(&mut self.publishing, |stream| {
+        self.publishing.retain(|stream| {
             let pending = out
                 .iter()
                 .chain(sh.out.iter())
@@ -2039,9 +2038,8 @@ impl Accepted {
                         &HeadViewArgs::default(),
                         None,
                     );
-                    super::keep(&mut self.policy_peer_parked, |(held, _, _, _)| {
-                        *held != auth
-                    });
+                    self.policy_peer_parked
+                        .retain(|(held, _, _, _)| *held != auth);
                     match answer {
                         Poll::Pending => {
                             self.policy_peer_parked.push((auth, k.ticket(), seq, id));
