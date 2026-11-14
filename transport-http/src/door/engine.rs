@@ -36,6 +36,24 @@ pub enum Proto {
     H2,
 }
 
+/// HTTP/2 flow-control windows a dial declares, in bytes: `SETTINGS_INITIAL_WINDOW_SIZE` per
+/// stream, and the connection window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct H2Windows {
+    /// The per-stream window (`SETTINGS_INITIAL_WINDOW_SIZE`).
+    pub stream: u32,
+    /// The connection window (raised from 65 535 by one `WINDOW_UPDATE` on stream 0).
+    pub conn: u32,
+}
+
+/// HTTP/2 static flow-control windows (fixed here, not an operator setting): 1 MiB per stream,
+/// 4 MiB per connection. Static, so no BDP PING is sent and a stalled reader buffers at most
+/// these (the adaptive window could grow to 16 MiB).
+pub(crate) const H2_WINDOWS: H2Windows = H2Windows {
+    stream: 1 << 20,
+    conn: 4 << 20,
+};
+
 /// The connection posture 1.5.5's egress client used, carried to every framing.
 #[derive(Debug, Clone, Copy)]
 pub struct Posture {
@@ -43,8 +61,8 @@ pub struct Posture {
     pub keep_alive_interval: Option<Duration>,
     /// How long a keep-alive ping may go unanswered.
     pub keep_alive_timeout: Duration,
-    /// HTTP/2 adaptive flow-control window.
-    pub adaptive_window: bool,
+    /// HTTP/2 static flow-control windows (no adaptive BDP window).
+    pub windows: H2Windows,
     /// 1.5.5's `limits.upstream_request_timeout_secs`: ONE clock per attempt, from its start to the
     /// response body's end (reqwest's total timeout). Counted from a stream's first `emit` when the
     /// caller stamped no deadline of its own.
@@ -255,8 +273,13 @@ impl Framing {
         let shim = io.stream();
         let handshake: BoxFut<hyper::Result<Sender>> = match proto {
             Proto::H2 => {
-                let mut b = http2::Builder::new(exec);
-                b.timer(timer).adaptive_window(posture.adaptive_window);
+                let mut b = http2::Builder::new(exec.clone());
+                // `adaptive_window(false)` first: `adaptive_window(true)` after the sizes would
+                // reset both to 65 535.
+                b.timer(timer.clone())
+                    .adaptive_window(false)
+                    .initial_stream_window_size(posture.windows.stream)
+                    .initial_connection_window_size(posture.windows.conn);
                 if let Some(every) = posture.keep_alive_interval {
                     b.keep_alive_interval(every)
                         .keep_alive_timeout(posture.keep_alive_timeout);
