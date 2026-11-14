@@ -1104,7 +1104,7 @@ impl SafeSlot for Emit {
                             i.end_of_frame != 0,
                             now,
                             deadline,
-                            sensitive,
+                            &sensitive,
                         )
                     } else {
                         f.emit(i.stream, bytes, i.end_of_frame != 0, now, deadline)

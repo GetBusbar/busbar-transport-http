@@ -321,7 +321,7 @@ impl Framing {
         end: bool,
         now_ns: u64,
         deadline_ns: u64,
-        sensitive: SensitiveFields,
+        sensitive: &SensitiveFields,
     ) -> Result<(), Failure> {
         self.emit_marked(stream, bytes, end, now_ns, deadline_ns, Some(sensitive))
     }
@@ -333,7 +333,7 @@ impl Framing {
         end: bool,
         now_ns: u64,
         deadline_ns: u64,
-        sensitive: Option<SensitiveFields>,
+        sensitive: Option<&SensitiveFields>,
     ) -> Result<(), Failure> {
         if let Some(f) = &self.failed {
             return Err(f.clone());
@@ -358,7 +358,7 @@ impl Framing {
         let read = if bytes.is_empty() && sensitive.is_none() {
             Ok(())
         } else {
-            self.message(stream, bytes, deadline, sensitive.as_ref())
+            self.message(stream, bytes, deadline, sensitive)
         };
 
         let read = read.and_then(|()| {
