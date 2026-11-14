@@ -5,6 +5,7 @@
 //! [`Framing`] is one connection.
 
 use std::collections::VecDeque;
+use std::fmt::Write as _;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -131,19 +132,19 @@ type Task = Pin<Box<dyn Future<Output = ()> + Send>>;
 /// SDK drive's own) would be held by its own tasks, and a framing dropped before they ended would
 /// keep them, hyper's connection state and the pipe, for good.
 #[derive(Default)]
-pub(crate) struct Tasks(Arc<Mutex<Vec<Task>>>);
+pub(crate) struct Tasks(Arc<Mutex<VecDeque<Task>>>);
 
 /// hyper's executor over a framing's [`Tasks`], holding it weakly: a task spawned once the framing
 /// is gone is dropped unrun.
 #[derive(Clone)]
-pub(crate) struct Spawner(Weak<Mutex<Vec<Task>>>);
+pub(crate) struct Spawner(Weak<Mutex<VecDeque<Task>>>);
 
 impl<F: Future<Output = ()> + Send + 'static> Executor<F> for Spawner {
     fn execute(&self, fut: F) {
         if let Some(list) = self.0.upgrade() {
             list.lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .push(Box::pin(fut));
+                .push_back(Box::pin(fut));
         }
     }
 }
@@ -157,7 +158,16 @@ impl Tasks {
     /// Poll every task once; one that ends is dropped, one spawned meanwhile runs next round.
     pub(crate) fn run(&self, cx: &mut Context<'_>) {
         let mut tasks = std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner));
-        tasks.retain_mut(|t| t.as_mut().poll(cx).is_pending());
+        // Each task of the round once, in order: an ended one dropped as it ends, a pending one
+        // queued again behind the rest.
+        for _ in 0..tasks.len() {
+            let Some(mut task) = tasks.pop_front() else {
+                break;
+            };
+            if task.as_mut().poll(cx).is_pending() {
+                tasks.push_back(task);
+            }
+        }
         let mut list = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if !list.is_empty() {
             cx.waker().wake_by_ref();
@@ -215,9 +225,8 @@ impl Framing {
         let shim = io.stream();
         let handshake: BoxFut<hyper::Result<Sender>> = match proto {
             Proto::H2 => {
-                let mut b = http2::Builder::new(exec.clone());
-                b.timer(timer.clone())
-                    .adaptive_window(posture.adaptive_window);
+                let mut b = http2::Builder::new(exec);
+                b.timer(timer).adaptive_window(posture.adaptive_window);
                 if let Some(every) = posture.keep_alive_interval {
                     b.keep_alive_interval(every)
                         .keep_alive_timeout(posture.keep_alive_timeout);
@@ -227,7 +236,7 @@ impl Framing {
                     ex.execute(async move {
                         if let Err(e) = c.await {
                             *err.lock().unwrap_or_else(PoisonError::into_inner) =
-                                Some(e.to_string());
+                                Some(super::words(format_args!("{e}")));
                         }
                         done.store(true, Ordering::Release);
                     });
@@ -238,7 +247,8 @@ impl Framing {
                 let (s, c) = http1::Builder::new().handshake(shim).await?;
                 ex.execute(async move {
                     if let Err(e) = c.await {
-                        *err.lock().unwrap_or_else(PoisonError::into_inner) = Some(e.to_string());
+                        *err.lock().unwrap_or_else(PoisonError::into_inner) =
+                            Some(super::words(format_args!("{e}")));
                     }
                     done.store(true, Ordering::Release);
                 });
@@ -313,7 +323,9 @@ impl Framing {
             .position(|(s, st)| *s == stream && matches!(st, Stage::Refused))
         {
             if end {
-                self.exchanges.remove(i);
+                // It goes, the rest keeping the order they began in.
+                self.exchanges[i..].rotate_left(1);
+                self.exchanges.truncate(self.exchanges.len() - 1);
             }
             return Ok(());
         }
@@ -355,12 +367,12 @@ impl Framing {
                     Some(slot) => slot.1 = after,
                     None => self.exchanges.push((stream, after)),
                 }
-                self.exchanges.retain(|(_, s)| !matches!(s, Stage::Done));
+                super::keep(&mut self.exchanges, |(_, s)| !matches!(s, Stage::Done));
                 self.out.push(Piece::failure(stream, &f.0));
                 Ok(())
             }
             Err(f) => {
-                self.exchanges.retain(|(s, _)| *s != stream);
+                super::keep(&mut self.exchanges, |(s, _)| *s != stream);
                 self.failed = Some(f.clone());
                 Err(f)
             }
@@ -376,7 +388,19 @@ impl Framing {
     ) -> Result<(), Failure> {
         let max = self.posture.max_body_bytes;
         let idx = match self.exchanges.iter().position(|(s, _)| *s == stream) {
-            Some(i) => i,
+            Some(i) => {
+                // A request still being assembled keeps the classification it began under.
+                if let (Some(sensitive), Stage::Writing(_, _, _, marked)) =
+                    (&sensitive, &self.exchanges[i].1)
+                {
+                    if sensitive != marked {
+                        return Err(Failure(
+                            "request sensitivity changed during its head".into(),
+                        ));
+                    }
+                }
+                i
+            }
             None => {
                 self.exchanges.push((
                     stream,
@@ -384,38 +408,30 @@ impl Framing {
                         Zeroizing::default(),
                         EgressHead::default(),
                         self.io.timer().sleep_until_ns(deadline),
-                        sensitive.clone().unwrap_or_default(),
+                        sensitive.unwrap_or_default(),
                     ),
                 ));
                 self.exchanges.len() - 1
             }
         };
         let Stage::Writing(buf, head, _wait, marked) = &mut self.exchanges[idx].1 else {
-            return Err(Failure(format!(
+            return Err(Failure(super::words(format_args!(
                 "stream {stream} already carries a request"
-            )));
+            ))));
         };
-        if sensitive
-            .as_ref()
-            .is_some_and(|sensitive| sensitive != marked)
-        {
-            return Err(Failure(
-                "request sensitivity changed during its head".into(),
-            ));
-        }
         if bytes.len() > max.saturating_add(HEAD_MAX_BYTES).saturating_sub(buf.len()) {
             return Err(Failure("request message over the body cap".into()));
         }
         extend_wiped(buf, bytes);
         let raw = complete_message(buf, head, max, HEAD_MAX_BYTES)
-            .map_err(|e| Failure(format!("request message: {e}")))?;
+            .map_err(|e| Failure(super::words(format_args!("request message: {e}"))))?;
         let Some(whole) = raw else { return Ok(()) };
 
         let parsed = Head::parse(&buf[..whole.head_end])
-            .map_err(|e| Failure(format!("request message: {e}")))?;
+            .map_err(|e| Failure(super::words(format_args!("request message: {e}"))))?;
 
         let target = request_target(&self.dial, parsed.path, !self.carried)
-            .map_err(|e| Failure(format!("request target: {e}")))?;
+            .map_err(|e| Failure(super::words(format_args!("request target: {e}"))))?;
         let mut b = http::Request::builder().method(parsed.method).uri(target);
         for (k, v) in parsed.fields() {
             if k.eq_ignore_ascii_case(b"transfer-encoding") {
@@ -423,7 +439,7 @@ impl Framing {
             }
 
             let mut value = http::HeaderValue::from_bytes(v)
-                .map_err(|error| Failure(format!("request: {error}")))?;
+                .map_err(|error| Failure(super::words(format_args!("request: {error}"))))?;
             value.set_sensitive(marked.contains(k));
             b = b.header(k, value);
         }
@@ -444,7 +460,7 @@ impl Framing {
         };
         let mut req = b
             .body(Full::new(body))
-            .map_err(|e| Failure(format!("request: {e}")))?;
+            .map_err(|e| Failure(super::words(format_args!("request: {e}"))))?;
         target_form(&mut req, self.proto)?;
 
         self.carried = true;
@@ -519,7 +535,7 @@ impl Framing {
         if let Some(h) = self.handshake.as_mut() {
             if let Poll::Ready(r) = h.as_mut().poll(cx) {
                 self.handshake = None;
-                self.sender = Some(r.map_err(|e| Failure(e.to_string()))?);
+                self.sender = Some(r.map_err(|e| Failure(super::words(format_args!("{e}"))))?);
             }
         }
         let k = Knobs {
@@ -545,7 +561,7 @@ impl Framing {
                 self.out.push(Piece::failure(*id, &f.0 .0));
             }
         }
-        self.exchanges.retain(|(_, s)| !matches!(s, Stage::Done));
+        super::keep(&mut self.exchanges, |(_, s)| !matches!(s, Stage::Done));
         Ok(())
     }
 
@@ -590,23 +606,27 @@ fn canonical_host(dial: http::Uri) -> http::Uri {
     let Some(host) = dial.host() else {
         return dial;
     };
-    let name = match host
+    let mut authority = String::new();
+    match host
         .strip_prefix('[')
         .and_then(|host| host.strip_suffix(']'))
     {
-        Some(host) => format!("[{}]", super::offered_name(host)),
-        None => super::offered_name(host),
-    };
+        Some(host) => {
+            authority.push('[');
+            super::offered_name(host, &mut authority);
+            authority.push(']');
+        }
+        None => super::offered_name(host, &mut authority),
+    }
     let default_port = match dial.scheme_str() {
         Some("https") => Some(443),
         Some("http") => Some(80),
         _ => None,
     };
     let port = dial.port_u16().filter(|p| Some(*p) != default_port);
-    let authority = match port {
-        Some(p) => format!("{name}:{p}"),
-        None => name,
-    };
+    if let Some(p) = port {
+        let _ = write!(authority, ":{p}");
+    }
     if dial.authority().map(http::uri::Authority::as_str) == Some(authority.as_str()) {
         return dial;
     }
@@ -629,14 +649,12 @@ pub(crate) fn client_defaults(target: &http::Uri) -> String {
     let target = canonical_host(target.clone());
     if let Some(host) = target.host() {
         let secure = matches!(target.scheme_str(), Some("https"));
-        let value = match target.port_u16() {
-            Some(443) if secure => host.to_owned(),
-            Some(80) if !secure => host.to_owned(),
-            Some(p) => format!("{host}:{p}"),
-            None => host.to_owned(),
-        };
         lines.push_str("host: ");
-        lines.push_str(&value);
+        lines.push_str(host);
+        let scheme_port = if secure { 443 } else { 80 };
+        if let Some(p) = target.port_u16().filter(|p| *p != scheme_port) {
+            let _ = write!(lines, ":{p}");
+        }
         lines.push_str("\r\n");
     }
     lines
@@ -688,7 +706,7 @@ fn advance(
     k: &Knobs,
     cx: &mut Context<'_>,
 ) -> Result<bool, (Failure, bool)> {
-    let own = |e: hyper::Error| (Failure(e.to_string()), false);
+    let own = |e: hyper::Error| (Failure(super::words(format_args!("{e}"))), false);
     loop {
         let wait = match &mut *stage {
             Stage::Writing(_, _, wait, _)
@@ -715,7 +733,9 @@ fn advance(
                 };
                 match ready {
                     Poll::Pending => return Ok(false),
-                    Poll::Ready(r) => r.map_err(|e| (Failure(e.to_string()), true))?,
+                    Poll::Ready(r) => {
+                        r.map_err(|e| (Failure(super::words(format_args!("{e}"))), true))?
+                    }
                 }
                 let Stage::Queued(req, wait) = std::mem::replace(stage, Stage::Done) else {
                     unreachable!("matched above")

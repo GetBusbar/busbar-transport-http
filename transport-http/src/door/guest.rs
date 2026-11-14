@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use busbar_contract::abi::host::service::AuthRef;
 use busbar_contract::abi::sdk::services::Place;
 use busbar_contract::abi::sdk::Lent;
-use busbar_contract::abi::transport::route::{LineEntry, RouteView};
+use busbar_contract::abi::transport::route::{field_holds, LineEntry, RouteView};
 
 /// One guest-list line, owned: what the door matches against and calls the auth handle with.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,12 +62,16 @@ impl Line {
             body_limit: e.body_limit,
             methods: v.methods,
             path_form: v.path_form,
-            path: v.path.to_owned(),
-            fields: v
-                .fields
-                .iter()
-                .map(|(op, n, val)| (*op, (*n).to_owned(), val.to_vec()))
-                .collect(),
+            path: String::from(v.path),
+            fields: {
+                let mut fields = Vec::with_capacity(v.fields.len());
+                fields.extend(
+                    v.fields
+                        .iter()
+                        .map(|(op, n, val)| (*op, String::from(*n), Vec::from(*val))),
+                );
+                fields
+            },
             rung: v.rung,
         })
     }
@@ -93,22 +97,6 @@ impl Line {
                 .iter()
                 .zip(&self.fields)
                 .all(|((op, n, val), (o, name, value))| op == o && n == name && *val == &value[..])
-    }
-
-    /// The line's route in the contract's vocabulary; its predicate list built only where it has
-    /// one (an empty list allocates nothing).
-    fn view(&self) -> RouteView<'_> {
-        RouteView {
-            methods: self.methods,
-            path_form: self.path_form,
-            path: &self.path,
-            fields: self
-                .fields
-                .iter()
-                .map(|(op, n, v)| (*op, n.as_str(), v.as_slice()))
-                .collect(),
-            rung: self.rung,
-        }
     }
 
     /// The line's route without its predicates: whether its path holds, at no allocation.
@@ -142,15 +130,21 @@ impl Lists {
     ) -> Option<Arc<[Line]>> {
         let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(at) = kept.iter().position(|l| same(l)) {
-            let l = kept.remove(at);
-            kept.push(l.clone());
-            return Some(l);
+            // The reused list counts as just used: it moves to the back, the rest keeping their
+            // order.
+            kept[at..].rotate_left(1);
+            return kept.last().cloned();
         }
         let l: Arc<[Line]> = copy()?.into();
         if kept.len() == LISTS_KEPT {
-            kept.remove(0);
+            // The oldest (the front) goes: it moves to the back, where the new list takes its place.
+            kept.rotate_left(1);
+            if let Some(oldest) = kept.last_mut() {
+                *oldest = l.clone();
+            }
+        } else {
+            kept.push(l.clone());
         }
-        kept.push(l.clone());
         Some(l)
     }
 }
@@ -173,15 +167,16 @@ pub enum Matched {
 pub fn matched(lines: &[Line], method: &str, path: &str, fields: &[(&str, &[u8])]) -> Matched {
     let mut miss = None;
     for (n, l) in lines.iter().enumerate() {
-        if !l.path_view().path_and_fields_match(path, &[]) {
+        let v = l.path_view();
+        if !v.path_and_fields_match(path, &[]) {
             continue;
         }
-        let v = if l.fields.is_empty() {
-            l.path_view()
-        } else {
-            l.view()
-        };
-        if !l.fields.is_empty() && !v.path_and_fields_match(path, fields) {
+        // Every predicate, read where the line keeps it, as the route's own match reads it.
+        if !l
+            .fields
+            .iter()
+            .all(|(op, name, value)| field_holds(*op, name, value, fields))
+        {
             continue;
         }
         if v.admits(method) {
@@ -196,29 +191,33 @@ pub fn matched(lines: &[Line], method: &str, path: &str, fields: &[(&str, &[u8])
 /// order and as the far side spelled them.
 #[must_use]
 pub fn stripped_query(query: &str, names: &[(String, Place)]) -> Option<String> {
-    let kept: Vec<&str> = query
-        .split('&')
-        .filter(|pair| {
-            let key = decoded(pair.split_once('=').map_or(*pair, |(k, _)| k));
-            !names
-                .iter()
-                .any(|(n, place)| *place == Place::Query && n.as_bytes() == key.as_slice())
-        })
-        .collect();
-    let kept = kept.join("&");
+    let mut kept = String::new();
+    let mut first = true;
+    for pair in query.split('&') {
+        let key = decoded(pair.split_once('=').map_or(pair, |(k, _)| k));
+        if names
+            .iter()
+            .any(|(n, place)| *place == Place::Query && n.as_bytes() == key.as_slice())
+        {
+            continue;
+        }
+        if !first {
+            kept.push('&');
+        }
+        first = false;
+        kept.push_str(pair);
+    }
     (!kept.is_empty()).then_some(kept)
 }
 
 /// Decode query components with the same percent and plus handling as 1.5.5's `pct_decode`.
 fn decoded(s: &str) -> Vec<u8> {
-    let spaced;
-    let bytes = if s.contains('+') {
-        spaced = s.replace('+', " ");
-        spaced.as_bytes()
-    } else {
-        s.as_bytes()
-    };
-    busbar_contract::abi::sdk::url::percent_decode(bytes)
+    if !s.contains('+') {
+        return busbar_contract::abi::sdk::url::percent_decode(s.as_bytes());
+    }
+    let mut spaced = Vec::with_capacity(s.len());
+    spaced.extend(s.bytes().map(|b| if b == b'+' { b' ' } else { b }));
+    busbar_contract::abi::sdk::url::percent_decode(&spaced)
 }
 
 /// Whether field line `name` is one `names` lists as a field line ([`Place::Field`]), compared
