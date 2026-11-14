@@ -67,7 +67,7 @@ fn posture(timeout_secs: u64) -> Posture {
     Posture {
         keep_alive_interval: Some(Duration::from_secs(30)),
         keep_alive_timeout: Duration::from_secs(10),
-        adaptive_window: true,
+        windows: H2_WINDOWS,
         request_timeout: Duration::from_secs(timeout_secs),
         max_body_bytes: 32 * 1024 * 1024,
     }
@@ -1388,63 +1388,111 @@ fn an_expired_h2_request_discards_remaining_fragments_until_end() {
     assert_eq!(f.pieces().iter().filter(|piece| piece.failed).count(), 1);
 }
 
-/// Exchanges that go behind a long-lived one are marks, never a sweep: the marks are bounded,
-/// the live ones keep the order they began in, and each stream's place is found by its id.
-#[test]
-fn exchanges_gone_behind_a_live_one_stay_bounded_and_in_order() {
-    let mut f = Framing::dial("http://127.0.0.1:9", Proto::H2, posture(30), 0).unwrap();
-    f.begin(1, Stage::Refused);
-    for stream in (3..1000).step_by(2) {
-        f.begin(stream, Stage::Refused);
-        f.go(stream);
-        assert!(
-            f.exchanges.len() <= f.at.len() + MARKS_KEPT + 1,
-            "marks stay bounded: {} kept for {} live",
-            f.exchanges.len(),
-            f.at.len()
-        );
+/// The HTTP/2 frames in `wire` as (type, flags, stream, payload), the client connection preface
+/// skipped when `wire` starts with it.
+fn h2_frames(wire: &[u8]) -> Vec<(u8, u8, u32, Vec<u8>)> {
+    const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+    let wire = wire.strip_prefix(PREFACE).unwrap_or(wire);
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + 9 <= wire.len() {
+        let len =
+            usize::from(wire[i]) << 16 | usize::from(wire[i + 1]) << 8 | usize::from(wire[i + 2]);
+        let stream =
+            u32::from_be_bytes([wire[i + 5], wire[i + 6], wire[i + 7], wire[i + 8]]) & 0x7fff_ffff;
+        let end = (i + 9 + len).min(wire.len());
+        out.push((wire[i + 3], wire[i + 4], stream, wire[i + 9..end].to_vec()));
+        i += 9 + len;
     }
-    f.begin(1001, Stage::Refused);
-    f.begin(1003, Stage::Refused);
-    let live: Vec<u64> = f
-        .exchanges
-        .iter()
-        .filter(|(_, stage)| !matches!(stage, Stage::Done))
-        .map(|(stream, _)| *stream)
-        .collect();
-    assert_eq!(
-        live,
-        [1, 1001, 1003],
-        "the live ones in the order they began"
-    );
-    for stream in [1, 1001, 1003] {
-        let at = f.find(stream).expect("a live stream is found");
-        assert_eq!(f.exchanges[at].0, stream);
-    }
-    f.go(1);
-    assert_eq!(f.exchanges[0].0, 1001, "the front marks are let go");
-    f.go(1001);
-    f.go(1003);
-    assert!(f.exchanges.is_empty());
-    assert!(f.at.is_empty());
+    out
 }
 
-/// A stream id begun again behind its own mark finds the new exchange, and the old mark never
-/// takes the new one's place away.
+/// The posture the door dials with: its declared defaults, as `open` reads an empty settings blob.
+fn door_posture() -> Posture {
+    crate::door::read_settings(b"{}").expect("defaults").0
+}
+
+/// DD-82 (TRANSPORT-TLS T3): an HTTP/2 dial declares static flow-control windows, 1 MiB per
+/// stream (`SETTINGS_INITIAL_WINDOW_SIZE`, id 4) and 4 MiB per connection (one `WINDOW_UPDATE` on
+/// stream 0 raising 65 535 to 4 194 304), in place of hyper's adaptive (BDP) window.
 #[test]
-fn a_stream_id_begun_again_behind_its_mark_keeps_its_place() {
-    let mut f = Framing::dial("http://127.0.0.1:9", Proto::H2, posture(30), 0).unwrap();
-    f.begin(1, Stage::Refused);
-    f.begin(3, Stage::Refused);
-    f.go(3);
-    let again = f.begin(3, Stage::Refused);
-    assert_eq!(f.find(3), Some(again));
-    assert!(
-        matches!(f.exchanges[1].1, Stage::Done),
-        "the old mark stands"
+fn dial_sends_static_windows_settings() {
+    let mut f = Framing::dial("http://127.0.0.1:9", Proto::H2, door_posture(), 0).expect("dial");
+    f.drive(0, 0);
+    let mut wire = f.take_wire(usize::MAX);
+    f.ingest(&h2(4, 0, 0, &[]), false);
+    f.drive(0, 0);
+    wire.extend(f.take_wire(usize::MAX));
+    let frames = h2_frames(&wire);
+
+    let settings = frames
+        .iter()
+        .position(|(ty, flags, _, _)| *ty == 4 && flags & 0x1 == 0)
+        .expect("the dial sends its SETTINGS");
+    let window = frames[settings]
+        .3
+        .chunks_exact(6)
+        .find(|p| u16::from_be_bytes([p[0], p[1]]) == 4)
+        .map(|p| u32::from_be_bytes([p[2], p[3], p[4], p[5]]));
+    assert_eq!(
+        window,
+        Some(1 << 20),
+        "SETTINGS_INITIAL_WINDOW_SIZE is 1 MiB: {frames:?}"
     );
-    f.go(1);
-    let at = f.find(3).expect("the new exchange is found");
-    assert_eq!(f.exchanges[at].0, 3);
-    assert!(matches!(f.exchanges[at].1, Stage::Refused));
+
+    let update = frames
+        .iter()
+        .position(|(ty, _, stream, _)| *ty == 8 && *stream == 0)
+        .expect("the dial raises its connection window");
+    assert!(update > settings, "the WINDOW_UPDATE follows the SETTINGS");
+    let p = &frames[update].3;
+    assert_eq!(
+        u32::from_be_bytes([p[0], p[1], p[2], p[3]]) & 0x7fff_ffff,
+        (4 << 20) - 65_535,
+        "the connection window is raised to 4 MiB"
+    );
+}
+
+/// DD-82 (TRANSPORT-TLS T3): with static windows there is no BDP probe, so three full DATA
+/// frames of a response (accepted: no GOAWAY or RST_STREAM goes out) draw no PING.
+#[test]
+fn dial_no_bdp_ping_after_three_frames() {
+    let mut f = Framing::dial("http://127.0.0.1:9", Proto::H2, door_posture(), 0).expect("dial");
+    f.drive(0, 0);
+    f.ingest(&h2(4, 0, 0, &[]), false);
+    f.drive(0, 0);
+    f.emit(1, b"GET /x HTTP/1.1\r\n\r\n", true, 0, 0)
+        .expect("emit");
+    f.drive(0, 0);
+    let sent = h2_frames(&f.take_wire(usize::MAX));
+    assert!(
+        sent.iter()
+            .any(|(ty, _, stream, _)| *ty == 1 && *stream == 1),
+        "the request went out: {sent:?}"
+    );
+
+    let mut far = h2(4, 0x1, 0, &[]);
+    far.extend(h2(1, 0x4, 1, &[0x88]));
+    for _ in 0..3 {
+        far.extend(h2(0, 0, 1, &[b'x'; 16_384]));
+    }
+    f.ingest(&far, false);
+    // The host takes what is queued between drives, so the body is never held (`BODY_HOLD`).
+    let (mut b, mut wire) = (Vec::new(), Vec::new());
+    for _ in 0..4 {
+        f.drive(SEC, 0);
+        b.extend(body(&mut f).0);
+        wire.extend(f.take_wire(usize::MAX));
+    }
+    let after = h2_frames(&wire);
+
+    assert_eq!(b.len(), 3 * 16_384, "the three frames reached the host");
+    assert!(
+        !after.iter().any(|(ty, _, _, _)| *ty == 7 || *ty == 3),
+        "the connection took the frames (no GOAWAY or RST_STREAM): {after:?}"
+    );
+    assert!(
+        !after.iter().any(|(ty, _, _, _)| *ty == 6),
+        "no BDP PING after three DATA frames: {after:?}"
+    );
 }

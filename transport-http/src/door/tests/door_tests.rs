@@ -14,7 +14,7 @@ fn the_settings_read_at_their_paths_and_refuse_the_wrong_kind() {
     let (p, prior, h1) = read_settings(blob("{}")).expect("defaults");
     assert_eq!(p.keep_alive_interval, Some(Duration::from_secs(30)));
     assert_eq!(p.keep_alive_timeout, Duration::from_secs(10));
-    assert!(p.adaptive_window);
+    assert_eq!(p.windows, engine::H2_WINDOWS);
     assert_eq!(p.request_timeout, Duration::from_secs(300));
     assert!(!prior && !h1);
     let (p, prior, h1) = read_settings(blob(

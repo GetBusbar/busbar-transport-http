@@ -763,7 +763,7 @@ fn scenario(label: &str, ops: &'static Ops, rt: &tokio::runtime::Runtime, case: 
         host.pump(Duration::from_millis(200), &mut got);
         let p30 = host.pings();
         println!("PROOF {label}: keep-alive pings before={p0} at_29s={p29} at_30.5s={p30}");
-        assert!(p0 >= 1, "the adaptive window pinged when data arrived");
+        assert_eq!(p0, 0, "static windows: no BDP ping");
         assert_eq!(p29, p0, "no keep-alive ping before 30s");
         assert_eq!(p30, p0 + 1, "one keep-alive ping at 30s");
         if case == Case::KeepAliveTimeout {
