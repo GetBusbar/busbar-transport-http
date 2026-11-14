@@ -64,7 +64,7 @@ pub fn encode_target(target: &[u8]) -> Result<Vec<u8>, &'static str> {
 
     let mut absolute = zeroize::Zeroizing::new(Vec::with_capacity(path.len().saturating_add(1)));
     if path.first().is_none_or(|b| *b != b'/' && *b != b'\\') {
-        busbar_contract::secure::append(&mut absolute, &[b'/']);
+        busbar_contract::secure::append(&mut absolute, b"/");
     }
     for &b in path {
         busbar_contract::secure::append(&mut absolute, &[if b == b'\\' { b'/' } else { b }]);
@@ -111,7 +111,7 @@ pub fn encode_target(target: &[u8]) -> Result<Vec<u8>, &'static str> {
         out.push(b'/');
     }
     if let Some(query) = query {
-        busbar_contract::secure::append(&mut out, &[b'?']);
+        busbar_contract::secure::append(&mut out, b"?");
         for &b in query {
             #[cfg(test)]
             crate::wipe_probe::watch("target encoded", &out);

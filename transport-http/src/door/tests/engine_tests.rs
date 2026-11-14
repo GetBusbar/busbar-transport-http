@@ -1411,7 +1411,7 @@ fn head_parsed_once() {
         let Stage::Queued(request, _) = &f
             .exchanges
             .iter()
-            .find(|(stream, _)| *stream == 1)
+            .find(|(stream, _)| **stream == 1)
             .expect("the exchange")
             .1
         else {
