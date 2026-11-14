@@ -168,6 +168,55 @@ impl<'a> Head<'a> {
     }
 }
 
+/// A request head parsed ONCE (LINT-RULES R27), kept as where its parts lie in the message's
+/// bytes: the bytes keep growing as the body arrives, so the head is viewed again over them with
+/// [`HeadAt::view`] instead of being parsed a second time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HeadAt {
+    method: (usize, usize),
+    path: Option<(usize, usize)>,
+    block: usize,
+    http10: bool,
+    framing: BodyFraming,
+}
+
+impl HeadAt {
+    /// Parse the head at the front of `bytes` and read its framing.
+    pub(crate) fn parse(bytes: &[u8]) -> Result<Self, &'static str> {
+        let head = Head::parse(bytes)?;
+        let framing = head.framing()?;
+        let base = bytes.as_ptr() as usize;
+        let span = |s: &str| {
+            let at = s.as_ptr() as usize - base;
+            (at, at + s.len())
+        };
+        Ok(Self {
+            method: span(head.method),
+            path: head.path.map(span),
+            block: head.block.len(),
+            http10: head.http10,
+            framing,
+        })
+    }
+
+    /// How the body is framed, as the head declared it.
+    pub(crate) fn framing(&self) -> BodyFraming {
+        self.framing
+    }
+
+    /// The parsed head over `bytes`, the same message bytes it was parsed from (grown, never
+    /// rewritten in front of the head's end).
+    pub(crate) fn view<'a>(&self, bytes: &'a [u8]) -> Head<'a> {
+        let text = |(from, to): (usize, usize)| std::str::from_utf8(&bytes[from..to]).unwrap_or("");
+        Head {
+            method: text(self.method),
+            path: self.path.map(text),
+            block: &bytes[..self.block],
+            http10: self.http10,
+        }
+    }
+}
+
 /// A chunked-transfer-encoding reader, fed whatever bytes have arrived so far.
 ///
 /// Incremental on purpose. A body arrives across as many reads as the network chooses, and a chunk
