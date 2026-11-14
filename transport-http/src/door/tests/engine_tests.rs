@@ -1399,3 +1399,64 @@ fn an_expired_h2_request_discards_remaining_fragments_until_end() {
     assert!(!h2_frame_types(&f.take_wire(usize::MAX)).contains(&1));
     assert_eq!(f.pieces().iter().filter(|piece| piece.failed).count(), 1);
 }
+
+/// Exchanges that go behind a long-lived one are marks, never a sweep: the marks are bounded,
+/// the live ones keep the order they began in, and each stream's place is found by its id.
+#[test]
+fn exchanges_gone_behind_a_live_one_stay_bounded_and_in_order() {
+    let mut f = Framing::dial("http://127.0.0.1:9", Proto::H2, posture(30), 0).unwrap();
+    f.begin(1, Stage::Refused);
+    for stream in (3..1000).step_by(2) {
+        f.begin(stream, Stage::Refused);
+        f.go(stream);
+        assert!(
+            f.exchanges.len() <= f.at.len() + MARKS_KEPT + 1,
+            "marks stay bounded: {} kept for {} live",
+            f.exchanges.len(),
+            f.at.len()
+        );
+    }
+    f.begin(1001, Stage::Refused);
+    f.begin(1003, Stage::Refused);
+    let live: Vec<u64> = f
+        .exchanges
+        .iter()
+        .filter(|(_, stage)| !matches!(stage, Stage::Done))
+        .map(|(stream, _)| *stream)
+        .collect();
+    assert_eq!(
+        live,
+        [1, 1001, 1003],
+        "the live ones in the order they began"
+    );
+    for stream in [1, 1001, 1003] {
+        let at = f.find(stream).expect("a live stream is found");
+        assert_eq!(f.exchanges[at].0, stream);
+    }
+    f.go(1);
+    assert_eq!(f.exchanges[0].0, 1001, "the front marks are let go");
+    f.go(1001);
+    f.go(1003);
+    assert!(f.exchanges.is_empty());
+    assert!(f.at.is_empty());
+}
+
+/// A stream id begun again behind its own mark finds the new exchange, and the old mark never
+/// takes the new one's place away.
+#[test]
+fn a_stream_id_begun_again_behind_its_mark_keeps_its_place() {
+    let mut f = Framing::dial("http://127.0.0.1:9", Proto::H2, posture(30), 0).unwrap();
+    f.begin(1, Stage::Refused);
+    f.begin(3, Stage::Refused);
+    f.go(3);
+    let again = f.begin(3, Stage::Refused);
+    assert_eq!(f.find(3), Some(again));
+    assert!(
+        matches!(f.exchanges[1].1, Stage::Done),
+        "the old mark stands"
+    );
+    f.go(1);
+    let at = f.find(3).expect("the new exchange is found");
+    assert_eq!(f.exchanges[at].0, 3);
+    assert!(matches!(f.exchanges[at].1, Stage::Refused));
+}

@@ -67,20 +67,8 @@ pub(crate) fn words(args: std::fmt::Arguments<'_>) -> String {
     text
 }
 
-/// Keep the items of `items` that `keep` holds for, in the order they stand, and let the rest go
-/// once the pass is over (`keep` sees each item once, in order).
-pub(crate) fn keep<T>(items: &mut Vec<T>, mut keep: impl FnMut(&T) -> bool) {
-    let mut kept = 0;
-    for at in 0..items.len() {
-        if keep(&items[at]) {
-            items.swap(kept, at);
-            kept += 1;
-        }
-    }
-    items.truncate(kept);
-}
-
-/// [`keep`] over a queue.
+/// Keep the items of the queue `items` that `keep` holds for, in the order they stand, and let the
+/// rest go once the pass is over (`keep` sees each item once, in order).
 pub(crate) fn keep_queued<T>(
     items: &mut std::collections::VecDeque<T>,
     mut keep: impl FnMut(&T) -> bool,
