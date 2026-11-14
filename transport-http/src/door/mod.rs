@@ -12,10 +12,12 @@ pub(crate) mod guest;
 
 busbar_contract::own_seal!(Own);
 
-use crate::hyper_io;
-use std::borrow::Cow;
+busbar_contract::hyper_io!(::bytes::Bytes);
+
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
+
+use foldhash::HashMap;
 
 use std::task::Poll;
 
@@ -425,7 +427,7 @@ impl Life for Instance {
             settings: Mutex::new(settings_of(settings)?),
             framings: Framings::default(),
             guests: guest::Lists::default(),
-            opening: Mutex::new(foldhash::HashMap::default()),
+            opening: Mutex::new(HashMap::default()),
         })
     }
 
