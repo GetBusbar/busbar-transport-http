@@ -72,7 +72,7 @@ impl Reach {
 
 /// The framings an instance holds.
 pub(super) struct Framings {
-    segments: [OnceLock<Box<[Slot]>>; SEGMENTS],
+    segments: [OnceLock<Vec<Slot>>; SEGMENTS],
     free: Mutex<Free>,
 }
 
@@ -122,8 +122,11 @@ impl Framings {
             }
         };
         let (k, at) = place(index as usize);
-        let segment =
-            self.segments[k].get_or_init(|| (0..BASE << k).map(|_| Slot::default()).collect());
+        let segment = self.segments[k].get_or_init(|| {
+            let mut slots = Vec::with_capacity(BASE << k);
+            slots.resize_with(BASE << k, Slot::default);
+            slots
+        });
 
         let mut slot = segment[at]
             .0

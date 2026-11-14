@@ -69,16 +69,16 @@ pub fn encode_target(target: &[u8]) -> Result<Vec<u8>, &'static str> {
     #[cfg(test)]
     crate::wipe_probe::watch("target path", &path);
     let mut segments: Vec<&[u8]> = Vec::new();
-    let raw: Vec<&[u8]> = path.split(|b| *b == b'/').skip(1).collect();
-    let last = raw.len().saturating_sub(1);
-    for (i, seg) in raw.iter().enumerate() {
+    let mut raw = path.split(|b| *b == b'/').skip(1).peekable();
+    while let Some(seg) = raw.next() {
+        let last = raw.peek().is_none();
         if is_dot_dot(seg) {
             segments.pop();
-            if i == last {
+            if last {
                 segments.push(b"");
             }
         } else if is_dot(seg) {
-            if i == last {
+            if last {
                 segments.push(b"");
             }
         } else {
