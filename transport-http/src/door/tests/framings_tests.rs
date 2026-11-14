@@ -11,7 +11,7 @@ fn framing() -> Framing {
     let posture = Posture {
         keep_alive_interval: None,
         keep_alive_timeout: std::time::Duration::from_secs(10),
-        adaptive_window: false,
+        windows: crate::door::engine::H2_WINDOWS,
         request_timeout: std::time::Duration::from_secs(30),
         max_body_bytes: 1024,
     };
