@@ -1800,7 +1800,7 @@ fn refused_status(f: Fault) -> engine::Failure {
     engine::Failure::formatted(format_args!(
         "emit: the status breaks {:?} at {}",
         f.rule, f.field
-    )))
+    ))
 }
 
 fn failed(o: &mut Out<'_, FramerOut>, text: impl Into<Cow<'static, str>>) -> Outcome {
