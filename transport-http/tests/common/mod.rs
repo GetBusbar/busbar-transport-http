@@ -32,7 +32,6 @@ pub fn h2_frames(b: &[u8]) -> (Vec<u8>, Vec<H2Frame>) {
 
 /// Whether `b` (a client's bytes) holds a whole request: on HTTP/2 a frame on a stream that ends
 /// it (END_STREAM); on HTTP/1.1 the head and the body its `content-length` states.
-#[allow(dead_code)]
 pub fn request_whole(b: &[u8], h2: bool) -> bool {
     if h2 {
         let mut i = 24;
