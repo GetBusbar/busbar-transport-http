@@ -624,3 +624,95 @@ fn retry_after_secs_reads_the_header_map() {
     h.insert(RETRY_AFTER, HeaderValue::from_static("7"));
     assert_eq!(crate::message::retry_after_secs(&h, 0), Some(7));
 }
+
+/// The in-place field-value judge `render_head` uses answers exactly as `http::HeaderValue`'s own
+/// constructor does, for every byte, alone and inside a value.
+#[test]
+fn the_in_place_field_value_judge_is_http_s_own() {
+    for b in 0..=u8::MAX {
+        for value in [vec![b], vec![b'a', b, b'z']] {
+            assert_eq!(
+                crate::transport::is_field_value(&value),
+                http::HeaderValue::from_bytes(&value).is_ok(),
+                "byte {b:#04x}"
+            );
+        }
+    }
+    assert!(crate::transport::is_field_value(b""));
+}
+
+/// A head read back from its spans is the head that was parsed: its words, its fields and its
+/// framing, with and without a stated target.
+#[test]
+fn a_head_read_back_from_its_spans_is_the_head_that_was_parsed() {
+    for bytes in [
+        &b"POST /v1/x?q=1 HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\nab"[..],
+        b"GET  HTTP/1.0\r\nA: b\r\n\r\n",
+        b"PUT / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n",
+    ] {
+        let parsed = raw::Head::parse(bytes).expect("readable");
+        let back = raw::Head::from_spans(bytes, parsed.spans(bytes)).expect("the same bytes");
+        assert_eq!((back.method, back.path), (parsed.method, parsed.path));
+        assert_eq!(
+            back.fields().collect::<Vec<_>>(),
+            parsed.fields().collect::<Vec<_>>()
+        );
+        assert_eq!(back.framing(), parsed.framing());
+    }
+}
+
+/// Both framing fields are read in one walk, with every refusal the two-walk reading made, in
+/// the same order.
+#[test]
+fn the_one_walk_framing_reading_keeps_every_refusal() {
+    let framing = |h: &str| raw::Head::parse(h.as_bytes()).and_then(|h| h.framing());
+    let cases: &[(&str, Result<raw::BodyFraming, &str>)] = &[
+        (
+            "GET / HTTP/1.1\r\nA: b\r\n\r\n",
+            Ok(raw::BodyFraming::Length(0)),
+        ),
+        (
+            "GET / HTTP/1.1\r\nContent-Length: 4\r\nContent-Length: 4\r\n\r\n",
+            Ok(raw::BodyFraming::Length(4)),
+        ),
+        (
+            "GET / HTTP/1.1\r\nContent-Length: 4, 4\r\n\r\n",
+            Ok(raw::BodyFraming::Length(4)),
+        ),
+        (
+            "GET / HTTP/1.1\r\nContent-Length: 4\r\nContent-Length: 5\r\n\r\n",
+            Err("invalid content-length"),
+        ),
+        (
+            "GET / HTTP/1.1\r\nContent-Length:\r\n\r\n",
+            Err("invalid content-length"),
+        ),
+        (
+            "GET / HTTP/1.1\r\nContent-Length: +4\r\n\r\n",
+            Err("invalid content-length"),
+        ),
+        (
+            "GET / HTTP/1.1\r\ntransfer-encoding: Chunked\r\n\r\n",
+            Ok(raw::BodyFraming::Chunked),
+        ),
+        (
+            "GET / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: gzip\r\n\r\n",
+            Err("unsupported transfer coding"),
+        ),
+        (
+            "GET / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 1\r\n\r\n",
+            Err("transfer-encoding with content-length"),
+        ),
+        (
+            "GET / HTTP/1.1\r\nContent-Length: 1\r\nTransfer-Encoding: gzip\r\n\r\n",
+            Err("unsupported transfer coding"),
+        ),
+        (
+            "GET / HTTP/1.0\r\nTransfer-Encoding: gzip\r\nContent-Length: 1\r\n\r\n",
+            Err("transfer-encoding on HTTP/1.0"),
+        ),
+    ];
+    for (head, want) in cases {
+        assert_eq!(framing(head), *want, "{head:?}");
+    }
+}
