@@ -79,7 +79,7 @@ fn posture(timeout_secs: u64) -> Posture {
     Posture {
         keep_alive_interval: Some(Duration::from_secs(30)),
         keep_alive_timeout: Duration::from_secs(10),
-        adaptive_window: true,
+        windows: H2_WINDOWS,
         request_timeout: Duration::from_secs(timeout_secs),
         max_body_bytes: 32 * 1024 * 1024,
     }
@@ -1425,7 +1425,7 @@ fn door_posture() -> Posture {
 }
 
 /// DD-82 (TRANSPORT-TLS T3): an HTTP/2 dial declares static flow-control windows, 1 MiB per
-/// stream (SETTINGS_INITIAL_WINDOW_SIZE, id 4) and 4 MiB per connection (one WINDOW_UPDATE on
+/// stream (`SETTINGS_INITIAL_WINDOW_SIZE`, id 4) and 4 MiB per connection (one `WINDOW_UPDATE` on
 /// stream 0 raising 65 535 to 4 194 304), in place of hyper's adaptive (BDP) window.
 #[test]
 fn dial_sends_static_windows_settings() {

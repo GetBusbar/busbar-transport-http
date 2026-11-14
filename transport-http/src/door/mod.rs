@@ -354,7 +354,7 @@ fn read_settings(bytes: &[u8]) -> Result<(Posture, bool, bool), Refusal> {
         Posture {
             keep_alive_interval: Some(Duration::from_secs(30)),
             keep_alive_timeout: Duration::from_secs(10),
-            adaptive_window: true,
+            windows: engine::H2_WINDOWS,
             request_timeout: Duration::from_secs(secs),
             max_body_bytes: usize::try_from(max).unwrap_or(usize::MAX),
         },
