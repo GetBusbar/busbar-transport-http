@@ -93,18 +93,27 @@ pub fn encode_target(target: &[u8]) -> Result<Vec<u8>, &'static str> {
     let mut out = zeroize::Zeroizing::new(Vec::with_capacity(
         target.len().saturating_mul(3).saturating_add(1),
     ));
-    if segments.is_empty() {
-        busbar_contract::secure::append(&mut out, &[b'/']);
-    }
-    for seg in segments {
-        busbar_contract::secure::append(&mut out, &[b'/']);
-        for &b in seg {
-            #[cfg(test)]
-            crate::wipe_probe::watch("target encoded", &out);
-            if in_path_set(b) {
-                hex(&mut out, b);
-            } else {
-                busbar_contract::secure::append(&mut out, &[b]);
+    for (i, seg) in path.split(|b| *b == b'/').skip(1).enumerate() {
+        if is_dot_dot(seg) {
+            let back = out.iter().rposition(|b| *b == b'/').unwrap_or(0);
+            out.truncate(back);
+            if i == last {
+                out.push(b'/');
+            }
+        } else if is_dot(seg) {
+            if i == last {
+                out.push(b'/');
+            }
+        } else {
+            out.push(b'/');
+            for &b in seg {
+                #[cfg(test)]
+                crate::wipe_probe::watch("target encoded", &out);
+                if in_path_set(b) {
+                    hex(&mut out, b);
+                } else {
+                    out.push(b);
+                }
             }
         }
     }

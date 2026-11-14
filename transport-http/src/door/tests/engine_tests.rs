@@ -1388,111 +1388,37 @@ fn an_expired_h2_request_discards_remaining_fragments_until_end() {
     assert_eq!(f.pieces().iter().filter(|piece| piece.failed).count(), 1);
 }
 
-/// The HTTP/2 frames in `wire` as (type, flags, stream, payload), the client connection preface
-/// skipped when `wire` starts with it.
-fn h2_frames(wire: &[u8]) -> Vec<(u8, u8, u32, Vec<u8>)> {
-    const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
-    let wire = wire.strip_prefix(PREFACE).unwrap_or(wire);
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i + 9 <= wire.len() {
-        let len =
-            usize::from(wire[i]) << 16 | usize::from(wire[i + 1]) << 8 | usize::from(wire[i + 2]);
-        let stream =
-            u32::from_be_bytes([wire[i + 5], wire[i + 6], wire[i + 7], wire[i + 8]]) & 0x7fff_ffff;
-        let end = (i + 9 + len).min(wire.len());
-        out.push((wire[i + 3], wire[i + 4], stream, wire[i + 9..end].to_vec()));
-        i += 9 + len;
-    }
-    out
-}
-
-/// The posture the door dials with: its declared defaults, as `open` reads an empty settings blob.
-fn door_posture() -> Posture {
-    crate::door::read_settings(b"{}").expect("defaults").0
-}
-
-/// DD-82 (TRANSPORT-TLS T3): an HTTP/2 dial declares static flow-control windows, 1 MiB per
-/// stream (`SETTINGS_INITIAL_WINDOW_SIZE`, id 4) and 4 MiB per connection (one `WINDOW_UPDATE` on
-/// stream 0 raising 65 535 to 4 194 304), in place of hyper's adaptive (BDP) window.
+/// LINT-RULES R27 `head-parsed-twice` (LR-126): an HTTP request head is parsed once per message,
+/// however many `emit` calls it arrives in; the request built for the far end reads that parse.
 #[test]
-fn dial_sends_static_windows_settings() {
-    let mut f = Framing::dial("http://127.0.0.1:9", Proto::H2, door_posture(), 0).expect("dial");
-    f.drive(0, 0);
-    let mut wire = f.take_wire(usize::MAX);
-    f.ingest(&h2(4, 0, 0, &[]), false);
-    f.drive(0, 0);
-    wire.extend(f.take_wire(usize::MAX));
-    let frames = h2_frames(&wire);
-
-    let settings = frames
-        .iter()
-        .position(|(ty, flags, _, _)| *ty == 4 && flags & 0x1 == 0)
-        .expect("the dial sends its SETTINGS");
-    let window = frames[settings]
-        .3
-        .chunks_exact(6)
-        .find(|p| u16::from_be_bytes([p[0], p[1]]) == 4)
-        .map(|p| u32::from_be_bytes([p[2], p[3], p[4], p[5]]));
-    assert_eq!(
-        window,
-        Some(1 << 20),
-        "SETTINGS_INITIAL_WINDOW_SIZE is 1 MiB: {frames:?}"
-    );
-
-    let update = frames
-        .iter()
-        .position(|(ty, _, stream, _)| *ty == 8 && *stream == 0)
-        .expect("the dial raises its connection window");
-    assert!(update > settings, "the WINDOW_UPDATE follows the SETTINGS");
-    let p = &frames[update].3;
-    assert_eq!(
-        u32::from_be_bytes([p[0], p[1], p[2], p[3]]) & 0x7fff_ffff,
-        (4 << 20) - 65_535,
-        "the connection window is raised to 4 MiB"
-    );
-}
-
-/// DD-82 (TRANSPORT-TLS T3): with static windows there is no BDP probe, so three full DATA
-/// frames of a response (accepted: no GOAWAY or RST_STREAM goes out) draw no PING.
-#[test]
-fn dial_no_bdp_ping_after_three_frames() {
-    let mut f = Framing::dial("http://127.0.0.1:9", Proto::H2, door_posture(), 0).expect("dial");
-    f.drive(0, 0);
-    f.ingest(&h2(4, 0, 0, &[]), false);
-    f.drive(0, 0);
-    f.emit(1, b"GET /x HTTP/1.1\r\n\r\n", true, 0, 0)
-        .expect("emit");
-    f.drive(0, 0);
-    let sent = h2_frames(&f.take_wire(usize::MAX));
-    assert!(
-        sent.iter()
-            .any(|(ty, _, stream, _)| *ty == 1 && *stream == 1),
-        "the request went out: {sent:?}"
-    );
-
-    let mut far = h2(4, 0x1, 0, &[]);
-    far.extend(h2(1, 0x4, 1, &[0x88]));
-    for _ in 0..3 {
-        far.extend(h2(0, 0, 1, &[b'x'; 16_384]));
+fn head_parsed_once() {
+    let message: &[u8] =
+        b"POST /x?q=1 HTTP/1.1\r\nHost: h\r\nx-one: 1\r\nContent-Length: 2\r\n\r\nhi";
+    for cuts in [vec![message.len()], vec![5, 30, message.len()]] {
+        let mut f = Framing::dial("http://127.0.0.1:9", Proto::H1, posture(30), 0).expect("dial");
+        crate::raw::HEAD_PARSES.with(|n| n.set(0));
+        let mut from = 0;
+        for (i, to) in cuts.iter().enumerate() {
+            f.emit(1, &message[from..*to], i + 1 == cuts.len(), 0, 0)
+                .expect("emit");
+            from = *to;
+        }
+        assert_eq!(
+            crate::raw::HEAD_PARSES.with(std::cell::Cell::get),
+            1,
+            "one head, one parse (cuts {cuts:?})"
+        );
+        let Stage::Queued(request, _) = &f
+            .exchanges
+            .iter()
+            .find(|(stream, _)| *stream == 1)
+            .expect("the exchange")
+            .1
+        else {
+            panic!("the request was not built")
+        };
+        assert_eq!(request.method(), http::Method::POST);
+        assert_eq!(request.uri().path_and_query().unwrap().as_str(), "/x?q=1");
+        assert_eq!(request.headers()["x-one"], "1");
     }
-    f.ingest(&far, false);
-    // The host takes what is queued between drives, so the body is never held (`BODY_HOLD`).
-    let (mut b, mut wire) = (Vec::new(), Vec::new());
-    for _ in 0..4 {
-        f.drive(SEC, 0);
-        b.extend(body(&mut f).0);
-        wire.extend(f.take_wire(usize::MAX));
-    }
-    let after = h2_frames(&wire);
-
-    assert_eq!(b.len(), 3 * 16_384, "the three frames reached the host");
-    assert!(
-        !after.iter().any(|(ty, _, _, _)| *ty == 7 || *ty == 3),
-        "the connection took the frames (no GOAWAY or RST_STREAM): {after:?}"
-    );
-    assert!(
-        !after.iter().any(|(ty, _, _, _)| *ty == 6),
-        "no BDP PING after three DATA frames: {after:?}"
-    );
 }

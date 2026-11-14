@@ -23,7 +23,7 @@ pub(crate) struct Head<'a> {
 /// ([`Head::from_spans`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Spans {
-    method: (usize, usize),
+    method: usize,
     path: Option<(usize, usize)>,
     block: usize,
     http10: bool,
@@ -140,10 +140,7 @@ impl<'a> Head<'a> {
     pub(crate) fn spans(&self, bytes: &[u8]) -> Spans {
         let at = |part: &[u8]| part.as_ptr() as usize - bytes.as_ptr() as usize;
         Spans {
-            method: (
-                at(self.method.as_bytes()),
-                at(self.method.as_bytes()) + self.method.len(),
-            ),
+            method: self.method.len(),
             path: self
                 .path
                 .map(|p| (at(p.as_bytes()), at(p.as_bytes()) + p.len())),
@@ -158,7 +155,7 @@ impl<'a> Head<'a> {
     pub(crate) fn from_spans(bytes: &'a [u8], spans: Spans) -> Option<Self> {
         let text = |r: std::ops::Range<usize>| std::str::from_utf8(bytes.get(r)?).ok();
         Some(Self {
-            method: text(spans.method.0..spans.method.1)?,
+            method: text(0..spans.method)?,
             path: match spans.path {
                 Some((from, to)) => Some(text(from..to)?),
                 None => None,

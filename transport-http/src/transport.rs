@@ -32,8 +32,17 @@ fn is_token(name: &[u8]) -> bool {
         })
 }
 
-/// Render the head of the one HTTP/1.1 request message an outbound envelope (the `(name, value)`
-/// pairs `fields` iterates afresh each pass, post-decoration) with a `body_len`-byte body makes: the request line and the fields (the
+/// Whether `value` is one `http::HeaderValue::from_bytes` takes (every byte visible ASCII, SP,
+/// HTAB or obs-text; no other control byte, no DEL), judged in place: that constructor copies
+/// the value into a fresh buffer only to be dropped here.
+pub(crate) fn is_field_value(value: &[u8]) -> bool {
+    value
+        .iter()
+        .all(|&b| (b >= 0x20 && b != 0x7f) || b == b'\t')
+}
+
+/// Render the head of the one HTTP/1.1 request message an outbound envelope (`fields`,
+/// post-decoration) with a `body_len`-byte body makes: the request line and the fields (the
 /// `content-length` among them, as the host stated it), through the blank line.
 pub(crate) fn render_head<'f, I>(
     fields: impl Fn() -> I,
@@ -68,11 +77,11 @@ where
     }
 
     let mut out = Zeroizing::new(Vec::with_capacity(size));
-    busbar_contract::secure::append(&mut out, method);
-    busbar_contract::secure::append(&mut out, &[b' ']);
-    busbar_contract::secure::append(&mut out, path);
-    busbar_contract::secure::append(&mut out, b" HTTP/1.1\r\n");
-    for (name, value) in fields {
+    out.extend_from_slice(method);
+    out.push(b' ');
+    out.extend_from_slice(path);
+    out.extend_from_slice(b" HTTP/1.1\r\n");
+    for (name, value) in fields() {
         if name.eq_ignore_ascii_case("method") || name.eq_ignore_ascii_case("path") {
             continue;
         }

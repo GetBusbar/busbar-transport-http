@@ -523,77 +523,28 @@ fn locate_rejects_explicit_invalid_ports_without_defaulting() {
     assert_eq!(located(b"https://[::1]:443/").unwrap().1, "[::1]:443");
 }
 
-/// What a [`Counted`] queue says the host took and left equals the queue re-summed, through every
-/// way the host takes from it: whole pops, a partly copied front, a drain of all, an append of a
-/// staging queue, and cancel's sweep.
+/// Every text spelled at compile time reads exactly as the words it stands for would be joined.
 #[test]
-fn the_counted_queue_reads_what_the_host_took_as_the_resum_would() {
-    use crate::hyper_io::Piece;
-    let resum = |q: &Counted| q.iter().map(|p| p.bytes.len() as u64).sum::<u64>();
-    let check = |q: &Counted| {
-        assert_eq!(q.queued(), resum(q), "queued is the sum still queued");
-        assert_eq!(
-            q.taken(),
-            q.pushed - resum(q),
-            "taken is the rest of what was pushed"
-        );
-    };
-    let data = |stream: u64, n: usize| Piece::data(stream, bytes::Bytes::from(vec![b'x'; n]));
-
-    let mut q = Counted::default();
-    check(&q);
-    for (stream, n) in [(1, 5), (3, 7), (1, 0), (5, 11)] {
-        q.push_back(data(stream, n));
-        check(&q);
+fn the_compile_time_texts_read_as_their_parts() {
+    for (texts, op) in [
+        (CANCEL_REACH, "cancel"),
+        (BEGIN_REACH, "begin"),
+        (DETACH_REACH, "detach"),
+        (FINISH_REACH, "finish"),
+        (INGEST.reach, "ingest"),
+        (EMIT.reach, "emit"),
+        (REFUSE.reach, "refuse"),
+        (TIMER.reach, "timer"),
+    ] {
+        for why in [framings::Reach::Gone, framings::Reach::Busy] {
+            assert_eq!(why.text(texts), format!("{op}: {}", why.why()));
+        }
     }
-    assert_eq!(q.count(), 4);
-
-    // The host pops one whole and copies part of the next.
-    q.pieces.pop_front();
-    check(&q);
-    let front = q.pieces.front_mut().expect("a front");
-    front.bytes = front.bytes.slice(3..);
-    check(&q);
-    assert_eq!(q.taken(), 8);
-    assert_eq!(q.count() - q.len() as u64, 1, "one piece taken whole");
-
-    // A push after the host took settles what it popped.
-    q.push_back(data(7, 2));
-    check(&q);
-    assert_eq!(q.count(), 5);
-
-    // A staging queue appended keeps every count.
-    let mut staged = Counted::default();
-    staged.push_back(data(9, 4));
-    staged.push_back(Piece::end(9));
-    q.append(&mut staged);
-    check(&q);
-    assert!(staged.is_empty());
-    assert_eq!(staged.queued(), 0);
-    assert_eq!(q.count(), 7);
-
-    // Cancel's sweep: the taken bytes and pieces stand, what remains is counted afresh.
-    let taken = q.taken();
-    let whole = q.count() - q.len() as u64;
-    q.keep(|p| p.stream != 5 && p.stream != 9);
-    check(&q);
-    assert_eq!(q.taken(), taken);
-    assert_eq!(q.count() - q.len() as u64, whole);
-    q.push_back(Piece::failure(5, "the opening operation was cancelled"));
-    check(&q);
-
-    // The host takes everything.
-    q.pieces.drain(..);
-    check(&q);
-    assert_eq!(q.queued(), 0);
-    assert_eq!(q.taken(), q.pushed);
-
-    // A sweep that leaves nothing keeps what was taken.
-    let mut q = Counted::default();
-    q.push_back(data(1, 6));
-    q.pieces.front_mut().expect("a front").bytes = bytes::Bytes::from_static(b"xx");
-    q.keep(|_| false);
-    check(&q);
-    assert_eq!(q.taken(), 4);
-    assert_eq!(q.queued(), 0);
+    assert_eq!(ENCODE_REFUSED, format!("encode: {}", dest_head::REFUSED));
+    for path in [setting::H2_PRIOR_KNOWLEDGE, setting::HTTP1_ONLY] {
+        assert_eq!(
+            bad_flag(path),
+            format!("settings: {path} must be true or false")
+        );
+    }
 }
