@@ -358,7 +358,7 @@ impl Framing {
         let read = if bytes.is_empty() && sensitive.is_none() {
             Ok(())
         } else {
-            self.message(stream, bytes, deadline, sensitive)
+            self.message(stream, bytes, deadline, sensitive.as_ref())
         };
 
         let read = read.and_then(|()| {
@@ -398,7 +398,7 @@ impl Framing {
         stream: u64,
         bytes: &[u8],
         deadline: u64,
-        sensitive: Option<SensitiveFields>,
+        sensitive: Option<&SensitiveFields>,
     ) -> Result<(), Failure> {
         let max = self.posture.max_body_bytes;
         let idx = match self.exchanges.get_index_of(&stream) {
@@ -408,7 +408,7 @@ impl Framing {
                     Zeroizing::default(),
                     EgressHead::default(),
                     self.io.timer().sleep_until_ns(deadline),
-                    sensitive.clone().unwrap_or_default(),
+                    sensitive.cloned().unwrap_or_default(),
                 );
                 self.exchanges.insert_full(stream, writing).0
             }
@@ -418,10 +418,7 @@ impl Framing {
                 "stream {stream} already carries a request"
             )));
         };
-        if sensitive
-            .as_ref()
-            .is_some_and(|sensitive| sensitive != marked)
-        {
+        if sensitive.is_some_and(|sensitive| sensitive != marked) {
             return Err(Failure(
                 "request sensitivity changed during its head".into(),
             ));

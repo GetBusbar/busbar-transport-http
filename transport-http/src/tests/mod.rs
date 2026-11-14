@@ -593,12 +593,15 @@ fn chunk_decoding_wipes_owned_lines_and_each_body_allocation_on_abandonment_or_c
 #[test]
 fn an_envelope_path_with_a_control_byte_encodes_percent_encoded() {
     let head = crate::transport::render_head(
-        &[
-            ("method", b"GET".as_slice()),
-            ("path", b"/v1/models/a%01b".as_slice()),
-            ("method", b"GET".as_slice()),
-            ("path", b"/v1/models/a\x01b".as_slice()),
-        ],
+        || {
+            [
+                ("method", b"GET".as_slice()),
+                ("path", b"/v1/models/a%01b".as_slice()),
+                ("method", b"GET".as_slice()),
+                ("path", b"/v1/models/a\x01b".as_slice()),
+            ]
+            .into_iter()
+        },
         0,
     )
     .expect("the encoded target is the request line");
