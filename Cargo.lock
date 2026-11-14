@@ -358,7 +358,6 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
- "libloading",
  "serde_json",
  "tokio",
 ]
