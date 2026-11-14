@@ -47,7 +47,9 @@ pub fn encode_target(target: &[u8]) -> Result<Vec<u8>, &'static str> {
         .rposition(|b| *b > 0x20)
         .map_or(start, |at| at + 1);
     let mut filtered = zeroize::Zeroizing::new(Vec::with_capacity(end - start));
-    filtered.extend(target[start..end].iter().copied().filter(|b| *b != b'\t'));
+    for &b in target[start..end].iter().filter(|b| **b != b'\t') {
+        busbar_contract::secure::append(&mut filtered, &[b]);
+    }
     let target = filtered;
     #[cfg(test)]
     crate::wipe_probe::watch("target filtered", &target);
@@ -62,9 +64,11 @@ pub fn encode_target(target: &[u8]) -> Result<Vec<u8>, &'static str> {
 
     let mut absolute = zeroize::Zeroizing::new(Vec::with_capacity(path.len().saturating_add(1)));
     if path.first().is_none_or(|b| *b != b'/' && *b != b'\\') {
-        absolute.push(b'/');
+        busbar_contract::secure::append(&mut absolute, &[b'/']);
     }
-    absolute.extend(path.iter().map(|b| if *b == b'\\' { b'/' } else { *b }));
+    for &b in path {
+        busbar_contract::secure::append(&mut absolute, &[if b == b'\\' { b'/' } else { b }]);
+    }
     let path = absolute;
     #[cfg(test)]
     crate::wipe_probe::watch("target path", &path);
@@ -90,29 +94,29 @@ pub fn encode_target(target: &[u8]) -> Result<Vec<u8>, &'static str> {
         target.len().saturating_mul(3).saturating_add(1),
     ));
     if segments.is_empty() {
-        out.push(b'/');
+        busbar_contract::secure::append(&mut out, &[b'/']);
     }
     for seg in segments {
-        out.push(b'/');
+        busbar_contract::secure::append(&mut out, &[b'/']);
         for &b in seg {
             #[cfg(test)]
             crate::wipe_probe::watch("target encoded", &out);
             if in_path_set(b) {
                 hex(&mut out, b);
             } else {
-                out.push(b);
+                busbar_contract::secure::append(&mut out, &[b]);
             }
         }
     }
     if let Some(query) = query {
-        out.push(b'?');
+        busbar_contract::secure::append(&mut out, &[b'?']);
         for &b in query {
             #[cfg(test)]
             crate::wipe_probe::watch("target encoded", &out);
             if in_query_set(b) {
                 hex(&mut out, b);
             } else {
-                out.push(b);
+                busbar_contract::secure::append(&mut out, &[b]);
             }
         }
     }
