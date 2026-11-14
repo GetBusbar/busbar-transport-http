@@ -141,8 +141,7 @@ impl Framings {
         };
         let (k, at) = place(index as usize);
         let segment = self.segments[k].get_or_init(|| {
-            // One allocation per segment, sized once, the first time a slot in it is minted.
-            let mut slots = Vec::new();
+            let mut slots = Vec::with_capacity(BASE << k);
             slots.resize_with(BASE << k, Slot::default);
             slots
         });

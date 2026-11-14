@@ -68,14 +68,24 @@ pub fn encode_target(target: &[u8]) -> Result<Vec<u8>, &'static str> {
     let path = absolute;
     #[cfg(test)]
     crate::wipe_probe::watch("target path", &path);
-    // The segments after the leading `/`, resolved as they are met: each kept one is written as
-    // `/` and its encoded bytes, and a `..` takes back the last one written (to its `/`; no
-    // encoded byte is a `/`), so no list of segments is kept.
-    let last = path
-        .iter()
-        .filter(|b| **b == b'/')
-        .count()
-        .saturating_sub(1);
+    let mut segments: Vec<&[u8]> = Vec::new();
+    let mut raw = path.split(|b| *b == b'/').skip(1).peekable();
+    while let Some(seg) = raw.next() {
+        let last = raw.peek().is_none();
+        if is_dot_dot(seg) {
+            segments.pop();
+            if last {
+                segments.push(b"");
+            }
+        } else if is_dot(seg) {
+            if last {
+                segments.push(b"");
+            }
+        } else {
+            segments.push(seg);
+        }
+    }
+
     let mut out = zeroize::Zeroizing::new(Vec::with_capacity(
         target.len().saturating_mul(3).saturating_add(1),
     ));
