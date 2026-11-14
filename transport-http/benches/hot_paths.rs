@@ -6,6 +6,8 @@
 //! and HTTP/2, with small and large bodies. A counting allocator reports allocations per exchange
 //! before the timed runs (`BUSBAR_BENCH_ALLOCS=1`).
 
+#![allow(unsafe_code, missing_docs, clippy::missing_safety_doc)]
+
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
