@@ -17,8 +17,6 @@ use std::borrow::Cow;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
-use foldhash::HashMap;
-
 use std::task::Poll;
 
 use busbar_contract::abi::host::service::{AuthRef, UnitRef};
@@ -179,7 +177,7 @@ impl Counted {
     pub(crate) fn keep(&mut self, keep: impl FnMut(&hyper_io::Piece) -> bool) {
         let taken = self.taken();
         let popped = self.count() - self.len() as u64;
-        keep_queued(&mut self.pieces, keep);
+        self.pieces.retain(keep);
         self.ends.clear();
         let mut end = taken;
         for p in &self.pieces {
@@ -557,7 +555,7 @@ macro_rules! slot {
             fn call(
                 $inst: sdk::Instance<'_, State, busbar_contract::plugin::markers::TransportKind>,
                 $input: Lent<'_, $in>,
-                mut $o: Out<'_, $out>,
+                $o: Out<'_, $out>,
             ) -> Outcome $body
         }
     };
