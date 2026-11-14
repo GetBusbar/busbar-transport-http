@@ -46,7 +46,6 @@ fn opened(settings: &TransportSettings) -> Arc<dyn FramerDoor> {
 
 fn inventory(door: Arc<dyn FramerDoor>) -> Dropped {
     let key = door.facts().claims[0];
-    let wire = Arc::new(busbar_core_connector::wire::HostWire::new(door.as_ref()).unwrap());
     Dropped {
         doors: std::borrow::Cow::Owned(vec![DroppedDoor {
             key,
@@ -54,7 +53,6 @@ fn inventory(door: Arc<dyn FramerDoor>) -> Dropped {
             composes_over: Vec::new(),
             offered: busbar_contract::abi::auth::AuthPoints::default(),
             upgrades: Vec::new(),
-            wire,
             door,
         }]),
     }
