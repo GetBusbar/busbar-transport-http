@@ -4,14 +4,14 @@
 //! THE ACCEPTED SIDE: hyper's server, run as a sans-IO framer over a connection the connector
 //! accepted (under the TLS server wrap when configured; the ALPN offer is the framer's).
 
-use std::borrow::Cow;
 use std::collections::VecDeque;
-use std::fmt::Write as _;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
+
+use foldhash::{HashMap, HashSet};
 
 use busbar_contract::abi::auth::{AuthPoint, POINT_HEAD, POINT_HEAD_BODY, POINT_PEER};
 use busbar_contract::abi::host::service::{
@@ -553,6 +553,7 @@ impl Accepted {
             lines,
             loans: None,
             policy_input: HashSet::default(),
+            last_policy: None,
             publishing: Vec::new(),
             claimed: Vec::new(),
             peer_auths,
