@@ -208,6 +208,8 @@ deny = [
 # explicit dependency-policy exceptions do not pre-authorize absent versions. Inherited core
 # duplicate semver lines emit only exact versions currently locked by this plugin.
 skip = [
+    { crate = "base64@0.22.1", reason = "busbar's own lock holds this duplicate" },
+    { crate = "base64@0.23.1", reason = "busbar's own lock holds this duplicate" },
     { crate = "block-buffer@0.10.4", reason = "busbar's own lock holds this duplicate" },
     { crate = "block-buffer@0.12.1", reason = "busbar's own lock holds this duplicate" },
     { crate = "cpufeatures@0.2.17", reason = "busbar's own lock holds this duplicate" },
@@ -236,4 +238,7 @@ allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 allow-git = ["https://github.com/GetBusbar/busbar",
     # MattJackson/h2@d6146a5c42: busbar's root [patch.crates-io] at 767e236d8b builds h2 from this fork at the same revision
     "https://github.com/MattJackson/h2",
+    # MattJackson/serde-saphyr@61b12ca454 and MattJackson/granit-parser@8c5ec50275: busbar's root [patch.crates-io] at a425d51fae builds busbar_contract::yaml against these forks
+    "https://github.com/MattJackson/serde-saphyr",
+    "https://github.com/MattJackson/granit-parser",
 ]
