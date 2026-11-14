@@ -55,9 +55,7 @@ fn settings(json: &str) -> Blob {
 }
 
 fn ops() -> &'static Ops {
-    // SAFETY: `door()` answers the `'static` door of this crate.
-    #[allow(unused_unsafe)]
-    let d: *const Door = unsafe { door() };
+    let d: *const Door = door();
     // SAFETY: the door answers a `'static` door whose table is this kind's `Ops`.
     unsafe { &*(*d).ops().cast::<Ops>() }
 }
@@ -85,7 +83,6 @@ unsafe fn call<I, O>(
         (*oh).size = size_of::<O>() as u32;
     }
     // SAFETY: the slot is the door's own, called with the `in` and `out` built above.
-    #[allow(unused_unsafe)]
     unsafe {
         (op.expect("every slot is filled"))(
             inst,
