@@ -70,9 +70,8 @@ pub(crate) fn request_target(
 #[derive(Debug)]
 pub(crate) struct Whole {
     pub(crate) head_end: usize,
-    /// Where the head's parts lie in the buffered bytes, as it was parsed when its end was found:
-    /// read back with `raw::Head::from_spans`, never parsed twice.
-    pub(crate) spans: raw::Spans,
+    /// The head, parsed once when its end arrived (LINT-RULES R27): view it, never parse it again.
+    pub(crate) head: raw::HeadAt,
     pub(crate) decoded: Option<zeroize::Zeroizing<Vec<u8>>>,
 }
 
@@ -86,7 +85,7 @@ pub(crate) fn complete_message(
     max_body_bytes: usize,
     max_head_bytes: usize,
 ) -> Result<Option<Whole>, &'static str> {
-    let (head_end, framing, spans) = match cache.head {
+    let (head_end, head) = match cache.head {
         Some(head) => head,
         None => {
             let from = cache.searched.min(buffered.len());
@@ -106,14 +105,13 @@ pub(crate) fn complete_message(
                 return Err("request head over its allowance");
             }
 
-            let parsed = raw::Head::parse(&buffered[..header_end])?;
-            let (framing, spans) = (parsed.framing()?, parsed.spans(buffered));
+            let head = raw::HeadAt::parse(&buffered[..header_end])?;
             #[cfg(test)]
             {
                 cache.parses += 1;
             }
-            cache.head = Some((header_end, framing, spans));
-            (header_end, framing, spans)
+            cache.head = Some((header_end, head));
+            (header_end, head)
         }
     };
     let rest = &buffered[head_end..];
@@ -162,7 +160,7 @@ pub(crate) fn complete_message(
     cache.searched = 0;
     Ok(Some(Whole {
         head_end,
-        spans,
+        head,
         decoded,
     }))
 }
@@ -176,8 +174,8 @@ pub(crate) fn complete_message(
 /// test reading it back sees only its own connection's work.
 #[derive(Default)]
 pub(crate) struct EgressHead {
-    /// Where the parsed head ends, how its body is framed, and where its parts lie.
-    pub(crate) head: Option<(usize, raw::BodyFraming, raw::Spans)>,
+    /// Where the parsed head ends, and the head itself, parsed once.
+    pub(crate) head: Option<(usize, raw::HeadAt)>,
     #[cfg(test)]
     pub(crate) parses: usize,
     /// The chunked decoder this message is being decoded by, kept across `emit` calls so each

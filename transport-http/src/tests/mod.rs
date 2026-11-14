@@ -644,17 +644,17 @@ fn the_in_place_field_value_judge_is_http_s_own() {
     assert!(crate::transport::is_field_value(b""));
 }
 
-/// A head read back from its spans is the head that was parsed: its words, its fields and its
+/// A head viewed again from where its parts lie is the head that was parsed: its words, its fields and its
 /// framing, with and without a stated target.
 #[test]
-fn a_head_read_back_from_its_spans_is_the_head_that_was_parsed() {
+fn a_head_viewed_again_is_the_head_that_was_parsed() {
     for bytes in [
         &b"POST /v1/x?q=1 HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\nab"[..],
         b"GET  HTTP/1.0\r\nA: b\r\n\r\n",
         b"PUT / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n",
     ] {
         let parsed = raw::Head::parse(bytes).expect("readable");
-        let back = raw::Head::from_spans(bytes, parsed.spans(bytes)).expect("the same bytes");
+        let back = raw::HeadAt::parse(bytes).expect("readable").view(bytes);
         assert_eq!((back.method, back.path), (parsed.method, parsed.path));
         assert_eq!(
             back.fields().collect::<Vec<_>>(),
