@@ -77,10 +77,10 @@ where
     }
 
     let mut out = Zeroizing::new(Vec::with_capacity(size));
-    out.extend_from_slice(method);
-    out.push(b' ');
-    out.extend_from_slice(path);
-    out.extend_from_slice(b" HTTP/1.1\r\n");
+    busbar_contract::secure::append(&mut out, method);
+    busbar_contract::secure::append(&mut out, &[b' ']);
+    busbar_contract::secure::append(&mut out, path);
+    busbar_contract::secure::append(&mut out, b" HTTP/1.1\r\n");
     for (name, value) in fields() {
         if name.eq_ignore_ascii_case("method") || name.eq_ignore_ascii_case("path") {
             continue;
