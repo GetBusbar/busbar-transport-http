@@ -60,9 +60,9 @@ use hyper_io::{fill, mark_stream_full, Owed};
 /// The settings this transport reads, at their 1.5.5 paths.
 pub mod setting {
     /// Force cleartext HTTP/2 prior knowledge.
-    pub const H2_PRIOR_KNOWLEDGE: &str = "advanced.upstream_h2_prior_knowledge";
+    pub(crate) const H2_PRIOR_KNOWLEDGE: &str = "advanced.upstream_h2_prior_knowledge";
     /// Pin the connection to HTTP/1.1.
-    pub const HTTP1_ONLY: &str = "advanced.upstream_http1_only";
+    pub(crate) const HTTP1_ONLY: &str = "advanced.upstream_http1_only";
     /// The ceiling on one exchange, from the attempt's start to the response body's end, in seconds.
     pub const REQUEST_TIMEOUT_SECS: &str = "limits.upstream_request_timeout_secs";
     /// The largest request body carried, in bytes (a response body is not capped here).

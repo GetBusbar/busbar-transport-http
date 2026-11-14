@@ -34,22 +34,22 @@ use super::hyper_io::{HeadWords, HostIo, HostTimer, Owed, Piece};
 pub const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The accepted-side idle timeout uses the host's clock and matches the 1.5.5 data listener.
-pub const IDLE_TIMEOUT: Duration = HEADER_READ_TIMEOUT;
+pub(crate) const IDLE_TIMEOUT: Duration = HEADER_READ_TIMEOUT;
 /// An idle connection is first asked to close gracefully (HTTP/2: GOAWAY); one that has not
 /// closed this long after is dropped.
-pub const CLOSE_GRACE: Duration = Duration::from_secs(10);
+pub(crate) const CLOSE_GRACE: Duration = Duration::from_secs(10);
 /// A request body the framing reads (carried up, or held for a `HeadBody` auth) that delivers
 /// nothing for this long fails (v1.5.5's `body_read_timeout`).
-pub const BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// After this grace, a request body below [`MIN_BODY_BYTES_PER_SEC`] fails, matching 1.5.5.
 pub const BODY_THROUGHPUT_GRACE: Duration = Duration::from_secs(10);
 /// The throughput floor a request body keeps past its grace.
-pub const MIN_BODY_BYTES_PER_SEC: u64 = 1024;
+pub(crate) const MIN_BODY_BYTES_PER_SEC: u64 = 1024;
 
 /// An answer body holds at most this many queued bytes before its `emit` answers the stream full.
-pub const REPLY_HIGH_WATER: usize = 256 * 1024;
+pub(crate) const REPLY_HIGH_WATER: usize = 256 * 1024;
 /// A stream answered full is writable again once its queue drains below this.
-pub const REPLY_LOW_WATER: usize = 64 * 1024;
+pub(crate) const REPLY_LOW_WATER: usize = 64 * 1024;
 
 /// The status that switches protocols.
 const SWITCHING_PROTOCOLS: u16 = 101;
