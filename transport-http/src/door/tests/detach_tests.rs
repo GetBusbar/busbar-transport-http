@@ -4,6 +4,7 @@
 //! Terminal handoff retires the actual door token, after every caller-owned byte is drained.
 
 use super::*;
+use crate::door::guest::tests::TestLine as _;
 use busbar_contract::abi::mechanism::lifecycle::{slot as life_slot, OpenIn, OpenOut};
 use busbar_contract::abi::sdk::door::{blank_in, blank_out, Entry};
 use busbar_contract::abi::transport::slot;

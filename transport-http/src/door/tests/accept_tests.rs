@@ -4,6 +4,7 @@
 //! Accepted HTTP requests are compared with the responses from the 1.5.5 data listener.
 
 use super::*;
+use crate::door::guest::tests::TestLine as _;
 use http_body_util::BodyExt;
 use std::convert::Infallible;
 

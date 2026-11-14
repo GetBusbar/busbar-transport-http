@@ -4,154 +4,156 @@
 //! THE GUEST LIST an accepted connection is framed under: the listener's lines as `begin` lent
 //! them (`BeginIn::lines`, in the kernel's match order), owned for the framing's life; the match
 //! of a decoded head against them in the contract's ONE route vocabulary
-//! (`abi::transport::route::RouteView`: `path_and_fields_match`, then `admits`); and the strip of
-//! what a line's auth named, so the plane never sees a credential.
+//! (`abi::transport::route`: `path_matches` and `field_holds`, then `RouteView::admits`); and the
+//! strip of what a line's auth named, so the plane never sees a credential.
 
 use std::sync::{Arc, Mutex, PoisonError};
 
+use busbar_contract::abi::auth::POINT_PEER;
 use busbar_contract::abi::host::service::AuthRef;
 use busbar_contract::abi::sdk::services::Place;
 use busbar_contract::abi::sdk::Lent;
-use busbar_contract::abi::transport::route::{LineEntry, RouteView};
+use busbar_contract::abi::transport::route::{field_holds, path_matches, LineEntry, RouteView};
 
-/// One guest-list line, owned: what the door matches against and calls the auth handle with.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Line {
-    /// The kernel's id for the line.
-    pub line: u32,
-    /// `POINT_*`: the points its auth needs; `0` for a `none` line.
-    pub points: u32,
-    /// Its auth handle.
-    pub auth: AuthRef,
-    /// The size gate's limit at the body point; `0` without it.
-    pub body_limit: u64,
-    methods: u32,
-    path_form: u32,
-    path: String,
-    fields: Vec<(u32, String, Vec<u8>)>,
-    rung: u32,
+/// One guest-list line, owned: what the door matches against and calls the auth handle with. It
+/// is the contract's own decoded line, so a stream's policy loan is matched where it lies, never
+/// copied line by line.
+pub use busbar_contract::abi::transport::guest_policy::GuestLine as Line;
+
+/// The line the host lent, copied out; `None` when its route's path or a predicate name is not
+/// UTF-8 (`Lent::<LineEntry>::route_view`).
+#[must_use]
+pub fn line_of(l: Lent<'_, LineEntry>) -> Option<Line> {
+    let e = *l.get();
+    let v = l.route_view()?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "config: a listener's guest list is copied once, when begin first meets it or it changed (`Lists`); every later begin matches the kept copy"
+    )]
+    let (path, fields) = (
+        v.path.to_owned(),
+        v.fields
+            .iter()
+            .map(|(op, n, val)| (*op, (*n).to_owned(), val.to_vec()))
+            .collect(),
+    );
+    Some(Line {
+        line: e.line,
+        points: e.points,
+        auth: e.auth,
+        body_limit: e.body_limit,
+        methods: v.methods,
+        path_form: v.path_form,
+        path,
+        fields,
+        rung: v.rung,
+    })
 }
 
-impl Line {
-    /// A line from a decoded immutable policy loan.
-    #[must_use]
-    pub fn from_policy(line: &busbar_contract::abi::transport::guest_policy::GuestLine) -> Self {
-        Self {
-            line: line.line,
-            points: line.points,
-            auth: line.auth,
-            body_limit: line.body_limit,
-            methods: line.methods,
-            path_form: line.path_form,
-            path: line.path.clone(),
-            fields: line.fields.clone(),
-            rung: line.rung,
-        }
-    }
+/// The lent list, copied out whole ([`line_of`] each); `None` when any line's route is not text.
+#[must_use]
+pub fn copied<'a>(lent: impl Iterator<Item = Lent<'a, LineEntry>>) -> Option<Arc<[Line]>> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "config: a listener's guest list is copied once, when begin first meets it or it changed (`Lists`); every later begin matches the kept copy"
+    )]
+    let lines: Option<Arc<[Line]>> = lent.map(line_of).collect();
+    lines
+}
 
-    /// The line the host lent, copied out; `None` when its route's path or a predicate name is
-    /// not UTF-8 (`Lent::<LineEntry>::route_view`).
-    #[must_use]
-    pub fn of(l: Lent<'_, LineEntry>) -> Option<Self> {
-        let e = *l.get();
-        let v = l.route_view()?;
-        Some(Self {
-            line: e.line,
-            points: e.points,
-            auth: e.auth,
-            body_limit: e.body_limit,
-            methods: v.methods,
-            path_form: v.path_form,
-            path: v.path.to_owned(),
-            fields: v
-                .fields
-                .iter()
-                .map(|(op, n, val)| (*op, (*n).to_owned(), val.to_vec()))
-                .collect(),
-            rung: v.rung,
+/// Whether the line the host lent is `line`, read in place (nothing copied but the route view's
+/// predicate list).
+#[must_use]
+pub fn same(line: &Line, l: Lent<'_, LineEntry>) -> bool {
+    let e = *l.get();
+    let Some(v) = l.route_view() else {
+        return false;
+    };
+    e.line == line.line
+        && e.points == line.points
+        && e.auth == line.auth
+        && e.body_limit == line.body_limit
+        && v.methods == line.methods
+        && v.path_form == line.path_form
+        && v.path == line.path
+        && v.rung == line.rung
+        && v.fields.len() == line.fields.len()
+        && v.fields
+            .iter()
+            .zip(&line.fields)
+            .all(|((op, n, val), (o, name, value))| op == o && n == name && *val == &value[..])
+}
+
+/// The line's route without its predicates (an empty list allocates nothing): what its methods
+/// admit.
+fn path_view(line: &Line) -> RouteView<'_> {
+    RouteView {
+        methods: line.methods,
+        path_form: line.path_form,
+        path: &line.path,
+        fields: Vec::new(),
+        rung: line.rung,
+    }
+}
+
+/// The distinct auth handles `lines` call at the peer point, in list order: what an accepted
+/// connection checks once before any stream, read off the list when it is kept ([`Lists`]).
+#[must_use]
+pub fn peers_of(lines: &[Line]) -> Arc<[AuthRef]> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "config: a kept guest list's peer auths are read once, when the list is copied"
+    )]
+    let peers: Arc<[AuthRef]> = lines
+        .iter()
+        .enumerate()
+        .filter(|(at, l)| {
+            l.points & POINT_PEER != 0
+                && !lines[..*at]
+                    .iter()
+                    .any(|e| e.points & POINT_PEER != 0 && e.auth == l.auth)
         })
-    }
-
-    /// Whether the line the host lent is this one, read in place (nothing copied but the route
-    /// view's predicate list).
-    #[must_use]
-    pub fn same(&self, l: Lent<'_, LineEntry>) -> bool {
-        let e = *l.get();
-        let Some(v) = l.route_view() else {
-            return false;
-        };
-        e.line == self.line
-            && e.points == self.points
-            && e.auth == self.auth
-            && e.body_limit == self.body_limit
-            && v.methods == self.methods
-            && v.path_form == self.path_form
-            && v.path == self.path
-            && v.rung == self.rung
-            && v.fields.len() == self.fields.len()
-            && v.fields
-                .iter()
-                .zip(&self.fields)
-                .all(|((op, n, val), (o, name, value))| op == o && n == name && *val == &value[..])
-    }
-
-    /// The line's route in the contract's vocabulary; its predicate list built only where it has
-    /// one (an empty list allocates nothing).
-    fn view(&self) -> RouteView<'_> {
-        RouteView {
-            methods: self.methods,
-            path_form: self.path_form,
-            path: &self.path,
-            fields: self
-                .fields
-                .iter()
-                .map(|(op, n, v)| (*op, n.as_str(), v.as_slice()))
-                .collect(),
-            rung: self.rung,
-        }
-    }
-
-    /// The line's route without its predicates: whether its path holds, at no allocation.
-    fn path_view(&self) -> RouteView<'_> {
-        RouteView {
-            methods: self.methods,
-            path_form: self.path_form,
-            path: &self.path,
-            fields: Vec::new(),
-            rung: self.rung,
-        }
-    }
+        .map(|(_, l)| l.auth)
+        .collect();
+    peers
 }
+
+/// A kept guest list and its peer auths ([`peers_of`]).
+pub type Listed = (Arc<[Line]>, Arc<[AuthRef]>);
 
 /// How many listeners' guest lists an instance keeps copied.
 const LISTS_KEPT: usize = 16;
 
 /// THE GUEST LISTS AN INSTANCE HAS COPIED, one per listener, shared by every connection it
-/// accepts: `begin` compares the lent list with these in place and copies it only when it is new
-/// (a listener's list is the same for every connection; a changed one is copied afresh).
+/// accepts, kept under where the host lent each (`BeginIn::lines`): `begin` compares the lent
+/// list with the one kept under its key, in place, and copies it only when it is new (a
+/// listener's list is the same for every connection; a changed one is copied afresh).
 #[derive(Default)]
-pub struct Lists(Mutex<Vec<Arc<[Line]>>>);
+pub struct Lists(Mutex<foldhash::HashMap<usize, Listed>>);
 
 impl Lists {
-    /// The list `same` recognises, else the one `copy` makes (kept for the next `begin`); `None`
-    /// when `copy` answers none.
+    /// The list kept under `key` when `same` recognises it, else the one `copy` makes (kept under
+    /// `key` for the next `begin`), each with its peer auths; `None` when `copy` answers none. A new key at `LISTS_KEPT`
+    /// lists lets every kept list go first.
     pub fn shared(
         &self,
+        key: usize,
         same: impl Fn(&[Line]) -> bool,
-        copy: impl FnOnce() -> Option<Vec<Line>>,
-    ) -> Option<Arc<[Line]>> {
+        copy: impl FnOnce() -> Option<Arc<[Line]>>,
+    ) -> Option<Listed> {
         let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(at) = kept.iter().position(|l| same(l)) {
-            let l = kept.remove(at);
-            kept.push(l.clone());
-            return Some(l);
+        if let Some((l, p)) = kept.get(&key) {
+            if same(l) {
+                return Some((Arc::clone(l), Arc::clone(p)));
+            }
         }
-        let l: Arc<[Line]> = copy()?.into();
-        if kept.len() == LISTS_KEPT {
-            kept.remove(0);
+        let l = copy()?;
+        let p = peers_of(&l);
+        if kept.len() >= LISTS_KEPT && !kept.contains_key(&key) {
+            kept.clear();
         }
-        kept.push(l.clone());
-        Some(l)
+        kept.insert(key, (Arc::clone(&l), Arc::clone(&p)));
+        Some((l, p))
     }
 }
 
@@ -173,18 +175,17 @@ pub enum Matched {
 pub fn matched(lines: &[Line], method: &str, path: &str, fields: &[(&str, &[u8])]) -> Matched {
     let mut miss = None;
     for (n, l) in lines.iter().enumerate() {
-        if !l.path_view().path_and_fields_match(path, &[]) {
+        if !path_matches(l.path_form, &l.path, path) {
             continue;
         }
-        let v = if l.fields.is_empty() {
-            l.path_view()
-        } else {
-            l.view()
-        };
-        if !l.fields.is_empty() && !v.path_and_fields_match(path, fields) {
+        if !l
+            .fields
+            .iter()
+            .all(|(op, name, value)| field_holds(*op, name, value, fields))
+        {
             continue;
         }
-        if v.admits(method) {
+        if path_view(l).admits(method) {
             return Matched::Line(n);
         }
         miss.get_or_insert(n);
@@ -192,37 +193,76 @@ pub fn matched(lines: &[Line], method: &str, path: &str, fields: &[(&str, &[u8])
     miss.map_or(Matched::NoRoute, Matched::MethodMiss)
 }
 
-/// `query` without every key `names` lists as a query key ([`Place::Query`]); the pairs kept, in
-/// order and as the far side spelled them.
-#[must_use]
-pub fn stripped_query(query: &str, names: &[(String, Place)]) -> Option<String> {
-    let kept: Vec<&str> = query
-        .split('&')
-        .filter(|pair| {
-            let key = decoded(pair.split_once('=').map_or(*pair, |(k, _)| k));
-            !names
-                .iter()
-                .any(|(n, place)| *place == Place::Query && n.as_bytes() == key.as_slice())
-        })
-        .collect();
-    let kept = kept.join("&");
-    (!kept.is_empty()).then_some(kept)
+/// `query` without every key `names` lists as a query key ([`Place::Query`]), written onto the
+/// end of `out`: the pairs kept, in order and as the far side spelled them, `&` between them.
+/// `true` when that wrote anything.
+pub fn stripped_query(query: &str, names: &[(String, Place)], out: &mut String) -> bool {
+    let start = out.len();
+    let mut first = true;
+    for pair in query.split('&') {
+        let key = pair.split_once('=').map_or(pair, |(k, _)| k);
+        if names
+            .iter()
+            .any(|(n, place)| *place == Place::Query && decodes_to(key, n.as_bytes()))
+        {
+            continue;
+        }
+        if !first {
+            out.push('&');
+        }
+        first = false;
+        out.push_str(pair);
+    }
+    out.len() > start
 }
 
-/// Decode query components with the same percent and plus handling as 1.5.5's `pct_decode`.
-fn decoded(s: &str) -> Vec<u8> {
-    let spaced;
-    let bytes = if s.contains('+') {
-        spaced = s.replace('+', " ");
-        spaced.as_bytes()
-    } else {
-        s.as_bytes()
+/// Whether query component `raw` decodes to `name`, with the same percent and plus handling as
+/// 1.5.5's `pct_decode` (a `+` is a space; `%XX`, two hex digits of either case, its octet; any
+/// other byte, a `%` not followed by two hex digits included, itself), read in place.
+fn decodes_to(raw: &str, name: &[u8]) -> bool {
+    let hex = |c: u8| match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
     };
-    busbar_contract::abi::sdk::url::percent_decode(bytes)
+    let s = raw.as_bytes();
+    let mut want = name.iter();
+    let mut i = 0;
+    while let Some(&c) = s.get(i) {
+        let (b, step) = match c {
+            b'%' => match (
+                s.get(i + 1).copied().and_then(hex),
+                s.get(i + 2).copied().and_then(hex),
+            ) {
+                (Some(hi), Some(lo)) => ((hi << 4) | lo, 3),
+                _ => (c, 1),
+            },
+            b'+' => (b' ', 1),
+            _ => (c, 1),
+        };
+        if want.next() != Some(&b) {
+            return false;
+        }
+        i += step;
+    }
+    want.next().is_none()
+}
+
+/// Remove from `headers` every field line `names` lists as a field line ([`Place::Field`]), compared
+/// ASCII case-insensitively (each name is looked up in its lower-case form, every line of it
+/// removed).
+pub fn strip_fields(headers: &mut http::HeaderMap, names: &[(String, Place)]) {
+    for (n, place) in names {
+        if *place == Place::Field {
+            let _ = headers.remove(n.as_str());
+        }
+    }
 }
 
 /// Whether field line `name` is one `names` lists as a field line ([`Place::Field`]), compared
 /// ASCII case-insensitively.
+#[cfg(test)]
 #[must_use]
 pub fn strips_field(name: &str, names: &[(String, Place)]) -> bool {
     names
@@ -232,4 +272,4 @@ pub fn strips_field(name: &str, names: &[(String, Place)]) -> bool {
 
 #[cfg(test)]
 #[path = "tests/guest_tests.rs"]
-mod tests;
+pub(crate) mod tests;

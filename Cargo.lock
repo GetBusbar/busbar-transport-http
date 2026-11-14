@@ -212,7 +212,7 @@ version = "1.6.0"
 dependencies = [
  "busbar-contract",
  "bytes",
- "criterion",
+ "foldhash",
  "futures",
  "futures-channel",
  "h2",
@@ -221,6 +221,7 @@ dependencies = [
  "httpdate",
  "hyper",
  "hyper-util",
+ "indexmap",
  "jsonschema",
  "libc",
  "memchr",

@@ -12,9 +12,8 @@ pub(crate) mod guest;
 
 busbar_contract::own_seal!(Own);
 
-busbar_contract::hyper_io!(::bytes::Bytes);
-
-use std::collections::HashMap;
+use crate::hyper_io;
+use std::borrow::Cow;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
@@ -56,6 +55,37 @@ use framings::{Framings, Held};
 #[cfg(test)]
 use hyper_io::field_cut;
 use hyper_io::{fill, mark_stream_full, Owed};
+
+/// An op's texts for both ways a token reaches no framing ([`framings::Reach`]): `<op>: ` and
+/// [`framings::Reach::why`], spelled at compile time.
+macro_rules! reach_texts {
+    ($op:literal) => {
+        framings::ReachTexts {
+            gone: concat!($op, ": no such framing"),
+            busy: concat!($op, ": framing busy: another op holds it"),
+        }
+    };
+}
+
+/// `cancel`'s [`framings::ReachTexts`].
+const CANCEL_REACH: framings::ReachTexts = reach_texts!("cancel");
+/// `begin`'s [`framings::ReachTexts`].
+const BEGIN_REACH: framings::ReachTexts = reach_texts!("begin");
+/// `detach`'s [`framings::ReachTexts`].
+const DETACH_REACH: framings::ReachTexts = reach_texts!("detach");
+/// `finish`'s [`framings::ReachTexts`].
+const FINISH_REACH: framings::ReachTexts = reach_texts!("finish");
+
+/// A host buffer written as text: `write!` lands in it directly, counted past its capacity as
+/// [`sdk::HostBuf`] counts every value asked of it (the short-buffer rule).
+struct HostText<'b, 'a>(&'b mut sdk::HostBuf<'a, u8>);
+
+impl std::fmt::Write for HostText<'_, '_> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.0.extend(s.as_bytes());
+        Ok(())
+    }
+}
 
 /// The settings this transport reads, at their 1.5.5 paths.
 pub mod setting {
@@ -269,7 +299,7 @@ pub struct Instance {
     /// The listeners' guest lists, shared by the connections each accepts.
     guests: guest::Lists,
     /// A pending Begin's provisional framing; only its owning ticket may resume it.
-    opening: Mutex<HashMap<Ticket, u64>>,
+    opening: Mutex<foldhash::HashMap<Ticket, u64>>,
 }
 
 /// Every slot's state: the SDK's held instance over [`Instance`], with the host tables `open` was
@@ -313,6 +343,15 @@ fn bad_count(path: &str) -> &'static str {
     }
 }
 
+/// What a value of the flag setting `path` that is not a boolean is told.
+fn bad_flag(path: &str) -> &'static str {
+    if path == setting::H2_PRIOR_KNOWLEDGE {
+        "settings: advanced.upstream_h2_prior_knowledge must be true or false"
+    } else {
+        "settings: advanced.upstream_http1_only must be true or false"
+    }
+}
+
 /// The settings blob's bytes, parsed (`validate`, `open` and `refresh` alike); `Err` is the first
 /// thing wrong with it, in the words the settings texts share: a blob that is not a JSON object,
 /// a key this transport does not declare, a value its declaration refuses.
@@ -324,9 +363,11 @@ fn read_settings(bytes: &[u8]) -> Result<(Posture, bool, bool), Refusal> {
     });
     let v = settings_reading(bytes, &rows).map_err(|refusal| {
         for row in rows.iter().filter(|row| row.kind == SETTING_COUNT) {
-            if refusal.text()
-                == Some(format!("settings: {} must be a count above 0", row.path).as_str())
-            {
+            let says = refusal
+                .text()
+                .and_then(|t| t.strip_prefix("settings: "))
+                .and_then(|t| t.strip_prefix(row.path));
+            if says == Some(" must be a count above 0") {
                 return Refusal::failed(bad_count(row.path));
             }
         }
@@ -334,9 +375,7 @@ fn read_settings(bytes: &[u8]) -> Result<(Posture, bool, bool), Refusal> {
     })?;
     let flag = |k: &'static str| match v.get(k) {
         None => Ok(false),
-        Some(x) => x
-            .as_bool()
-            .ok_or_else(|| Refusal::failed(format!("settings: {k} must be true or false"))),
+        Some(x) => x.as_bool().ok_or_else(|| Refusal::failed(bad_flag(k))),
     };
 
     let count = |k: &'static str| match v.get(k) {
@@ -386,7 +425,7 @@ impl Life for Instance {
             settings: Mutex::new(settings_of(settings)?),
             framings: Framings::default(),
             guests: guest::Lists::default(),
-            opening: Mutex::new(HashMap::new()),
+            opening: Mutex::new(foldhash::HashMap::default()),
         })
     }
 
@@ -414,7 +453,7 @@ macro_rules! slot {
             fn call(
                 $inst: sdk::Instance<'_, State, busbar_contract::plugin::markers::TransportKind>,
                 $input: Lent<'_, $in>,
-                #[allow(unused_mut)] mut $o: Out<'_, $out>,
+                mut $o: Out<'_, $out>,
             ) -> Outcome $body
         }
     };
@@ -453,10 +492,7 @@ slot!(
             });
         }
         if skipped && !partial {
-            return o.fail(Refusal::failed(format!(
-                "cancel: {}",
-                framings::Reach::Busy.why()
-            )));
+            return o.fail(Refusal::failed(framings::Reach::Busy.text(CANCEL_REACH)));
         }
         o.set(
             |x| &x.disposition,
@@ -566,10 +602,15 @@ pub(crate) fn as_http(uri: http::Uri) -> http::Uri {
     http::Uri::from_parts(parts).unwrap_or(uri)
 }
 
-/// What `locate` answers for `target`: whether it is secured, the authority to dial (the host as
+/// What `locate` answers for `target`: whether it is secured; the authority to dial (the host as
 /// the URL writes it, so the connector's destination guard judges the spelling the operator
-/// wrote), and the name offered to and verified against the far end ([`offered_name`]).
-fn located(target: &[u8]) -> Result<(bool, String, String), &'static str> {
+/// wrote), written into `authority`; and the name offered to and verified against the far end
+/// ([`offered_name`]), written into `name`. Nothing is written when it fails.
+fn locate_into(
+    target: &[u8],
+    authority: &mut impl std::fmt::Write,
+    name: &mut impl std::fmt::Write,
+) -> Result<bool, &'static str> {
     let Some(uri) = std::str::from_utf8(target)
         .ok()
         .and_then(|t| t.parse::<http::Uri>().ok())
@@ -597,12 +638,20 @@ fn located(target: &[u8]) -> Result<(bool, String, String), &'static str> {
     }
     let port = uri.port_u16().unwrap_or(if secure { 443 } else { 80 });
     let host = host.trim_start_matches('[').trim_end_matches(']');
-    let authority = if host.contains(':') {
-        format!("[{host}]:{port}")
+    let _ = if host.contains(':') {
+        write!(authority, "[{host}]:{port}")
     } else {
-        format!("{host}:{port}")
+        write!(authority, "{host}:{port}")
     };
-    Ok((secure, authority, offered_name(host)))
+    offered_name(host, name);
+    Ok(secure)
+}
+
+/// [`locate_into`] into fresh strings, for the cells: `(secure, authority, name)`.
+#[cfg(test)]
+fn located(target: &[u8]) -> Result<(bool, String, String), &'static str> {
+    let (mut authority, mut name) = (String::new(), String::new());
+    locate_into(target, &mut authority, &mut name).map(|secure| (secure, authority, name))
 }
 
 /// Whether `uri`'s authority carries userinfo (`user:pass@`): a credential, which never rides a
@@ -611,10 +660,10 @@ fn carries_userinfo(uri: &http::Uri) -> bool {
     uri.authority().is_some_and(|a| a.as_str().contains('@'))
 }
 
-/// Normalize the peer name for the handshake and certificate check as the 1.5.5 client did.
-fn offered_name(host: &str) -> String {
+/// Normalize the peer name for the handshake and certificate check as the 1.5.5 client did,
+/// written into `out`.
+fn offered_name(host: &str, out: &mut impl std::fmt::Write) {
     if let Ok(v6) = host.parse::<std::net::Ipv6Addr>() {
-        use std::fmt::Write;
         let pieces = v6.segments();
         let (mut start, mut longest, mut at) = (0, 0, 0);
         while at < pieces.len() {
@@ -631,28 +680,40 @@ fn offered_name(host: &str) -> String {
                 longest = at - first;
             }
         }
-        let mut out = String::new();
+        // What was written of this name: anything, and whether it ends in `:`.
+        let (mut wrote, mut colon) = (false, false);
         let mut at = 0;
         while at < pieces.len() {
             if longest != 0 && at == start {
-                out.push_str("::");
+                let _ = out.write_str("::");
+                (wrote, colon) = (true, true);
                 at += longest;
             } else {
-                if !out.is_empty() && !out.ends_with(':') {
-                    out.push(':');
+                if wrote && !colon {
+                    let _ = out.write_char(':');
                 }
                 let _ = write!(out, "{:x}", pieces[at]);
+                (wrote, colon) = (true, false);
                 at += 1;
             }
         }
-        return out;
+        return;
     }
     let bare = host.strip_suffix('.').unwrap_or(host);
     if let Ok(v4) = bare.parse::<sdk::net::Ipv4Addr>() {
-        return v4.to_string();
+        let _ = write!(out, "{v4}");
+        return;
     }
-    sdk::net::expand_alternate_ipv4(bare)
-        .map_or_else(|| bare.to_ascii_lowercase(), |v4| v4.to_string())
+    match sdk::net::expand_alternate_ipv4(bare) {
+        Some(v4) => {
+            let _ = write!(out, "{v4}");
+        }
+        None => {
+            for c in bare.chars() {
+                let _ = out.write_char(c.to_ascii_lowercase());
+            }
+        }
+    }
 }
 
 /// `locate`.
@@ -667,45 +728,47 @@ impl SafeSlot for Locate {
         i: Lent<'_, LocateIn>,
         mut o: Out<'_, LocateOut>,
     ) -> Outcome {
-        let (secure, authority, name, offer) = if i.accept == 1 {
-            (true, String::new(), String::new(), ACCEPT_OFFER)
+        let (mut a, mut n, mut l) = (i.authority_buf(), i.name_buf(), i.alpn_buf());
+        let mut d = i.defaults_buf();
+        let (secure, offer) = if i.accept == 1 {
+            (true, ACCEPT_OFFER)
         } else {
-            let (secure, authority, name) = match located(i.field(|x| &x.target).bytes()) {
-                Ok(l) => l,
+            let located = locate_into(
+                i.field(|x| &x.target).bytes(),
+                &mut HostText(&mut a),
+                &mut HostText(&mut n),
+            );
+            let secure = match located {
+                Ok(secure) => secure,
                 Err(why) => {
                     o.error(why);
                     return Outcome::Failed;
                 }
             };
 
-            let offer = p
-                .get()
-                .map(Opened::life)
-                .map_or(offer_for(secure, false, false), |x| {
+            let offer = p.get().map(Opened::life).map_or_else(
+                || offer_for(secure, false, false),
+                |x| {
                     let s = x.settings();
                     offer_for(secure, s.prior_knowledge, s.http1_only)
-                });
-            (secure, authority, name, offer)
+                },
+            );
+            (secure, offer)
         };
         o.set(|x| &x.secure, u32::from(secure));
-        o.set(|x| &x.has_name, u32::from(!name.is_empty()));
+        o.set(|x| &x.has_name, u32::from(n.asked() != 0));
 
-        let defaults = if i.accept == 1 {
-            String::new()
-        } else {
-            i.field(|x| &x.target)
+        if i.accept != 1 {
+            if let Some(u) = i
+                .field(|x| &x.target)
                 .as_str()
                 .ok()
                 .and_then(|t| t.parse::<http::Uri>().ok())
-                .map(|u| engine::client_defaults(&u))
-                .unwrap_or_default()
-        };
-        let (mut a, mut n, mut l) = (i.authority_buf(), i.name_buf(), i.alpn_buf());
-        let mut d = i.defaults_buf();
-        a.extend(authority.as_bytes());
-        n.extend(name.as_bytes());
+            {
+                engine::write_client_defaults(&u, &mut HostText(&mut d));
+            }
+        }
         l.extend(offer);
-        d.extend(defaults.as_bytes());
 
         let short = !(a.fits() && n.fits() && l.fits() && d.fits());
         let (aw, and) = a.settle(short);
@@ -756,10 +819,7 @@ impl SafeSlot for Begin {
                 .copied();
             if let Some(token) = opening {
                 if i.head.flags & FLAG_RESUME == 0 {
-                    return failed(
-                        &mut o,
-                        "begin: the opening operation must be resumed".into(),
-                    );
+                    return failed(&mut o, "begin: the opening operation must be resumed");
                 }
                 return begin_peer(
                     &p,
@@ -771,18 +831,25 @@ impl SafeSlot for Begin {
             }
             let loans = match Loans::from_initial(i.field(|x| &x.head.extensions).bytes()) {
                 Ok(loans) => loans,
-                Err(why) => return failed(&mut o, format!("begin: {why}")),
+                Err(why) => {
+                    return failed(
+                        &mut o,
+                        engine::Failure::formatted(format_args!("begin: {why}")).0,
+                    );
+                }
             };
             let selected = loans.is_some();
 
             let lent = i.lines();
             let lines = inst.guests.shared(
+                i.lines.addr(),
                 |kept| {
-                    kept.len() == lent.len() && kept.iter().zip(lent.iter()).all(|(k, l)| k.same(l))
+                    kept.len() == lent.len()
+                        && kept.iter().zip(lent.iter()).all(|(k, l)| guest::same(k, l))
                 },
-                || lent.iter().map(guest::Line::of).collect(),
+                || guest::copied(lent.iter()),
             );
-            let Some(lines) = lines else {
+            let Some((lines, peers)) = lines else {
                 o.error("begin: a guest-list line's route is not text");
                 return Outcome::Failed;
             };
@@ -796,7 +863,7 @@ impl SafeSlot for Begin {
                 o.error("begin: the agreed protocol is not http/1.1 or h2");
                 return Outcome::Refused;
             }
-            let mut accepting = Accepted::accept(i.sink.now_monotonic_ns, lines)
+            let mut accepting = Accepted::listed(i.sink.now_monotonic_ns, lines, peers)
                 .with_policies(loans)
                 .with_body_max(settings.posture.max_body_bytes)
                 .with_scheme(scheme)
@@ -806,7 +873,7 @@ impl SafeSlot for Begin {
                     .framings
                     .insert_with(|| Held::Accept(Box::new(accepting)))
                 else {
-                    return failed(&mut o, "begin: every framing slot is in use".into());
+                    return failed(&mut o, "begin: every framing slot is in use");
                 };
                 inst.opening
                     .lock()
@@ -892,6 +959,9 @@ impl SafeSlot for Begin {
     }
 }
 
+/// What `begin` answers when the opening connection ended with no failure of its own.
+const OPENING_ENDED: &str = "begin: the opening connection ended";
+
 fn begin_peer(
     p: &sdk::Instance<'_, State, busbar_contract::plugin::markers::TransportKind>,
     head: Lent<'_, InHead>,
@@ -900,7 +970,7 @@ fn begin_peer(
     o: &mut Out<'_, FramerOut>,
 ) -> Outcome {
     let Some(held) = p.get() else {
-        return failed(o, "begin: no open instance".into());
+        return failed(o, "begin: no open instance");
     };
     let inst = held.life();
     let services = held.host().and_then(|h| h.services());
@@ -913,11 +983,11 @@ fn begin_peer(
                     .unwrap_or_else(PoisonError::into_inner)
                     .remove(&head.ticket);
             }
-            return failed(o, format!("begin: {}", why.why()));
+            return failed(o, why.text(BEGIN_REACH));
         }
     };
     let Held::Accept(a) = slot.held() else {
-        return failed(o, "begin: the opening framing is not accepting".into());
+        return failed(o, "begin: the opening framing is not accepting");
     };
     let did = a.admit_peer(&mut HostKernel {
         services: services.as_ref(),
@@ -933,10 +1003,9 @@ fn begin_peer(
         return Outcome::Pending;
     }
     let ready = a.peer_ready();
-    let reason = (!ready).then(|| {
-        a.failure_reason()
-            .unwrap_or("the opening connection ended")
-            .to_owned()
+    let refusal: Option<Cow<'static, str>> = (!ready).then(|| match a.failure_reason() {
+        None => Cow::Borrowed(OPENING_ENDED),
+        Some(why) => engine::Failure::formatted(format_args!("begin: {why}")).0,
     });
     if ready {
         a.drive(sink.now_monotonic_ns);
@@ -953,10 +1022,9 @@ fn begin_peer(
         Outcome::Ready
     } else {
         let _ = inst.framings.remove(token);
-        o.fail(Refusal::refused(format!(
-            "begin: {}",
-            reason.as_deref().unwrap_or("the opening connection ended")
-        )))
+        o.fail(Refusal::refused(
+            refusal.unwrap_or(Cow::Borrowed(OPENING_ENDED)),
+        ))
     }
 }
 
@@ -1009,7 +1077,12 @@ impl SafeSlot for Emit {
         let sensitive =
             match SensitiveFields::from_extensions(i.field(|x| &x.head.extensions).bytes()) {
                 Ok(sensitive) => sensitive,
-                Err(error) => return failed(&mut o, format!("emit: {error}")),
+                Err(error) => {
+                    return failed(
+                        &mut o,
+                        engine::Failure::formatted(format_args!("emit: {error}")).0,
+                    );
+                }
             };
         let mut full = false;
         let r = with(
@@ -1031,7 +1104,7 @@ impl SafeSlot for Emit {
                             i.end_of_frame != 0,
                             now,
                             deadline,
-                            sensitive,
+                            &sensitive,
                         )
                     } else {
                         f.emit(i.stream, bytes, i.end_of_frame != 0, now, deadline)
@@ -1109,7 +1182,7 @@ impl SafeSlot for Detach {
         };
         let mut slot = match inst.framings.reach(i.framing) {
             Ok(slot) => slot,
-            Err(why) => return failed(&mut o, format!("detach: {}", why.why())),
+            Err(why) => return failed(&mut o, why.text(DETACH_REACH)),
         };
         let Held::Accept(a) = slot.held() else {
             o.error("detach: a dialled http connection does not switch");
@@ -1132,12 +1205,13 @@ impl SafeSlot for Detach {
         let wire_pending = a.wire_pending();
 
         let Ok(Some(rest)) = a.detach() else {
-            return failed(&mut o, "detach: the switch has not completed".into());
+            return failed(&mut o, "detach: the switch has not completed");
         };
         let mut frame = sink.frame();
         let n = rest.len().min(frame.cap());
-        let taken = take_detached(rest, n);
-        frame.extend(&taken);
+        hand_detached(rest, n, |bytes| {
+            frame.extend(bytes);
+        });
         let mut y = o.get().yielded;
         y.wire_len = wire_buf.written() as u64;
         y.frame_len = frame.written() as u64;
@@ -1153,23 +1227,36 @@ impl SafeSlot for Detach {
             // custody and clears this token after ENDED, so it will never call Finish on it.
             drop(slot);
             if let Err(why) = inst.framings.remove(i.framing) {
-                return failed(&mut o, format!("detach: {}", why.why()));
+                return failed(&mut o, why.text(DETACH_REACH));
             }
         }
         Outcome::Ready
     }
 }
 
-fn take_detached(
-    rest: &mut std::collections::VecDeque<u8>,
-    n: usize,
-) -> zeroize::Zeroizing<Vec<u8>> {
-    let taken = zeroize::Zeroizing::new(rest.range(..n).copied().collect::<Vec<_>>());
+/// Hand the first `n` detached bytes of `rest` to `into` where they lie (its one or two
+/// contiguous runs, no copy of our own), then wipe them and let them go.
+fn hand_detached(rest: &mut std::collections::VecDeque<u8>, n: usize, mut into: impl FnMut(&[u8])) {
+    let (front, back) = rest.as_slices();
+    let first = n.min(front.len());
+    into(&front[..first]);
+    if n > first {
+        into(&back[..n - first]);
+    }
     for byte in rest.range_mut(..n) {
         zeroize::Zeroize::zeroize(byte);
     }
     rest.drain(..n);
-    #[cfg(test)]
+}
+
+/// [`hand_detached`] into one wiped copy, for the cells.
+#[cfg(test)]
+fn take_detached(
+    rest: &mut std::collections::VecDeque<u8>,
+    n: usize,
+) -> zeroize::Zeroizing<Vec<u8>> {
+    let mut taken = zeroize::Zeroizing::new(Vec::with_capacity(n));
+    hand_detached(rest, n, |bytes| taken.extend_from_slice(bytes));
     crate::wipe_probe::watch("detach taken", &taken);
     taken
 }
@@ -1195,10 +1282,14 @@ impl SafeSlot for Finish {
                 o.set(|x| &x.yielded.flags, YIELD_ENDED);
                 Outcome::Ready
             }
-            Err(why) => failed(&mut o, format!("finish: {}", why.why())),
+            Err(why) => failed(&mut o, why.text(FINISH_REACH)),
         }
     }
 }
+
+/// What `encode` answers for a target [`dest_head::encode_target`] refuses: `encode: ` and
+/// [`dest_head::REFUSED`].
+const ENCODE_REFUSED: &str = "encode: a request target holds CR, LF or NUL";
 
 /// `encode`: one HTTP/1.1 request message into the wire buffer.
 pub struct Encode;
@@ -1213,7 +1304,6 @@ impl SafeSlot for Encode {
         mut o: Out<'_, FramerOut>,
     ) -> Outcome {
         let fields = i.fields();
-        let mut pairs = Vec::with_capacity(fields.len() + 2);
 
         let method = i.field(|x| &x.method).bytes();
         let word = i.field(|x| &x.target).bytes();
@@ -1230,24 +1320,32 @@ impl SafeSlot for Encode {
         .map(dest_head::encode_target)
         .transpose();
         let Ok(target) = target else {
-            return failed(&mut o, format!("encode: {}", dest_head::REFUSED));
+            return failed(&mut o, ENCODE_REFUSED);
         };
         let target = target.map(zeroize::Zeroizing::new);
-        if !method.is_empty() {
-            pairs.push(("method", method));
+        if fields
+            .iter()
+            .any(|f| f.field(|x| &x.name).as_str().is_err())
+        {
+            o.error("encode: a field name is not text");
+            return Outcome::Failed;
         }
-        if let Some(target) = target.as_ref() {
-            pairs.push(("path", target.as_slice()));
-        }
-        for f in fields.iter() {
-            let Ok(name) = f.field(|x| &x.name).as_str() else {
-                o.error("encode: a field name is not text");
-                return Outcome::Failed;
-            };
-            pairs.push((name, f.field(|x| &x.value).bytes()));
-        }
+        // The envelope's pairs, read where they lie on each of the renderer's passes: the method
+        // and the encoded target first, then every field in order.
+        let pairs = || {
+            (!method.is_empty())
+                .then_some(("method", method))
+                .into_iter()
+                .chain(target.as_ref().map(|t| ("path", t.as_slice())))
+                .chain(fields.iter().filter_map(|f| {
+                    Some((
+                        f.field(|x| &x.name).as_str().ok()?,
+                        f.field(|x| &x.value).bytes(),
+                    ))
+                }))
+        };
         let body = i.body();
-        let Ok(head) = crate::transport::render_head(&pairs, body.len()) else {
+        let Ok(head) = crate::transport::render_head(pairs, body.len()) else {
             o.error("encode: the envelope cannot be expressed on this wire");
             return Outcome::Failed;
         };
@@ -1264,14 +1362,15 @@ impl SafeSlot for Encode {
     }
 }
 
-/// A framer op [`with`] runs: its name, which only the door's own refusals (no open instance, no
-/// such framing) lead with, and its static no-instance text (with no instance there is nowhere to keep an owned one).
+/// A framer op [`with`] runs: the door's own refusals (no open instance, no such framing), each
+/// led by the op's name and spelled at compile time (with no instance there is nowhere to keep an
+/// owned text).
 #[derive(Clone, Copy)]
 struct FramerOp {
-    /// The op's name.
-    name: &'static str,
     /// `<op>: no open instance`.
     no_instance: &'static str,
+    /// `<op>: ` and why a token reached no framing.
+    reach: framings::ReachTexts,
 }
 
 /// One [`FramerOp`], its texts spelled from its name once.
@@ -1279,8 +1378,8 @@ macro_rules! framer_op {
     ($(#[$doc:meta])* $const:ident, $name:literal) => {
         $(#[$doc])*
         const $const: FramerOp = FramerOp {
-            name: $name,
             no_instance: concat!($name, ": no open instance"),
+            reach: reach_texts!($name),
         };
     };
 }
@@ -1334,7 +1433,7 @@ fn with(
 
     let mut slot = match inst.framings.reach(token) {
         Ok(slot) => slot,
-        Err(why) => return failed(o, format!("{}: {}", op.name, why.why())),
+        Err(why) => return failed(o, why.text(op.reach)),
     };
     let h = slot.held();
     let resumed = head.flags & FLAG_RESUME != 0
@@ -1405,7 +1504,7 @@ fn step_prepared(
                         return Outcome::Ready;
                     }
                     if did.policy_failed {
-                        return failed(o, "the host stream policy reply was invalid".into());
+                        return failed(o, "the host stream policy reply was invalid");
                     }
                     if did.parked {
                         report_receive(a, context, o);
@@ -1510,7 +1609,6 @@ impl Kernel for HostKernel<'_, '_, '_> {
             .map_err(|_| ServiceError::Broken)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn auth_call(
         &mut self,
         seq: u32,
@@ -1537,7 +1635,6 @@ impl Kernel for HostKernel<'_, '_, '_> {
         .map(|r| r.map(|c| (c.flow, c.unit, c.names)))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn hand_in(
         &mut self,
         seq: u32,
@@ -1559,7 +1656,6 @@ impl Kernel for HostKernel<'_, '_, '_> {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn refuse(
         &mut self,
         seq: u32,
@@ -1597,13 +1693,13 @@ fn check_emit_status(i: &EmitIn, answers_head: bool) -> Result<(), Fault> {
 
 /// An emit whose status breaks [`check_emit_status`], as the failure its op answers.
 fn refused_status(f: Fault) -> engine::Failure {
-    engine::Failure(format!(
+    engine::Failure::formatted(format_args!(
         "emit: the status breaks {:?} at {}",
         f.rule, f.field
     ))
 }
 
-fn failed(o: &mut Out<'_, FramerOut>, text: String) -> Outcome {
+fn failed(o: &mut Out<'_, FramerOut>, text: impl Into<Cow<'static, str>>) -> Outcome {
     o.fail(Refusal::failed(text))
 }
 
