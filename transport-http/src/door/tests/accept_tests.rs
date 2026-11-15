@@ -559,7 +559,7 @@ fn v155(
 
         cli.write_all(request).await.expect("request");
         let mut wire = Vec::new();
-        let mut buf = [0_u8; 4096];
+        let mut buf = vec![0_u8; 4096];
         while !answer_whole(&wire) {
             let n = tokio::time::timeout(std::time::Duration::from_secs(30), cli.read(&mut buf))
                 .await

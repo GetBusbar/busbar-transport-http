@@ -257,7 +257,7 @@ fn the_boxing_factory_runs_under_the_reserved_slot_after_releasing_the_free_list
         .unwrap();
     assert!(matches!(table.reach(held).unwrap().held(), Held::Dial(_)));
     table.remove(held).unwrap();
-    let accepted = Accepted::accept(0, std::sync::Arc::from([]));
+    let accepted = Accepted::accept(0, Vec::<crate::door::guest::Line>::new());
     let held = table
         .insert_with(|| Held::Accept(Box::new(accepted)))
         .unwrap();
