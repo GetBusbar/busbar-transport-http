@@ -1451,6 +1451,14 @@ fn with(
         Ok(slot) => slot,
         Err(why) => return failed(o, why.text(op.reach)),
     };
+    // Noted before the op runs: a cancel that crosses while the op holds the framing finds it
+    // busy, never NOTHING_MOVED.
+    if !head.ticket.is_none() {
+        inst.holding
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(head.ticket, token);
+    }
     let h = slot.held();
     let resumed = head.flags & FLAG_RESUME != 0
         || matches!(&*h, Held::Accept(a) if a.policy_pending(head.ticket));

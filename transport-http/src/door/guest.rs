@@ -21,44 +21,43 @@ use busbar_contract::abi::transport::route::{field_holds, path_matches, LineEntr
 pub use busbar_contract::abi::transport::guest_policy::GuestLine as Line;
 
 /// The line the host lent, copied out; `None` when its route's path or a predicate name is not
-/// UTF-8 (`Lent::<LineEntry>::route_view`).
+/// UTF-8 (`Lent::<LineEntry>::route_view`). Each text is copied into the line's own field.
 #[must_use]
 pub fn line_of(l: Lent<'_, LineEntry>) -> Option<Line> {
     let e = *l.get();
     let v = l.route_view()?;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "config: a listener's guest list is copied once, when begin first meets it or it changed (`Lists`); every later begin matches the kept copy"
-    )]
-    let (path, fields) = (
-        v.path.to_owned(),
-        v.fields
-            .iter()
-            .map(|(op, n, val)| (*op, (*n).to_owned(), val.to_vec()))
-            .collect(),
-    );
-    Some(Line {
+    let mut line = Line {
         line: e.line,
         points: e.points,
         auth: e.auth,
         body_limit: e.body_limit,
         methods: v.methods,
         path_form: v.path_form,
-        path,
-        fields,
+        path: String::new(),
+        fields: Vec::with_capacity(v.fields.len()),
         rung: v.rung,
-    })
+    };
+    v.path.clone_into(&mut line.path);
+    for &(op, name, value) in &v.fields {
+        line.fields.push((op, String::new(), Vec::new()));
+        if let Some((_, kept_name, kept_value)) = line.fields.last_mut() {
+            name.clone_into(kept_name);
+            value.clone_into(kept_value);
+        }
+    }
+    Some(line)
 }
 
-/// The lent list, copied out whole ([`line_of`] each); `None` when any line's route is not text.
+/// The lent list, copied out whole ([`line_of`] each, into the kept list's own storage); `None`
+/// when any line's route is not text.
 #[must_use]
-pub fn copied<'a>(lent: impl Iterator<Item = Lent<'a, LineEntry>>) -> Option<Arc<[Line]>> {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "config: a listener's guest list is copied once, when begin first meets it or it changed (`Lists`); every later begin matches the kept copy"
-    )]
-    let lines: Option<Arc<[Line]>> = lent.map(line_of).collect();
-    lines
+pub fn copied<'a>(lent: impl Iterator<Item = Lent<'a, LineEntry>>) -> Option<Arc<Vec<Line>>> {
+    let mut kept = Arc::new(Vec::with_capacity(lent.size_hint().0));
+    let lines = Arc::get_mut(&mut kept)?;
+    for l in lent {
+        lines.push(line_of(l)?);
+    }
+    Some(kept)
 }
 
 /// Whether the line the host lent is `line`, read in place (nothing copied but the route view's
@@ -99,27 +98,27 @@ fn path_view(line: &Line) -> RouteView<'_> {
 /// The distinct auth handles `lines` call at the peer point, in list order: what an accepted
 /// connection checks once before any stream, read off the list when it is kept ([`Lists`]).
 #[must_use]
-pub fn peers_of(lines: &[Line]) -> Arc<[AuthRef]> {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "config: a kept guest list's peer auths are read once, when the list is copied"
-    )]
-    let peers: Arc<[AuthRef]> = lines
-        .iter()
-        .enumerate()
-        .filter(|(at, l)| {
-            l.points & POINT_PEER != 0
-                && !lines[..*at]
-                    .iter()
-                    .any(|e| e.points & POINT_PEER != 0 && e.auth == l.auth)
-        })
-        .map(|(_, l)| l.auth)
-        .collect();
-    peers
+pub fn peers_of(lines: &[Line]) -> Arc<Vec<AuthRef>> {
+    let mut kept = Arc::new(Vec::new());
+    if let Some(peers) = Arc::get_mut(&mut kept) {
+        peers.extend(
+            lines
+                .iter()
+                .enumerate()
+                .filter(|(at, l)| {
+                    l.points & POINT_PEER != 0
+                        && !lines[..*at]
+                            .iter()
+                            .any(|e| e.points & POINT_PEER != 0 && e.auth == l.auth)
+                })
+                .map(|(_, l)| l.auth),
+        );
+    }
+    kept
 }
 
 /// A kept guest list and its peer auths ([`peers_of`]).
-pub type Listed = (Arc<[Line]>, Arc<[AuthRef]>);
+pub type Listed = (Arc<Vec<Line>>, Arc<Vec<AuthRef>>);
 
 /// How many listeners' guest lists an instance keeps copied.
 const LISTS_KEPT: usize = 16;
@@ -139,11 +138,11 @@ impl Lists {
         &self,
         key: usize,
         same: impl Fn(&[Line]) -> bool,
-        copy: impl FnOnce() -> Option<Arc<[Line]>>,
+        copy: impl FnOnce() -> Option<Arc<Vec<Line>>>,
     ) -> Option<Listed> {
         let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some((l, p)) = kept.get(&key) {
-            if same(l) {
+            if same(l.as_slice()) {
                 return Some((Arc::clone(l), Arc::clone(p)));
             }
         }

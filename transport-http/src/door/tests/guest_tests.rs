@@ -157,7 +157,7 @@ fn a_query_key_is_compared_as_it_decodes() {
 /// `LISTS_KEPT` lists lets the kept ones go.
 #[test]
 fn the_kept_lists_are_reused_by_key_and_bounded() {
-    let list = |id: u32| -> Option<Arc<[Line]>> {
+    let list = |id: u32| -> Option<Arc<Vec<Line>>> {
         Some(vec![line(id, METHOD_GET, PATH_EXACT, "/", &[])].into())
     };
     let by_id = |id: u32| move |kept: &[Line]| kept.first().is_some_and(|l| l.line == id);
