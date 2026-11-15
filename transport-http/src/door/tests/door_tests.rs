@@ -502,14 +502,14 @@ fn every_owned_target_buffer_is_wiped_after_normalization_and_percent_expansion(
         " ".repeat(1024),
         "target-secret".repeat(100)
     );
-    let probe = crate::wipe_probe::Probe::start();
-    let encoded = dest_head::encode_target(target.as_bytes()).unwrap();
-    assert!(encoded.windows(3).any(|part| part == b"%20"));
-    assert!(!encoded.contains(&b'#'));
-    drop(encoded);
-    probe
-        .finish()
-        .assert_wiped_on_linux(&["target filtered", "target path", "target encoded"]);
+    // The test's own `target` is freed after the scope: only the door's copies are scanned.
+    crate::wipe_probe::Probe::run(b"target-secret", || {
+        let encoded = dest_head::encode_target(target.as_bytes()).unwrap();
+        assert!(encoded.windows(3).any(|part| part == b"%20"));
+        assert!(!encoded.contains(&b'#'));
+        drop(encoded);
+    })
+    .assert_wiped(&["target filtered", "target path", "target encoded"]);
 }
 
 #[test]
