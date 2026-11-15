@@ -300,6 +300,10 @@ pub struct Instance {
     guests: guest::Lists,
     /// A pending Begin's provisional framing; only its owning ticket may resume it.
     opening: Mutex<foldhash::HashMap<Ticket, u64>>,
+    /// The accepted framing an op left holding something under its ticket (a parked call, a policy
+    /// roundtrip, a stream it opened): the one framing that ticket's `cancel` visits. Noted as each
+    /// op on a framing ends ([`with`]).
+    holding: Mutex<foldhash::HashMap<Ticket, u64>>,
 }
 
 /// Every slot's state: the SDK's held instance over [`Instance`], with the host tables `open` was
@@ -426,6 +430,7 @@ impl Life for Instance {
             framings: Framings::default(),
             guests: guest::Lists::default(),
             opening: Mutex::new(foldhash::HashMap::default()),
+            holding: Mutex::new(foldhash::HashMap::default()),
         })
     }
 
@@ -469,8 +474,8 @@ slot!(
     /// the host cancels again rather than read NOTHING_MOVED.
     Cancel, CancelIn, CancelOut, |instance, i, mut o| {
         let ticket = i.ticket;
-        // The parked op answered PENDING and holds no framing, so every framing a parked call
-        // sits on is visited ([`framings::Framings::each`]); none is waited for.
+        // The parked op answered PENDING and holds no framing: the one framing it left holding
+        // something is visited ([`Instance::holding`]); it is never waited for.
         let mut partial = false;
         let mut skipped = false;
         if let Some(h) = instance.get() {
@@ -485,11 +490,22 @@ slot!(
                 let _ = h.life().framings.remove(token);
                 partial = true;
             }
-            skipped = h.life().framings.each(|h| {
-                if let Held::Accept(a) = h {
-                    partial |= a.cancel(ticket);
+            let holder = h.life().holding.lock().unwrap_or_else(PoisonError::into_inner).remove(&ticket);
+            if let Some(token) = holder {
+                match h.life().framings.reach(token) {
+                    Ok(mut slot) => {
+                        if let Held::Accept(a) = slot.held() {
+                            partial |= a.cancel(ticket);
+                        }
+                    }
+                    Err(framings::Reach::Busy) => {
+                        // Kept for the cancel the host sends again.
+                        h.life().holding.lock().unwrap_or_else(PoisonError::into_inner).insert(ticket, token);
+                        skipped = true;
+                    }
+                    Err(framings::Reach::Gone) => {}
                 }
-            });
+            }
         }
         if skipped && !partial {
             return o.fail(Refusal::failed(framings::Reach::Busy.text(CANCEL_REACH)));
@@ -1438,7 +1454,18 @@ fn with(
     let h = slot.held();
     let resumed = head.flags & FLAG_RESUME != 0
         || matches!(&*h, Held::Accept(a) if a.policy_pending(head.ticket));
-    step(h, sink, o, kernel, |h| f(h, resumed))
+    let r = step(h, sink, o, kernel, |h| f(h, resumed));
+    if !head.ticket.is_none() {
+        let holds = matches!(slot.held(), Held::Accept(a) if a.holds(head.ticket));
+        drop(slot);
+        let mut holding = inst.holding.lock().unwrap_or_else(PoisonError::into_inner);
+        if holds {
+            holding.insert(head.ticket, token);
+        } else {
+            holding.remove(&head.ticket);
+        }
+    }
+    r
 }
 
 /// A mutable payload view usable before and after the table owns its allocation.

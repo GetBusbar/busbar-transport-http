@@ -677,12 +677,6 @@ impl Owed for Framing {
     }
 }
 
-thread_local! {
-    /// This thread's text for a dial's normalised authority ([`canonical_host`]): cleared per
-    /// use, its allocation kept.
-    static AUTHORITY: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
-}
-
 /// Normalize the dial authority as the 1.5.5 client's URL parser did.
 fn canonical_host(dial: http::Uri) -> http::Uri {
     let dial = super::as_http(dial);
@@ -695,30 +689,27 @@ fn canonical_host(dial: http::Uri) -> http::Uri {
         _ => None,
     };
     let port = dial.port_u16().filter(|p| Some(*p) != default_port);
-    // Spelled in this thread's reused text; an authority already canonical is kept as it is,
-    // and only a changed one is copied into a new one.
-    let authority = AUTHORITY.with_borrow_mut(|name| {
-        name.clear();
-        match host
-            .strip_prefix('[')
-            .and_then(|host| host.strip_suffix(']'))
-        {
-            Some(host) => {
-                name.push('[');
-                super::offered_name(host, name);
-                name.push(']');
-            }
-            None => super::offered_name(host, name),
+    // Spelled once, into the buffer a changed authority keeps as its own (no copy at the parse);
+    // an authority already canonical is kept as it is.
+    let mut name = bytes::BytesMut::new();
+    match host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+    {
+        Some(host) => {
+            let _ = name.write_char('[');
+            super::offered_name(host, &mut name);
+            let _ = name.write_char(']');
         }
-        if let Some(p) = port {
-            let _ = write!(name, ":{p}");
-        }
-        if dial.authority().map(http::uri::Authority::as_str) == Some(name.as_str()) {
-            return None;
-        }
-        name.parse::<http::uri::Authority>().ok()
-    });
-    let Some(authority) = authority else {
+        None => super::offered_name(host, &mut name),
+    }
+    if let Some(p) = port {
+        let _ = write!(name, ":{p}");
+    }
+    if dial.authority().map(|a| a.as_str().as_bytes()) == Some(&name[..]) {
+        return dial;
+    }
+    let Ok(authority) = http::uri::Authority::from_maybe_shared(name.freeze()) else {
         return dial;
     };
     let mut parts = dial.clone().into_parts();

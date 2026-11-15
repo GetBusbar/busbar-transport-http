@@ -279,6 +279,8 @@ struct Answer {
     /// The auth handle a pending connection verdict of this stream's is kept under
     /// ([`Accepted::policy_peer_parked`]).
     peer_key: Option<(u64, u64)>,
+    /// The `seq` of the head piece that took the request up ([`Pieces`]); `0` before.
+    head_seq: u64,
     /// The head went up to the host.
     up: bool,
     /// The host was told the stream ended (its failure piece went), or ended it itself.
@@ -316,9 +318,170 @@ fn request_gate(points: u32, line: usize) -> Gate {
     }
 }
 
+/// Pieces waiting for the host, each with its place in the connection's order (`seq`, minted by
+/// the shared queue the pieces are first pushed onto) and where it ends in the bytes ever queued.
+/// The host's sink drains the framing's queue from the front, a piece at a time or part of one, so
+/// what is still queued and whether a piece has gone are read off the front, never by walking the
+/// queue. Pieces leave in only three ways: the sink's drain, [`Pieces::append`] (the shared queue
+/// into the framing's, whole) and [`Pieces::drop_streams`] (a cancel).
+#[derive(Default)]
+pub(crate) struct Pieces {
+    q: VecDeque<Piece>,
+    /// `(seq, end)` for each piece in `q`, oldest first, after the leading entries of pieces the
+    /// sink has since taken whole.
+    marks: VecDeque<(u64, u64)>,
+    /// The bytes ever queued here: the `end` of the newest piece.
+    pushed: u64,
+    /// The last `seq` minted (the shared queue only).
+    seq: u64,
+}
+
+impl Pieces {
+    /// Let the marks of the pieces the sink took whole go.
+    fn settle(&mut self) {
+        let gone = self.marks.len().saturating_sub(self.q.len());
+        self.marks.drain(..gone);
+    }
+
+    /// The mark of the piece at the front, once the taken ones are past.
+    fn front_mark(&self) -> Option<(u64, u64)> {
+        self.marks
+            .get(self.marks.len().saturating_sub(self.q.len()))
+            .copied()
+    }
+
+    /// Queue `p` at the back (its `seq` minted here); answers that `seq`.
+    pub(crate) fn push_back(&mut self, p: Piece) -> u64 {
+        self.settle();
+        self.seq += 1;
+        self.pushed += p.bytes.len() as u64;
+        self.marks.push_back((self.seq, self.pushed));
+        self.q.push_back(p);
+        self.seq
+    }
+
+    /// Move every piece of `from` to the back, in order, keeping each one's `seq`.
+    pub(crate) fn append(&mut self, from: &mut Self) {
+        self.settle();
+        from.settle();
+        let base = self.pushed.saturating_sub(from.taken());
+        self.marks
+            .extend(from.marks.drain(..).map(|(seq, end)| (seq, base + end)));
+        self.pushed = base + from.pushed;
+        from.pushed = 0;
+        self.q.append(&mut from.q);
+    }
+
+    /// The bytes ever queued that left from the front: all of them once nothing is queued.
+    fn taken(&self) -> u64 {
+        match (self.front_mark(), self.q.front()) {
+            (Some((_, end)), Some(front)) => end.saturating_sub(front.bytes.len() as u64),
+            _ => self.pushed,
+        }
+    }
+
+    /// The piece bytes still queued.
+    pub(crate) fn queued_bytes(&self) -> u64 {
+        self.pushed - self.taken()
+    }
+
+    /// Whether the piece numbered `seq` (or a later one) is still queued here.
+    pub(crate) fn holds_from(&self, seq: u64) -> bool {
+        self.front_mark().is_some_and(|(front, _)| front <= seq)
+    }
+
+    /// Whether nothing is queued.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.q.is_empty()
+    }
+
+    /// Take out every piece of a stream `gone` names, keeping the rest in order, their marks
+    /// recounted (a cancel: the host aborting an op).
+    pub(crate) fn drop_streams(&mut self, gone: impl Fn(u64) -> bool) {
+        self.settle();
+        let base = self.taken();
+        let pieces = std::mem::take(&mut self.q);
+        let marks = std::mem::take(&mut self.marks);
+        let mut end = base;
+        for (p, (seq, _)) in pieces.into_iter().zip(marks) {
+            if gone(p.stream) {
+                continue;
+            }
+            end += p.bytes.len() as u64;
+            self.marks.push_back((seq, end));
+            self.q.push_back(p);
+        }
+        self.pushed = end;
+    }
+}
+
+/// The streams each ticket holds, by `(slot, generation, stream)`, counted once per tie (a
+/// stream's `loan_ticket`, `opened_on` and `parked`): what a ticket's cancel or completion visits,
+/// read as one key range, never by walking the streams.
+type Ties = std::collections::BTreeMap<(u32, u32, u64), u8>;
+
+/// The `ties` key of `stream` held by `ticket`.
+const fn tie_key(ticket: Ticket, stream: u64) -> (u32, u32, u64) {
+    (ticket.slot, ticket.generation, stream)
+}
+
+/// The next stream at or after `from` that `ticket` holds.
+fn next_tied(ties: &Ties, ticket: Ticket, from: u64) -> Option<u64> {
+    ties.range(tie_key(ticket, from)..=tie_key(ticket, u64::MAX))
+        .next()
+        .map(|(&(_, _, stream), _)| stream)
+}
+
+/// Point one of `stream`'s ticket ties (`field`) at `to`, keeping `ties` in step.
+fn retie(ties: &mut Ties, stream: u64, field: &mut Option<Ticket>, to: Option<Ticket>) {
+    if *field == to {
+        return;
+    }
+    if let Some(old) = field.take() {
+        untie(ties, old, stream);
+    }
+    if let Some(new) = to {
+        *ties.entry(tie_key(new, stream)).or_default() += 1;
+    }
+    *field = to;
+}
+
+/// Point `stream`'s parked call (`field`, `(ticket, seq)`) at `to`, keeping `ties` in step.
+fn repark(
+    ties: &mut Ties,
+    stream: u64,
+    field: &mut Option<(Ticket, u32)>,
+    to: Option<(Ticket, u32)>,
+) {
+    let mut ticket = field.map(|(t, _)| t);
+    retie(ties, stream, &mut ticket, to.map(|(t, _)| t));
+    *field = to;
+}
+
+/// One tie of `stream` to `ticket` let go.
+fn untie(ties: &mut Ties, ticket: Ticket, stream: u64) {
+    let key = tie_key(ticket, stream);
+    if let Some(n) = ties.get_mut(&key) {
+        *n -= 1;
+        if *n == 0 {
+            ties.remove(&key);
+        }
+    }
+}
+
+/// Every tie of a stream whose record goes.
+fn untie_all(ties: &mut Ties, stream: u64, a: &Answer) {
+    for ticket in [a.loan_ticket, a.opened_on, a.parked.map(|(t, _)| t)]
+        .into_iter()
+        .flatten()
+    {
+        untie(ties, ticket, stream);
+    }
+}
+
 /// What the service and the framing share.
 struct Shared {
-    out: VecDeque<Piece>,
+    out: Pieces,
     next: u64,
     streams: HashMap<u64, Answer>,
     /// The streams not yet through the guest list, in arrival order.
@@ -422,7 +585,9 @@ pub struct Accepted {
     /// every stream it ended is told after its own.
     ended_by: Option<Cow<'static, str>>,
     shared: Arc<Mutex<Shared>>,
-    out: VecDeque<Piece>,
+    /// The pieces for the host's sink. Only [`Pieces::append`] (from the shared queue) and
+    /// [`Pieces::drop_streams`] add or take out a piece here, so their `seq`s stay in order.
+    out: Pieces,
     ended: bool,
     /// What the far side sent after a switched request, waiting for `detach`.
     leftover: Option<VecDeque<u8>>,
@@ -435,10 +600,16 @@ pub struct Accepted {
     loans: Option<Loans>,
     /// Operations whose original input was consumed before a policy roundtrip.
     policy_input: HashSet<Ticket>,
-    /// Heads handed in but not yet completely copied to a READY answer.
-    publishing: Vec<u64>,
-    /// Unpublished stream custody held by active operations, absent on ordinary body chunks.
-    claimed: Vec<(Ticket, u64)>,
+    /// Heads handed in but not yet completely copied to a READY answer: `(seq, stream)`, the `seq`
+    /// of the stream's head piece ([`Pieces`]), oldest first. A record of a stream that went since
+    /// is let go when its turn comes.
+    publishing: VecDeque<(u64, u64)>,
+    /// The streams each active operation holds ([`Ties`]): its loan, its unpublished custody
+    /// (`opened_on`) and its parked calls.
+    ties: Ties,
+    /// The streams a cancel aborts, and whether each one's host is owed its failure: cleared per
+    /// cancel, its allocation kept.
+    cancelled: HashMap<u64, bool>,
     /// The distinct auth handles the lines call at the peer point, in list order.
     peer_auths: Arc<[AuthRef]>,
     /// How many of them answered CONTINUE.
@@ -512,7 +683,7 @@ impl Accepted {
     pub fn listed(now_ns: u64, lines: Arc<[Line]>, peer_auths: Arc<[AuthRef]>) -> Self {
         let io = HostIo::new(now_ns);
         let shared = Arc::new(Mutex::new(Shared {
-            out: VecDeque::new(),
+            out: Pieces::default(),
             next: 1,
             streams: HashMap::default(),
             waiting: Vec::new(),
@@ -547,15 +718,16 @@ impl Accepted {
             body_total_ns: u64::MAX,
             ended_by: None,
             shared,
-            out: VecDeque::new(),
+            out: Pieces::default(),
             ended: false,
             leftover: None,
             raw: Some(Vec::new()),
             lines,
             loans: None,
             policy_input: HashSet::default(),
-            publishing: Vec::new(),
-            claimed: Vec::new(),
+            publishing: VecDeque::new(),
+            ties: Ties::new(),
+            cancelled: HashMap::default(),
             peer_auths,
             peer_done: 0,
             peer_parked: None,
@@ -764,6 +936,18 @@ impl Accepted {
         self.ended_by.as_deref()
     }
 
+    /// Whether anything here is held by the op on `ticket`: a policy roundtrip, a pending loan, a
+    /// parked call or a stream it opened ([`Accepted::cancel`] has something to let go).
+    pub fn holds(&self, ticket: Ticket) -> bool {
+        self.policy_input.contains(&ticket)
+            || self.peer_parked.is_some_and(|(t, _)| t == ticket)
+            || self
+                .loans
+                .as_ref()
+                .is_some_and(|loans| loans.pending_stream(ticket).is_some())
+            || next_tied(&self.ties, ticket, 0).is_some()
+    }
+
     /// A policy roundtrip recalls the operation with its original input, already consumed.
     pub fn policy_pending(&self, ticket: Ticket) -> bool {
         self.policy_input.contains(&ticket)
@@ -774,18 +958,6 @@ impl Accepted {
     /// cancel is partial).
     pub fn cancel(&mut self, ticket: Ticket) -> bool {
         let mut any = self.policy_input.remove(&ticket);
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: cancel is the host aborting an op; only it sweeps what that op held"
-        )]
-        self.policy_peer_parked.retain(|_, (owner, _, _)| {
-            if *owner == ticket {
-                any = true;
-                false
-            } else {
-                true
-            }
-        });
         if let Some(loans) = &mut self.loans {
             any |= loans.cancel(ticket).is_some();
         }
@@ -793,58 +965,63 @@ impl Accepted {
             self.peer_parked = None;
             any = true;
         }
-        let mut sh = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
-        // busbar:expect(bp::fresh_buffer, reason = "error: cancel is the host aborting an op; only it sweeps what that op held")
-        let mut aborted = Vec::new();
-        // busbar:expect(bp::state_scan, reason = "error: cancel is the host aborting an op; only it sweeps what that op held")
-        for (id, a) in &mut sh.streams {
-            if a.loan_ticket == Some(ticket) || a.opened_on == Some(ticket) {
-                aborted.push((*id, a.up && !a.told));
-                a.told |= a.up;
-                a.loan_ticket = None;
-                a.opened_on = None;
-                a.policy = None;
-                a.parts = None;
-                a.body = None;
-                a.respond = None;
-                a.asked = true;
-                a.gate = Gate::Failed;
-                let_held_go(&mut a.held);
-                any = true;
-            }
-            if a.parked.is_some_and(|(t, _)| t == ticket) {
-                a.parked = None;
-                any = true;
-            }
+        if next_tied(&self.ties, ticket, 0).is_none() {
+            return any;
         }
-        if !aborted.is_empty() {
-            let aborted_stream = |id: u64| aborted.iter().any(|(stream, _)| *stream == id);
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: cancel is the host aborting an op; only it sweeps what that op held"
-            )]
-            sh.out.retain(|piece| !aborted_stream(piece.stream));
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: cancel is the host aborting an op; only it sweeps what that op held"
-            )]
-            self.out.retain(|piece| !aborted_stream(piece.stream));
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: cancel is the host aborting an op; only it sweeps what that op held"
-            )]
-            self.publishing.retain(|stream| !aborted_stream(*stream));
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "error: cancel is the host aborting an op; only it sweeps what that op held"
-            )]
-            self.claimed.retain(|(_, stream)| !aborted_stream(*stream));
-            for (id, up) in aborted {
-                if up {
-                    self.out
-                        .push_back(Piece::failure(id, "the opening operation was cancelled"));
+        let mut sh = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        let Shared { out, streams, .. } = &mut *sh;
+        self.cancelled.clear();
+        // Only the streams the ticket holds, read off its key range.
+        let mut from = 0;
+        while let Some(id) = next_tied(&self.ties, ticket, from) {
+            if let Some(a) = streams.get_mut(&id) {
+                if let Some(key) = a.peer_key {
+                    if self
+                        .policy_peer_parked
+                        .get(&key)
+                        .is_some_and(|(owner, _, stream)| *owner == ticket && *stream == id)
+                    {
+                        self.policy_peer_parked.remove(&key);
+                        any = true;
+                    }
+                }
+                if a.loan_ticket == Some(ticket) || a.opened_on == Some(ticket) {
+                    self.cancelled.insert(id, a.up && !a.told);
+                    a.told |= a.up;
+                    retie(&mut self.ties, id, &mut a.loan_ticket, None);
+                    retie(&mut self.ties, id, &mut a.opened_on, None);
+                    a.policy = None;
+                    a.parts = None;
+                    a.body = None;
+                    a.respond = None;
+                    a.asked = true;
+                    a.gate = Gate::Failed;
+                    let_held_go(&mut a.held);
+                    any = true;
+                }
+                if a.parked.is_some_and(|(t, _)| t == ticket) {
+                    repark(&mut self.ties, id, &mut a.parked, None);
+                    any = true;
                 }
             }
+            // A record that went keeps no tie; one left behind goes with the visit.
+            self.ties.remove(&tie_key(ticket, id));
+            let Some(next) = id.checked_add(1) else {
+                break;
+            };
+            from = next;
+        }
+        if !self.cancelled.is_empty() {
+            let cancelled = &self.cancelled;
+            out.drop_streams(|stream| cancelled.contains_key(&stream));
+            self.out
+                .drop_streams(|stream| cancelled.contains_key(&stream));
+            for (&id, &up) in cancelled {
+                if up {
+                    out.push_back(Piece::failure(id, "the opening operation was cancelled"));
+                }
+            }
+            self.out.append(out);
         }
         any
     }
@@ -1062,7 +1239,9 @@ impl Accepted {
                     && code != http::StatusCode::NOT_MODIFIED
                     && (!a.h1 || !resp.headers().contains_key(http::header::CONTENT_LENGTH));
                 if a.h1 {
-                    queue.trailer_names = Some(
+                    let names = queue.trailer_names.get_or_insert_with(HashSet::default);
+                    names.clear();
+                    names.extend(
                         resp.headers()
                             .get_all(http::header::TRAILER)
                             .iter()
@@ -1070,8 +1249,7 @@ impl Accepted {
                             .flat_map(|value| value.split(','))
                             .filter_map(|name| {
                                 http::HeaderName::from_bytes(name.trim().as_bytes()).ok()
-                            })
-                            .collect(),
+                            }),
                     );
                 }
             }
@@ -1212,12 +1390,13 @@ impl Accepted {
     /// selecting a yield so bytes copied into that yield are counted only by the host.
     pub fn retained_input(&self) -> usize {
         let shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
-        self.out
-            .iter()
-            .chain(&shared.out)
-            .fold(self.io.pending_input(), |n, p| {
-                n.saturating_add(p.bytes.len())
-            })
+        let queued = self
+            .out
+            .queued_bytes()
+            .saturating_add(shared.out.queued_bytes());
+        self.io
+            .pending_input()
+            .saturating_add(usize::try_from(queued).unwrap_or(usize::MAX))
     }
 
     /// Drive the connection at host time `now_ns` until nothing inside it has more to do.
@@ -1316,8 +1495,7 @@ impl Accepted {
                     self.policy_peer_parked.remove(&key);
                 }
             }
-            self.claimed.retain(|(_, stream)| *stream != s);
-            self.publishing.retain(|stream| *stream != s);
+            untie_all(&mut self.ties, s, &a);
             let_held_go(&mut a.held);
         }
         self.out.append(out);
@@ -1442,7 +1620,7 @@ impl Owed for Accepted {
         self.io.wire_pending() || !self.owed.is_empty()
     }
     fn pieces(&mut self) -> &mut VecDeque<Piece> {
-        &mut self.out
+        &mut self.out.q
     }
     fn next_deadline(&self) -> Option<u64> {
         self.io.next_deadline()
@@ -1503,6 +1681,7 @@ fn serve(
                 unit: UnitRef::NONE,
                 parked: None,
                 peer_key: None,
+                head_seq: 0,
                 up: false,
                 told: false,
             },
@@ -1660,14 +1839,32 @@ fn head_view<'a>(
     }
 }
 
-/// The head's field lines as `(name, value)`: names lowercased, a repeated name's lines grouped at
-/// its first position (the header map's order), not in arrival order.
-fn field_lines(parts: &http::request::Parts) -> Vec<(&str, &[u8])> {
-    parts
-        .headers
-        .iter()
-        .map(|(n, v)| (n.as_str(), v.as_bytes()))
-        .collect()
+/// One field line as the auth handle is shown it: `(name, value)`.
+type FieldLine<'a> = (&'a str, &'a [u8]);
+
+/// An unused [`FieldLine`] place.
+const NO_FIELD: FieldLine<'static> = ("", b"");
+
+/// The most field lines hyper hands up for one request: 100 on HTTP/1.1 (its header-read limit),
+/// and on HTTP/2 a 16 KiB header list at 32 octets of overhead a line (RFC 9113 6.5.2) is 512.
+/// The head's view sits on the stack.
+const FIELDS_MAX: usize = 512;
+
+/// The head's field lines as `(name, value)` into `lines`: names lowercased, a repeated name's
+/// lines grouped at its first position (the header map's order), not in arrival order. Answers
+/// how many; `None` for a head of more lines than hyper hands up ([`FIELDS_MAX`]).
+fn field_lines<'a>(
+    parts: &'a http::request::Parts,
+    lines: &mut [FieldLine<'a>; FIELDS_MAX],
+) -> Option<usize> {
+    let count = parts.headers.len();
+    if count > FIELDS_MAX {
+        return None;
+    }
+    for (line, (name, value)) in lines.iter_mut().zip(&parts.headers) {
+        *line = (name.as_str(), value.as_bytes());
+    }
+    Some(count)
 }
 
 /// Strip from `parts` what the auth named: every field line it names (ASCII case-insensitively)
@@ -1837,13 +2034,12 @@ impl Accepted {
                 let Some(loans) = self.loans.as_mut() else {
                     unreachable!("checked above");
                 };
-                a.loan_ticket = Some(k.ticket());
+                retie(&mut self.ties, id, &mut a.loan_ticket, Some(k.ticket()));
                 match k.open_policy(loans, id) {
                     Ok(Some(loan)) => {
                         a.policy = Some(loan);
-                        a.loan_ticket = None;
-                        a.opened_on = Some(k.ticket());
-                        self.claimed.push((k.ticket(), id));
+                        retie(&mut self.ties, id, &mut a.loan_ticket, None);
+                        retie(&mut self.ties, id, &mut a.opened_on, Some(k.ticket()));
                     }
                     Ok(None) => {
                         self.policy_input.insert(k.ticket());
@@ -1856,7 +2052,7 @@ impl Accepted {
                     Err(_) => {
                         self.policy_input.remove(&k.ticket());
                         loans.cancel(k.ticket());
-                        a.loan_ticket = None;
+                        retie(&mut self.ties, id, &mut a.loan_ticket, None);
                         fail(&mut a, &mut did);
                         did.policy_failed = true;
                     }
@@ -1873,7 +2069,7 @@ impl Accepted {
             did.moved |= a.gate != before;
             let done = matches!(a.gate, Gate::Admitted | Gate::Refused | Gate::Failed);
             if a.gate == Gate::Admitted && before != Gate::Admitted && a.opened_on.is_some() {
-                self.publishing.push(id);
+                self.publishing.push_back((a.head_seq, id));
             }
             if a.gate == Gate::Refused {
                 self.let_raw_go();
@@ -1889,21 +2085,22 @@ impl Accepted {
     /// A completed operation no longer owns an unadmitted stream's cancellation.
     pub fn operation_done(&mut self, ticket: Ticket) {
         self.policy_input.remove(&ticket);
-        if self.claimed.is_empty() {
+        if next_tied(&self.ties, ticket, 0).is_none() {
             return;
         }
         let mut sh = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
-        self.claimed.retain(|(owner, stream)| {
-            if *owner != ticket {
-                return true;
-            }
-            if let Some(a) = sh.streams.get_mut(stream) {
+        let mut from = 0;
+        while let Some(id) = next_tied(&self.ties, ticket, from) {
+            if let Some(a) = sh.streams.get_mut(&id) {
                 if a.opened_on == Some(ticket) {
-                    a.opened_on = None;
+                    retie(&mut self.ties, id, &mut a.opened_on, None);
                 }
             }
-            false
-        });
+            let Some(next) = id.checked_add(1) else {
+                break;
+            };
+            from = next;
+        }
     }
 
     /// A whole head copied into READY is no longer owned by the opening operation's cancel.
@@ -1912,19 +2109,16 @@ impl Accepted {
             return;
         }
         let mut sh = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
-        let out = &self.out;
-        self.publishing.retain(|stream| {
-            let pending = out
-                .iter()
-                .chain(sh.out.iter())
-                .any(|piece| piece.stream == *stream && piece.fields);
-            if !pending {
-                if let Some(a) = sh.streams.get_mut(stream) {
-                    a.opened_on = None;
-                }
+        // Heads leave in the order they were queued: the oldest still queued ends the round.
+        while let Some(&(seq, stream)) = self.publishing.front() {
+            if self.out.holds_from(seq) || sh.out.holds_from(seq) {
+                break;
             }
-            pending
-        });
+            self.publishing.pop_front();
+            if let Some(a) = sh.streams.get_mut(&stream) {
+                retie(&mut self.ties, stream, &mut a.opened_on, None);
+            }
+        }
     }
 
     /// Take request `id` as far through the guest list as it can go now.
@@ -1932,7 +2126,7 @@ impl Accepted {
         &mut self,
         id: u64,
         a: &mut Answer,
-        out: &mut VecDeque<Piece>,
+        out: &mut Pieces,
         k: &mut dyn Kernel,
         did: &mut Admitted,
     ) {
@@ -1964,12 +2158,15 @@ impl Accepted {
                     if super::carries_userinfo(&parts.uri) {
                         return fail(a, did);
                     }
-                    let fields = field_lines(parts);
+                    let mut field_buf = [NO_FIELD; FIELDS_MAX];
+                    let Some(count) = field_lines(parts, &mut field_buf) else {
+                        return fail(a, did);
+                    };
                     let to = match guest::matched(
                         lines,
                         parts.method.as_str(),
                         parts.uri.path(),
-                        &fields,
+                        &field_buf[..count],
                     ) {
                         Matched::NoRoute => {
                             return self.kernel_refuse(id, a, REFUSE_NO_ROUTE, LINE_NONE, k, did);
@@ -2006,11 +2203,8 @@ impl Accepted {
                         Some(_) => return,
                         None => self.next_seq(),
                     };
-                    if a.opened_on != Some(k.ticket()) {
-                        a.opened_on = Some(k.ticket());
-                        self.claimed.push((k.ticket(), id));
-                    }
-                    a.parked = None;
+                    retie(&mut self.ties, id, &mut a.opened_on, Some(k.ticket()));
+                    repark(&mut self.ties, id, &mut a.parked, None);
                     let answer = k.auth_call(
                         seq,
                         auth,
@@ -2026,7 +2220,7 @@ impl Accepted {
                             self.policy_peer_parked
                                 .insert(auth_key(auth), (k.ticket(), seq, id));
                             a.peer_key = Some(auth_key(auth));
-                            a.parked = Some((k.ticket(), seq));
+                            repark(&mut self.ties, id, &mut a.parked, Some((k.ticket(), seq)));
                             did.parked = true;
                             return;
                         }
@@ -2069,19 +2263,20 @@ impl Accepted {
                         Some(_) => return,
                         None => self.next_seq(),
                     };
-                    a.parked = None;
-                    if a.policy.is_some() && a.opened_on != Some(k.ticket()) {
-                        a.opened_on = Some(k.ticket());
-                        self.claimed.push((k.ticket(), id));
+                    repark(&mut self.ties, id, &mut a.parked, None);
+                    if a.policy.is_some() {
+                        retie(&mut self.ties, id, &mut a.opened_on, Some(k.ticket()));
                     }
-                    let fields = field_lines(parts);
-                    let view = head_view(parts, &fields, self.scheme);
+                    let mut field_buf = [NO_FIELD; FIELDS_MAX];
+                    let Some(count) = field_lines(parts, &mut field_buf) else {
+                        return fail(a, did);
+                    };
+                    let view = head_view(parts, &field_buf[..count], self.scheme);
                     let body = (point == AuthPoint::HeadBody).then_some(a.held.as_slice());
                     let answered = k.auth_call(seq, auth, a.unit, point.bit(), id, &view, body);
-                    drop(fields);
                     match answered {
                         Poll::Pending => {
-                            a.parked = Some((k.ticket(), seq));
+                            repark(&mut self.ties, id, &mut a.parked, Some((k.ticket(), seq)));
                             did.parked = true;
                             return;
                         }
@@ -2112,10 +2307,12 @@ impl Accepted {
                 Gate::HandIn(n) => {
                     let (auth, line) = (lines[n].auth, lines[n].line);
                     let seq = self.next_seq();
-                    let fields = field_lines(parts);
-                    let view = head_view(parts, &fields, self.scheme);
+                    let mut field_buf = [NO_FIELD; FIELDS_MAX];
+                    let Some(count) = field_lines(parts, &mut field_buf) else {
+                        return fail(a, did);
+                    };
+                    let view = head_view(parts, &field_buf[..count], self.scheme);
                     let handed = k.hand_in(seq, auth, a.unit, line, id, &view);
-                    drop(fields);
                     match handed {
                         Ok((flow, unit)) => {
                             a.unit = unit;
@@ -2160,12 +2357,17 @@ impl Accepted {
             a.unit
         };
 
-        let fields = a.parts.as_ref().map(field_lines).unwrap_or_default();
-        let view = a.parts.as_ref().map_or_else(HeadViewArgs::default, |p| {
-            head_view(p, &fields, self.scheme)
-        });
+        let mut field_buf = [NO_FIELD; FIELDS_MAX];
+        let view = match a.parts.as_ref() {
+            None => HeadViewArgs::default(),
+            Some(p) => {
+                let Some(count) = field_lines(p, &mut field_buf) else {
+                    return fail(a, did);
+                };
+                head_view(p, &field_buf[..count], self.scheme)
+            }
+        };
         let answered = k.refuse(seq, unit, cause, line, id, &view);
-        drop(fields);
         let framed =
             answered.is_ok_and(|r| frame_refusal(a, r.status, &r.fields, Bytes::from(r.body)));
         if !framed {
@@ -2286,11 +2488,11 @@ fn fail(a: &mut Answer, did: &mut Admitted) {
 
 /// Request `id` is admitted: its stripped head goes up, then any body held for its auth (whole),
 /// and the rest of its body follows as it arrives.
-fn go_up(id: u64, a: &mut Answer, out: &mut VecDeque<Piece>) {
+fn go_up(id: u64, a: &mut Answer, out: &mut Pieces) {
     let Some(parts) = a.parts.take() else {
         return;
     };
-    out.push_back(head_piece(id, &parts));
+    a.head_seq = out.push_back(head_piece(id, &parts));
     if !a.held.is_empty() {
         let body = std::mem::take(&mut a.held);
         #[cfg(test)]

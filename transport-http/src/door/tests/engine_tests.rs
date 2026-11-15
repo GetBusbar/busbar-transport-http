@@ -1466,7 +1466,9 @@ fn dial_sends_static_windows_settings() {
         .expect("the dial sends its SETTINGS");
     let window = frames[settings]
         .3
-        .chunks_exact(6)
+        .as_chunks::<6>()
+        .0
+        .iter()
         .find(|p| u16::from_be_bytes([p[0], p[1]]) == 4)
         .map(|p| u32::from_be_bytes([p[2], p[3], p[4], p[5]]));
     assert_eq!(

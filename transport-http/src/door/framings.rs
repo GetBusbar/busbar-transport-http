@@ -179,30 +179,6 @@ impl Framings {
         Ok(state)
     }
 
-    /// Visit every framing no op holds right now, `f` on each. Never waits (the op holding a
-    /// framing may be the very one whose host call crossed here): a framing another op holds is
-    /// skipped, and the answer says one was (`true`), so the caller never reads a skipped framing
-    /// as one with nothing on it.
-    pub(super) fn each(&self, mut f: impl FnMut(&mut Held)) -> bool {
-        let mut skipped = false;
-        // busbar:expect(bp::state_scan, reason = "error: only cancel visits every framing, the host aborting a parked op; no request or chunk op walks the table")
-        for segment in self.segments.iter().filter_map(OnceLock::get) {
-            for slot in segment.iter() {
-                match slot.0.try_lock() {
-                    Ok(mut state) => {
-                        if let Some(held) = state.held.as_mut() {
-                            f(held);
-                        }
-                    }
-                    Err(TryLockError::WouldBlock) => skipped = true,
-
-                    Err(TryLockError::Poisoned(_)) => {}
-                }
-            }
-        }
-        skipped
-    }
-
     /// Drop the framing `token` names and give its slot back. The one op that WAITS for its slot:
     /// a framing's last op must always free it, so a removal that meets an op holding the slot
     /// (`cancel`'s visit, or an op another thread runs) waits for it to let go (every op answers
