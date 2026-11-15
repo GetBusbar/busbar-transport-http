@@ -2394,13 +2394,11 @@ fn cancelling_an_admitted_opening_records_its_terminal_notification() {
     a.ingest(GET, false);
     run(&mut a, SEC);
     let stream = up(&mut a).heads[0].0;
-    a.shared
-        .lock()
-        .unwrap()
-        .streams
-        .get_mut(&stream)
-        .unwrap()
-        .opened_on = Some(OP_TICKET);
+    {
+        let mut sh = a.shared.lock().unwrap();
+        let answer = sh.streams.get_mut(&stream).unwrap();
+        retie(&mut a.ties, stream, &mut answer.opened_on, Some(OP_TICKET));
+    }
     assert!(a.cancel(OP_TICKET));
     assert!(a.shared.lock().unwrap().streams[&stream].told);
     assert_eq!(a.pieces().iter().filter(|piece| piece.failed).count(), 1);

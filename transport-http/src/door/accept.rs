@@ -395,16 +395,16 @@ impl Pieces {
         self.q.is_empty()
     }
 
-    /// Take out every piece of a stream `gone` names, keeping the rest in order, their marks
+    /// Take out every piece `gone` names by `(stream, seq)`, keeping the rest in order, their marks
     /// recounted (a cancel: the host aborting an op).
-    pub(crate) fn drop_streams(&mut self, gone: impl Fn(u64) -> bool) {
+    pub(crate) fn drop_streams(&mut self, gone: impl Fn(u64, u64) -> bool) {
         self.settle();
         let base = self.taken();
         let pieces = std::mem::take(&mut self.q);
         let marks = std::mem::take(&mut self.marks);
         let mut end = base;
         for (p, (seq, _)) in pieces.into_iter().zip(marks) {
-            if gone(p.stream) {
+            if gone(p.stream, seq) {
                 continue;
             }
             end += p.bytes.len() as u64;
@@ -596,7 +596,7 @@ pub struct Accepted {
     /// framer to answer itself (`adopt`).
     raw: Option<Vec<u8>>,
     /// The listener's guest list, in match order.
-    lines: Arc<[Line]>,
+    lines: Arc<Vec<Line>>,
     loans: Option<Loans>,
     /// Operations whose original input was consumed before a policy roundtrip.
     policy_input: HashSet<Ticket>,
@@ -607,11 +607,10 @@ pub struct Accepted {
     /// The streams each active operation holds ([`Ties`]): its loan, its unpublished custody
     /// (`opened_on`) and its parked calls.
     ties: Ties,
-    /// The streams a cancel aborts, and whether each one's host is owed its failure: cleared per
-    /// cancel, its allocation kept.
-    cancelled: HashMap<u64, bool>,
+    /// The streams a cancel aborts: cleared per cancel, its allocation kept.
+    cancelled: HashSet<u64>,
     /// The distinct auth handles the lines call at the peer point, in list order.
-    peer_auths: Arc<[AuthRef]>,
+    peer_auths: Arc<Vec<AuthRef>>,
     /// How many of them answered CONTINUE.
     peer_done: usize,
     /// A pending peer call's handle, `(ticket, seq)`.
@@ -648,6 +647,13 @@ impl Drop for Accepted {
     fn drop(&mut self) {
         self.let_raw_go();
         self.let_leftover_go();
+        // Every request record goes with the framing, a poisoned lock or not: each one wipes the
+        // body it held as it drops ([`Answer`]).
+        self.shared
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .streams
+            .clear();
     }
 }
 
@@ -671,8 +677,8 @@ impl Accepted {
     /// (`begin` takes the list and its peer auths as the instance keeps them: [`Accepted::listed`]).
     #[cfg(test)]
     #[must_use]
-    pub fn accept(now_ns: u64, lines: impl Into<Arc<[Line]>>) -> Self {
-        let lines = lines.into();
+    pub fn accept(now_ns: u64, lines: impl Into<Vec<Line>>) -> Self {
+        let lines = Arc::new(lines.into());
         let peers = guest::peers_of(&lines);
         Self::listed(now_ns, lines, peers)
     }
@@ -680,7 +686,7 @@ impl Accepted {
     /// Serve an accepted connection at host time `now_ns`, under guest list `lines`, whose
     /// distinct peer-point auths are `peer_auths` (in list order, [`guest::peers_of`]).
     #[must_use]
-    pub fn listed(now_ns: u64, lines: Arc<[Line]>, peer_auths: Arc<[AuthRef]>) -> Self {
+    pub fn listed(now_ns: u64, lines: Arc<Vec<Line>>, peer_auths: Arc<Vec<AuthRef>>) -> Self {
         let io = HostIo::new(now_ns);
         let shared = Arc::new(Mutex::new(Shared {
             out: Pieces::default(),
@@ -727,7 +733,7 @@ impl Accepted {
             policy_input: HashSet::default(),
             publishing: VecDeque::new(),
             ties: Ties::new(),
-            cancelled: HashMap::default(),
+            cancelled: HashSet::default(),
             peer_auths,
             peer_done: 0,
             peer_parked: None,
@@ -971,6 +977,8 @@ impl Accepted {
         let mut sh = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
         let Shared { out, streams, .. } = &mut *sh;
         self.cancelled.clear();
+        // The failure pieces this cancel queues come after `mark`; only older pieces of its streams go.
+        let mark = out.seq;
         // Only the streams the ticket holds, read off its key range.
         let mut from = 0;
         while let Some(id) = next_tied(&self.ties, ticket, from) {
@@ -986,7 +994,10 @@ impl Accepted {
                     }
                 }
                 if a.loan_ticket == Some(ticket) || a.opened_on == Some(ticket) {
-                    self.cancelled.insert(id, a.up && !a.told);
+                    self.cancelled.insert(id);
+                    if a.up && !a.told {
+                        out.push_back(Piece::failure(id, "the opening operation was cancelled"));
+                    }
                     a.told |= a.up;
                     retie(&mut self.ties, id, &mut a.loan_ticket, None);
                     retie(&mut self.ties, id, &mut a.opened_on, None);
@@ -1013,14 +1024,9 @@ impl Accepted {
         }
         if !self.cancelled.is_empty() {
             let cancelled = &self.cancelled;
-            out.drop_streams(|stream| cancelled.contains_key(&stream));
-            self.out
-                .drop_streams(|stream| cancelled.contains_key(&stream));
-            for (&id, &up) in cancelled {
-                if up {
-                    out.push_back(Piece::failure(id, "the opening operation was cancelled"));
-                }
-            }
+            let gone = |stream: u64, seq: u64| seq <= mark && cancelled.contains(&stream);
+            out.drop_streams(gone);
+            self.out.drop_streams(gone);
             self.out.append(out);
         }
         any
@@ -2135,7 +2141,7 @@ impl Accepted {
         let default_lines = self.lines.clone();
         let lines = policy
             .as_ref()
-            .map_or_else(|| default_lines.as_ref(), |p| p.lines.as_slice());
+            .map_or_else(|| default_lines.as_slice(), |p| p.lines.as_slice());
         loop {
             let Some(parts) = a.parts.as_ref() else {
                 return;
