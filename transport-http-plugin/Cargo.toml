@@ -21,6 +21,8 @@ busbar-contract = { workspace = true }
 busbar-contract = { workspace = true, features = ["test-seal"] }
 serde_json = { workspace = true }
 busbar-plugin-loader = { workspace = true, features = ["test-support"] }
+# The plugin test facade (SDK-SAFE-TEST-HOST): R131's scan (`tests/abi_scan.rs`). Dev-only, never shipped.
+busbar-plugin-test = { workspace = true }
 # door_both_ways.rs: a real hyper server on the far side of the framer, the cdylib opened through the loader.
 hyper = { workspace = true }
 hyper-util = { workspace = true }
