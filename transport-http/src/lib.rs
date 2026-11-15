@@ -5,7 +5,6 @@
 //! plugin exports one entry and its schemes are its claims.
 
 #![cfg_attr(not(test), forbid(unsafe_code))]
-#![deny(unsafe_code)]
 #![deny(missing_docs)]
 
 // busbar:request-path
@@ -144,7 +143,6 @@ pub mod linked {
 mod tests;
 
 #[cfg(test)]
-#[allow(unsafe_code)]
 #[path = "tests/wipe_probe.rs"]
 mod wipe_probe;
 
