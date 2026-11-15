@@ -506,6 +506,8 @@ slot!(
                     Err(framings::Reach::Gone) => {}
                 }
             }
+            // A framing an op holds right now may hold this ticket too: it cannot be looked at.
+            skipped |= !partial && h.life().framings.busy();
         }
         if skipped && !partial {
             return o.fail(Refusal::failed(framings::Reach::Busy.text(CANCEL_REACH)));

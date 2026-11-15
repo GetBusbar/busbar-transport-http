@@ -4,6 +4,7 @@
 //! THE FRAMINGS AN INSTANCE HOLDS, by token, with no lock shared between them.  No contended
 //! atomic per chunk, and request-path ops answer in bounded CPU, never blocking.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, TryLockError};
 
 use super::accept::Accepted;
@@ -92,6 +93,33 @@ pub(super) struct ReachTexts {
 pub(super) struct Framings {
     segments: [OnceLock<Vec<Slot>>; SEGMENTS],
     free: Mutex<Free>,
+    /// How many framings an op holds right now ([`Reached`]).
+    busy: AtomicUsize,
+}
+
+/// A framing held for one op ([`Framings::reach`]): counted busy until it is let go.
+pub(super) struct Reached<'a> {
+    state: MutexGuard<'a, SlotState>,
+    busy: &'a AtomicUsize,
+}
+
+impl std::ops::Deref for Reached<'_> {
+    type Target = SlotState;
+    fn deref(&self) -> &SlotState {
+        &self.state
+    }
+}
+
+impl std::ops::DerefMut for Reached<'_> {
+    fn deref_mut(&mut self) -> &mut SlotState {
+        &mut self.state
+    }
+}
+
+impl Drop for Reached<'_> {
+    fn drop(&mut self) {
+        self.busy.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl Default for Framings {
@@ -99,6 +127,7 @@ impl Default for Framings {
         Self {
             segments: std::array::from_fn(|_| OnceLock::new()),
             free: Mutex::new(Free::default()),
+            busy: AtomicUsize::new(0),
         }
     }
 }
@@ -158,7 +187,7 @@ impl Framings {
 
     /// The framing `token` names, held for one op.  # Errors  [`Reach::Gone`]: no framing holds
     /// the token; [`Reach::Busy`]: another op holds it.
-    pub(super) fn reach(&self, token: u64) -> Result<MutexGuard<'_, SlotState>, Reach> {
+    pub(super) fn reach(&self, token: u64) -> Result<Reached<'_>, Reach> {
         let (index, generation) = untoken(token).ok_or(Reach::Gone)?;
         let (k, at) = place(index as usize);
         let slot = self
@@ -176,7 +205,16 @@ impl Framings {
         if state.generation != generation || state.held.is_none() {
             return Err(Reach::Gone);
         }
-        Ok(state)
+        self.busy.fetch_add(1, Ordering::AcqRel);
+        Ok(Reached {
+            state,
+            busy: &self.busy,
+        })
+    }
+
+    /// Whether an op holds a framing right now: one a cancel could not look at.
+    pub(super) fn busy(&self) -> bool {
+        self.busy.load(Ordering::Acquire) > 0
     }
 
     /// Drop the framing `token` names and give its slot back. The one op that WAITS for its slot:

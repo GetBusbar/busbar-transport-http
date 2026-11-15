@@ -596,7 +596,7 @@ pub struct Accepted {
     /// framer to answer itself (`adopt`).
     raw: Option<Vec<u8>>,
     /// The listener's guest list, in match order.
-    lines: Arc<Vec<Line>>,
+    lines: Arc<guest::Lines>,
     loans: Option<Loans>,
     /// Operations whose original input was consumed before a policy roundtrip.
     policy_input: HashSet<Ticket>,
@@ -610,7 +610,7 @@ pub struct Accepted {
     /// The streams a cancel aborts: cleared per cancel, its allocation kept.
     cancelled: HashSet<u64>,
     /// The distinct auth handles the lines call at the peer point, in list order.
-    peer_auths: Arc<Vec<AuthRef>>,
+    peer_auths: Arc<guest::Peers>,
     /// How many of them answered CONTINUE.
     peer_done: usize,
     /// A pending peer call's handle, `(ticket, seq)`.
@@ -678,7 +678,7 @@ impl Accepted {
     #[cfg(test)]
     #[must_use]
     pub fn accept(now_ns: u64, lines: impl Into<Vec<Line>>) -> Self {
-        let lines = Arc::new(lines.into());
+        let lines = Arc::new(guest::Lines(lines.into()));
         let peers = guest::peers_of(&lines);
         Self::listed(now_ns, lines, peers)
     }
@@ -686,7 +686,7 @@ impl Accepted {
     /// Serve an accepted connection at host time `now_ns`, under guest list `lines`, whose
     /// distinct peer-point auths are `peer_auths` (in list order, [`guest::peers_of`]).
     #[must_use]
-    pub fn listed(now_ns: u64, lines: Arc<Vec<Line>>, peer_auths: Arc<Vec<AuthRef>>) -> Self {
+    pub fn listed(now_ns: u64, lines: Arc<guest::Lines>, peer_auths: Arc<guest::Peers>) -> Self {
         let io = HostIo::new(now_ns);
         let shared = Arc::new(Mutex::new(Shared {
             out: Pieces::default(),
@@ -2141,7 +2141,7 @@ impl Accepted {
         let default_lines = self.lines.clone();
         let lines = policy
             .as_ref()
-            .map_or_else(|| default_lines.as_slice(), |p| p.lines.as_slice());
+            .map_or_else(|| &default_lines[..], |p| p.lines.as_slice());
         loop {
             let Some(parts) = a.parts.as_ref() else {
                 return;
