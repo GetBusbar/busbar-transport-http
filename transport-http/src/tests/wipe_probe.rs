@@ -91,10 +91,10 @@ unsafe impl GlobalAlloc for Observing {
             if !state.active {
                 return;
             }
-            if let Some(record) = state
+            for record in state
                 .records
                 .iter_mut()
-                .find(|record| !record.freed && record.address == ptr as usize)
+                .filter(|record| !record.freed && record.address == ptr as usize)
             {
                 record.freed = true;
                 #[cfg(target_os = "linux")]
@@ -163,7 +163,7 @@ pub(super) fn watch(label: &'static str, bytes: &[u8]) {
         if let Some(record) = state
             .records
             .iter_mut()
-            .find(|record| !record.freed && record.address == address)
+            .find(|record| !record.freed && record.address == address && record.label == label)
         {
             record.len = record.len.max(bytes.len());
         } else {
@@ -176,6 +176,31 @@ pub(super) fn watch(label: &'static str, bytes: &[u8]) {
                 observation: None,
             });
         }
+    });
+}
+
+/// Register the payload that starts at `start`'s allocation and runs through the end of `through`
+/// (a later slice of the same allocation), so a slice held at an offset of one wiped buffer is still
+/// observed: the whole prefix up to and including it must be wiped when the buffer is freed.
+pub(super) fn watch_through(label: &'static str, start: &[u8], through: &[u8]) {
+    let end = (through.as_ptr() as usize).saturating_add(through.len());
+    let len = end.saturating_sub(start.as_ptr() as usize);
+    if through.is_empty() || len < start.len() {
+        return;
+    }
+    STATE.with(|state| {
+        let mut state = state.borrow_mut();
+        if !state.active {
+            return;
+        }
+        state.records.push(Record {
+            label,
+            address: start.as_ptr() as usize,
+            len,
+            freed: false,
+            #[cfg(target_os = "linux")]
+            observation: None,
+        });
     });
 }
 

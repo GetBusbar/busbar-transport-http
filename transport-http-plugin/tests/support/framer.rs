@@ -49,66 +49,42 @@ fn framer_crossings(p: &Plugin<Transport>) -> u64 {
             .0
     })
 }
+fn raw_crossings(p: &Plugin<Transport>) -> (u64, u64) {
+    p.test_invocations()
+}
 fn checked_call<I: InFrame, O: OutFrame>(
     p: &Plugin<Transport>,
     slot: u32,
     frame: &mut Frame<I, O>,
     recall: Option<busbar_plugin_loader::dispatch::Recall>,
 ) -> Called {
-    let before = actual_count(p);
-    let mut called = match recall {
+    let (crossings_before, resumes_before) = raw_crossings(p);
+    let called = match recall {
         Some(token) => p.recall(token, slot, frame),
         None => p.call(slot, frame),
     };
-    let crossed = actual_count(p) - before;
-    assert!(crossed<=1,"an ordinary framer operation unexpectedly made {crossed} crossings at slot {slot}: {called:?}");
-    CROSSINGS.with(|counts| counts.borrow_mut().entry(p.instance().0).or_default().0 += crossed);
-    if called.lease != 0 {
-        assert_eq!(
-            called.outcome,
-            Outcome::Ready,
-            "only READY lends its receipt"
-        );
-        // SAFETY: OutFrame starts with the complete host OutHead. The actual product's
-        // validated receipt remains live under called.lease until the RELEASE below.
-        let head = unsafe { &*(std::ptr::from_ref(&frame.out).cast::<OutHead>()) };
-        assert_eq!(head.lease, called.lease);
-        assert_eq!(
-            head.extensions.fmt,
-            busbar_contract::abi::mechanism::call::BLOB_OCTETS
-        );
-        assert!(!head.extensions.ptr.is_null());
-        let bytes = unsafe { std::slice::from_raw_parts(head.extensions.ptr, head.extensions.len) };
-        let retained = busbar_contract::abi::sdk::transport::receive::decode(bytes)
-            .expect("well-formed actual receive receipt")
-            .expect("the lease carries a receive receipt");
-        let scope = busbar_plugin_loader::dispatch::framing_context::current()
-            .expect("receive custody belongs to the real framing scope");
-        assert_eq!(scope.owner(), p.instance().0);
-        assert_eq!(
-            scope.retained_input(),
-            retained,
-            "the dispatcher applied the receipt to this framing"
-        );
-        let mut input: busbar_contract::abi::mechanism::lifecycle::ReleaseIn = input();
-        input.lease = called.lease;
-        let mut release: Frame<_, OutHead> = Frame::new(input, output());
-        let before = actual_count(p);
-        let released = p.call(life::RELEASE, &mut release);
-        assert_eq!(
-            actual_count(p) - before,
-            1,
-            "exactly one custody RELEASE per receipt"
-        );
-        assert_eq!(
-            released.outcome,
-            Outcome::Ready,
-            "the real product accepted RELEASE"
-        );
-        assert_eq!(released.lease, 0, "RELEASE lends nothing back");
-        CROSSINGS.with(|counts| counts.borrow_mut().entry(p.instance().0).or_default().1 += 1);
-        // The product transcript records outstanding custody after the host consumed and
-        // returned its control receipt. The receipt was validated before any field was read.
+    let (crossings_after, resumes_after) = raw_crossings(p);
+    let crossings = crossings_after - crossings_before;
+    let resumes = resumes_after - resumes_before;
+    // The op crosses once. A receipt-lending op also crosses its custody RELEASE inside the same
+    // call (core PR-05, d421060b9b), so one more crossing is that single RELEASE; nothing else.
+    assert!(
+        (0..=2).contains(&crossings),
+        "an ordinary framer operation made {crossings} crossings at slot {slot}, not (refused before crossing, or) the op plus at most its one in-call receipt RELEASE: {called:?}"
+    );
+    let releases = crossings.saturating_sub(1);
+    let op_net = crossings - resumes - releases;
+    assert_eq!(
+        called.lease, 0,
+        "a transport op's answer lease retires inside the crossing"
+    );
+    CROSSINGS.with(|counts| {
+        let mut counts = counts.borrow_mut();
+        let entry = counts.entry(p.instance().0).or_default();
+        entry.0 += op_net;
+        entry.1 += releases;
+    });
+    if releases == 1 {
         RECEIPTS.with(|receipts| {
             receipts
                 .borrow_mut()
@@ -116,7 +92,6 @@ fn checked_call<I: InFrame, O: OutFrame>(
                 .or_default()
                 .push(slot)
         });
-        called.lease = 0;
     }
     called
 }
