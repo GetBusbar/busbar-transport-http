@@ -1583,36 +1583,38 @@ fn detached_unanswered_credentials_are_wiped_on_full_drain_and_abandonment() {
         a.ingest(request, false);
         run(&mut a, SEC);
         assert_eq!(up(&mut a).heads.len(), 1);
-        let probe = Probe::start();
-        let mut handed = Vec::new();
-        loop {
-            let rest = a
-                .detach()
-                .expect("detaches")
-                .expect("unanswered connection");
-            let n = rest.len().min(7);
-            if n == 0 {
-                break;
+        // The test's own copy never grows (its whole capacity up front) and is freed after the
+        // scope: only the door's copies are scanned.
+        let mut handed = Vec::with_capacity(request.len());
+        let report = Probe::run(b"detach-canary", || {
+            loop {
+                let rest = a
+                    .detach()
+                    .expect("detaches")
+                    .expect("unanswered connection");
+                let n = rest.len().min(7);
+                if n == 0 {
+                    break;
+                }
+                let taken = crate::door::take_detached(rest, n);
+                handed.extend_from_slice(&taken);
+                drop(taken);
+                if !finish {
+                    break;
+                }
             }
-            let taken = crate::door::take_detached(rest, n);
-            handed.extend_from_slice(&taken);
-            drop(taken);
-            if !finish {
-                break;
-            }
-        }
-        assert_eq!(
-            handed,
-            if finish {
-                request.as_slice()
-            } else {
-                &request[..7]
-            }
-        );
-        drop(a);
-        probe
-            .finish()
-            .assert_wiped_on_linux(&["detach leftover", "detach taken"]);
+            assert_eq!(
+                handed,
+                if finish {
+                    request.as_slice()
+                } else {
+                    &request[..7]
+                }
+            );
+            drop(a);
+        });
+        drop(handed);
+        report.assert_wiped(&["detach leftover", "detach taken"]);
     }
 }
 
@@ -1636,32 +1638,35 @@ fn switched_read_ahead_and_each_owned_detach_copy_are_wiped() {
     .unwrap();
     run(&mut a, SEC);
 
-    let probe = Probe::start();
-    let mut handed = Vec::new();
-    loop {
-        let rest = a
-            .detach()
-            .expect("switch completed")
-            .expect("switched bytes");
-        let n = rest.len().min(113);
-        if n == 0 {
-            break;
+    // The test's own copies (`payload`, and `handed`, its whole capacity up front so it never
+    // grows) are freed after the scope: only the door's copies are scanned.
+    let mut handed = Vec::with_capacity(payload.len());
+    let report = Probe::run(b"switched-credential-canary", || {
+        loop {
+            let rest = a
+                .detach()
+                .expect("switch completed")
+                .expect("switched bytes");
+            let n = rest.len().min(113);
+            if n == 0 {
+                break;
+            }
+            let taken = crate::door::take_detached(rest, n);
+            handed.extend_from_slice(&taken);
+            drop(taken);
         }
-        let taken = crate::door::take_detached(rest, n);
-        handed.extend_from_slice(&taken);
-        drop(taken);
-    }
-    assert_eq!(
-        handed, payload,
-        "every residual byte reaches the next framer unchanged"
-    );
-    drop(a);
-    let report = probe.finish();
+        assert_eq!(
+            handed, payload,
+            "every residual byte reaches the next framer unchanged"
+        );
+        drop(a);
+    });
+    drop(handed);
     assert!(
         report.allocations_for("detach leftover") >= 2,
         "growth freed an earlier residual allocation"
     );
-    report.assert_wiped_on_linux(&["detach read", "detach leftover", "detach taken"]);
+    report.assert_wiped(&["detach read", "detach leftover", "detach taken"]);
 }
 
 #[test]
@@ -1810,18 +1815,19 @@ fn the_admitted_body_copy_keeps_wiping_custody_until_the_host_takes_it() {
             1024,
         )],
     );
-    let probe = crate::wipe_probe::Probe::start();
-    a.ingest(
-        b"POST / HTTP/1.1\r\nhost: test\r\ncontent-length: 14\r\n\r\nrequest-secret",
-        false,
-    );
-    run_with(&mut a, SEC, &mut BodyOpen);
-    assert!(a
-        .pieces()
-        .iter()
-        .any(|piece| piece.bytes.as_ref() == b"request-secret"));
-    drop(a);
-    probe.finish().assert_wiped_on_linux(&["admitted body"]);
+    crate::wipe_probe::Probe::run(b"request-secret", || {
+        a.ingest(
+            b"POST / HTTP/1.1\r\nhost: test\r\ncontent-length: 14\r\n\r\nrequest-secret",
+            false,
+        );
+        run_with(&mut a, SEC, &mut BodyOpen);
+        assert!(a
+            .pieces()
+            .iter()
+            .any(|piece| piece.bytes.as_ref() == b"request-secret"));
+        drop(a);
+    })
+    .assert_wiped(&["admitted body"]);
 }
 
 #[test]
@@ -2378,18 +2384,25 @@ fn admitted_header_and_target_copies_are_wiped_on_release() {
         .body(())
         .unwrap();
     let (parts, _) = request.into_parts();
-    let probe = crate::wipe_probe::Probe::start();
-    let piece = head_piece(1, &parts);
-    crate::wipe_probe::watch("accepted fields", &piece.bytes);
-    crate::wipe_probe::watch_through(
-        "accepted target",
-        &piece.bytes,
-        &piece.head.as_ref().unwrap().target,
+    // The test's own request (`parts`) is freed after the scope: only the door's copies are
+    // scanned. The fields and the target share one allocation: it is the scope's named block.
+    let report = crate::wipe_probe::Probe::run(b"secret", || {
+        let piece = head_piece(1, &parts);
+        crate::wipe_probe::watch("accepted fields", &piece.bytes);
+        crate::wipe_probe::watch_through(
+            "accepted target",
+            &piece.bytes,
+            &piece.head.as_ref().unwrap().target,
+        );
+        crate::wipe_probe::block_of("accepted target");
+        drop(piece);
+    });
+    assert_eq!(
+        report.block().map(|block| block.nonzero),
+        Some(false),
+        "the shared allocation is freed, wiped"
     );
-    drop(piece);
-    probe
-        .finish()
-        .assert_wiped_on_linux(&["accepted fields", "accepted target"]);
+    report.assert_wiped(&["accepted fields", "accepted target"]);
 }
 
 #[test]
