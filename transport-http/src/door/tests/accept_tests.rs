@@ -2381,7 +2381,11 @@ fn admitted_header_and_target_copies_are_wiped_on_release() {
     let probe = crate::wipe_probe::Probe::start();
     let piece = head_piece(1, &parts);
     crate::wipe_probe::watch("accepted fields", &piece.bytes);
-    crate::wipe_probe::watch("accepted target", &piece.head.as_ref().unwrap().target);
+    crate::wipe_probe::watch_through(
+        "accepted target",
+        &piece.bytes,
+        &piece.head.as_ref().unwrap().target,
+    );
     drop(piece);
     probe
         .finish()
