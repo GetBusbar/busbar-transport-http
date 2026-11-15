@@ -17,12 +17,12 @@ use std::time::Duration;
 pub(crate) use super::hyper_io::{extend_wiped, field_block, held_bytes};
 use super::hyper_io::{HeadWords, HostIo, Owed, Piece};
 use busbar_contract::abi::transport::sensitive_fields::SensitiveFields;
+use busbar_contract::secure::SecureVec;
 use bytes::Bytes;
 use http_body_util::Full;
 use hyper::body::{Body, Incoming};
 use hyper::client::conn::{http1, http2};
 use hyper::rt::{Executor, Sleep};
-use zeroize::Zeroizing;
 
 use crate::{complete_message, request_target, retry_after_secs, EgressHead};
 
@@ -82,15 +82,10 @@ type BoxFut<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 /// One exchange's stage; assembly, connection, response head and body share one deadline.
 enum Stage {
     /// The request message, still arriving, and the attempt's deadline sleep. The raw buffer
-    /// is zeroed when it is dropped (the message refused, or the framing gone), and when it grows
-    /// (`extend_wiped`); a whole message's head span is zeroed and its body handed on in place
+    /// is wiped when it is dropped (the message refused, or the framing gone), and when it grows
+    /// (`SecureVec`); a whole message's head span is consumed (wiped) and its body handed on in place
     /// (`Framing::message`).
-    Writing(
-        Zeroizing<Vec<u8>>,
-        EgressHead,
-        Pin<Box<dyn Sleep>>,
-        SensitiveFields,
-    ),
+    Writing(SecureVec, EgressHead, Pin<Box<dyn Sleep>>, SensitiveFields),
     /// A whole request, waiting for the connection to take it.
     Queued(http::Request<Full<Bytes>>, Pin<Box<dyn Sleep>>),
     /// Sent; waiting for the response head.
@@ -111,16 +106,18 @@ enum Stage {
 
 /// Before `incoming` more bytes are appended to `buf`: when they would not fit, move `buf` ONCE
 /// into an allocation that holds the whole `total`-byte message (or what has arrived, when that
-/// is more), the old allocation wiped as [`extend_wiped`] wipes it. A buffer they fit leaves as it
+/// is more), the old allocation wiped as a [`SecureVec`] wipes it when it drops. A buffer they fit leaves as it
 /// was.
-fn reserve_wiped(buf: &mut Vec<u8>, total: usize, incoming: usize) {
+fn reserve_wiped(buf: &mut SecureVec, total: usize, incoming: usize) {
     let need = buf.len().saturating_add(incoming);
     if need <= buf.capacity() {
         return;
     }
-    let mut grown = Vec::with_capacity(need.max(total));
-    grown.extend_from_slice(buf);
-    zeroize::Zeroize::zeroize(buf);
+    let Ok(mut grown) = SecureVec::with_capacity(need.max(total)) else {
+        return;
+    };
+    grown.extend_from_slice(buf.as_slice());
+    // The old allocation wipes its live bytes as it drops.
     *buf = grown;
 }
 
@@ -134,25 +131,35 @@ pub(crate) const HEAD_MAX_BYTES: usize = 8192 + 4096 * 100;
 /// them.
 pub(crate) const BODY_HOLD: u64 = 32 * 1024;
 
-/// The pieces waiting for the host, and how many piece bytes were ever queued: the difference with
-/// what is still queued is what the host has taken (the sink fill drains the front, a piece
-/// at a time or part of one).
+/// The pieces waiting for the host, how many piece bytes were ever queued, and where each queued
+/// piece ends in that count. The sink fill drains the front, a piece at a time or part of one, so
+/// the front piece's end less what is left of it is what the host has taken.
 #[derive(Default)]
 struct Queue {
     pieces: VecDeque<Piece>,
     pushed: u64,
+    /// `pushed` just after each piece still counted was queued, oldest first: one entry per piece
+    /// in `pieces`, and the leading entries of pieces the host has since taken whole.
+    ends: VecDeque<u64>,
 }
 
 impl Queue {
     fn push(&mut self, p: Piece) {
         self.pushed += p.bytes.len() as u64;
+        self.ends.push_back(self.pushed);
         self.pieces.push_back(p);
     }
 
-    /// The bytes ever queued that the host has taken.
-    fn taken(&self) -> u64 {
-        let queued: u64 = self.pieces.iter().map(|p| p.bytes.len() as u64).sum();
-        self.pushed - queued
+    /// The bytes ever queued that the host has taken: the ends of the pieces it took whole are
+    /// let go, then the front piece's end less what is left of it (all of `pushed` once nothing
+    /// is queued).
+    fn taken(&mut self) -> u64 {
+        let gone = self.ends.len().saturating_sub(self.pieces.len());
+        self.ends.drain(..gone);
+        match (self.ends.front(), self.pieces.front()) {
+            (Some(end), Some(front)) => end.saturating_sub(front.bytes.len() as u64),
+            _ => self.pushed,
+        }
     }
 }
 
@@ -220,12 +227,7 @@ impl Failure {
         if let Some(text) = text.as_str() {
             return Self(Cow::Borrowed(text));
         }
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: a failing op names what it met, once, as it fails"
-        )]
-        let text = std::fmt::format(text);
-        Self(Cow::Owned(text))
+        Self(Cow::Owned(crate::cold::failure_text(text)))
     }
 }
 
@@ -251,6 +253,9 @@ pub struct Framing {
     posture: Posture,
     /// Each stream's exchange, by stream id, in the order the streams began.
     exchanges: Exchanges,
+    /// How many of `exchanges` are `Stage::Refused`, kept as they change: a failed connection asks
+    /// whether any other stream is still owed its failure without walking them.
+    refused: usize,
     out: Queue,
     /// Whether the last drive left an HTTP/2 body unpolled for `BODY_HOLD`: the framing asks to
     /// be called again at once (`Owed::next_deadline`), so the body moves on once the host has
@@ -325,6 +330,7 @@ impl Framing {
             proto,
             posture,
             exchanges: Exchanges::default(),
+            refused: 0,
             out: Queue::default(),
             held: false,
             failed: None,
@@ -378,6 +384,7 @@ impl Framing {
         if matches!(self.exchanges.get(&stream), Some(Stage::Refused)) {
             if end {
                 self.exchanges.shift_remove(&stream);
+                self.refused -= 1;
             }
             return Ok(());
         }
@@ -418,6 +425,7 @@ impl Framing {
                     self.exchanges.shift_remove(&stream);
                 } else {
                     self.exchanges.insert(stream, after);
+                    self.refused += 1;
                 }
                 self.out.push(Piece::failure(stream, &f.0));
                 Ok(())
@@ -442,7 +450,7 @@ impl Framing {
             Some(i) => i,
             None => {
                 let writing = Stage::Writing(
-                    Zeroizing::default(),
+                    SecureVec::new(),
                     EgressHead::default(),
                     self.io.timer().sleep_until_ns(deadline),
                     sensitive.cloned().unwrap_or_default(),
@@ -471,7 +479,7 @@ impl Framing {
             // was read), never doubling past it and wiping, copying and holding twice the body.
             reserve_wiped(buf, head_end.saturating_add(declared), bytes.len());
         }
-        extend_wiped(buf, bytes);
+        buf.extend_from_slice(bytes);
         let raw = complete_message(buf, head, max, HEAD_MAX_BYTES)
             .map_err(|e| Failure::formatted(format_args!("request message: {e}")))?;
         let Some(whole) = raw else { return Ok(()) };
@@ -505,11 +513,11 @@ impl Framing {
             }
 
             None => {
-                let mut bytes = std::mem::take(&mut **buf);
-                zeroize::Zeroize::zeroize(&mut bytes[..whole.head_end]);
+                let mut bytes = std::mem::take(buf);
                 #[cfg(test)]
                 crate::wipe_probe::watch("queued request body", &bytes);
-                held_bytes(Zeroizing::new(bytes)).slice(whole.head_end..)
+                bytes.consume(whole.head_end);
+                held_bytes(bytes)
             }
         };
         let mut req = b
@@ -553,12 +561,7 @@ impl Framing {
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         if let Some(e) = err {
-            // busbar:expect(bp::state_scan, reason = "error: the connection failed; whether a stream is still owed its failure is read once, as it fails")
-            if self
-                .exchanges
-                .values()
-                .any(|s| !matches!(s, Stage::Refused))
-            {
+            if self.exchanges.len() > self.refused {
                 self.failed = Some(e);
                 self.fail_streams();
             }
@@ -581,6 +584,7 @@ impl Framing {
             }
         }
         self.exchanges.clear();
+        self.refused = 0;
     }
 
     /// One round: the handshake, then every stream as far as it goes. A stream's own failure on
@@ -599,10 +603,11 @@ impl Framing {
         };
         // Every stream as far as it goes, in the order they began, and one answered in full let go
         // as it is passed: one pass. A failure that fails the framing stops the round there.
-        let (sender, out, held, conn_err, proto) = (
+        let (sender, out, held, refused, conn_err, proto) = (
             &mut self.sender,
             &mut self.out,
             &mut self.held,
+            &mut self.refused,
             &self.conn_err,
             self.proto,
         );
@@ -622,6 +627,7 @@ impl Framing {
                     return true;
                 }
                 *stage = if matches!(stage, Stage::Writing(..)) {
+                    *refused += 1;
                     Stage::Refused
                 } else {
                     Stage::Done

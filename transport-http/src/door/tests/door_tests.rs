@@ -326,7 +326,9 @@ fn a_field_block_is_cut_only_where_a_continuation_extends_a_value() {
 /// The request target uses the same percent encoding as the 1.5.5 client.
 #[test]
 fn a_target_is_percent_encoded_as_1_5_5_wrote_it() {
-    let enc = |t: &str| String::from_utf8(dest_head::encode_target(t.as_bytes()).unwrap()).unwrap();
+    let enc = |t: &str| {
+        String::from_utf8(dest_head::encode_target(t.as_bytes()).unwrap().into_vec()).unwrap()
+    };
     assert_eq!(
         enc("/v1beta/models/my model:generateContent"),
         "/v1beta/models/my%20model:generateContent"
@@ -334,8 +336,8 @@ fn a_target_is_percent_encoded_as_1_5_5_wrote_it() {
     assert_eq!(enc("/v1/a%20b"), "/v1/a%20b");
     for bad in ["/a\rb", "/a\nb", "/a\0b"] {
         assert_eq!(
-            dest_head::encode_target(bad.as_bytes()),
-            Err(dest_head::REFUSED),
+            dest_head::encode_target(bad.as_bytes()).err(),
+            Some(dest_head::REFUSED),
             "{bad:?}"
         );
     }
@@ -385,7 +387,7 @@ fn the_target_encoder_matches_the_url_parser_1_5_5_used() {
         let url = url::Url::parse(&format!("http://h{absolute}")).unwrap();
         let want = &url[url::Position::BeforePath..url::Position::AfterQuery];
         let got = dest_head::encode_target(t.as_bytes()).unwrap();
-        assert_eq!(String::from_utf8(got).unwrap(), want, "{t:?}");
+        assert_eq!(String::from_utf8(got.into_vec()).unwrap(), want, "{t:?}");
     }
 }
 
@@ -501,7 +503,7 @@ fn every_owned_target_buffer_is_wiped_after_normalization_and_percent_expansion(
         "target-secret".repeat(100)
     );
     let probe = crate::wipe_probe::Probe::start();
-    let encoded = zeroize::Zeroizing::new(dest_head::encode_target(target.as_bytes()).unwrap());
+    let encoded = dest_head::encode_target(target.as_bytes()).unwrap();
     assert!(encoded.windows(3).any(|part| part == b"%20"));
     assert!(!encoded.contains(&b'#'));
     drop(encoded);

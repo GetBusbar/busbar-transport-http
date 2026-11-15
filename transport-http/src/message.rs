@@ -72,7 +72,7 @@ pub(crate) struct Whole {
     pub(crate) head_end: usize,
     /// The head, parsed once when its end arrived (LINT-RULES R27): view it, never parse it again.
     pub(crate) head: raw::HeadAt,
-    pub(crate) decoded: Option<zeroize::Zeroizing<Vec<u8>>>,
+    pub(crate) decoded: Option<busbar_contract::secure::SecureVec>,
 }
 
 /// A message this transport has been handed enough of to send, or `None` for a prefix of one.
