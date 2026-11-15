@@ -1,43 +1,37 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
-//! Malformed metadata and readiness inputs derived from the actual product door.
+//! Malformed metadata and readiness inputs derived from the actual product door: each one a mutant
+//! of the real door (`busbar_plugin_test::Mutant`, SDK-SAFE-TEST-HOST 3.4) or a changed Statement,
+//! offered to the facade's host, which admits through the loader's real admission. Nothing is
+//! forged by hand.
 use super::{bind, cdylib, row};
-use busbar_contract::abi::mechanism::call::{AbiStr, OutHead, Outcome, RawOutcome};
-use busbar_contract::abi::mechanism::door::{Door, DoorParts, KindTailHead, Statement};
 use busbar_contract::abi::mechanism::rendering::{self, RENDERING_MAGIC};
 use busbar_contract::abi::mechanism::KindCode;
-use busbar_contract::abi::transport::{FramePiece, TransportTail};
-use busbar_plugin_loader::dispatch::kinds::{
-    auth::Auth, export::Export, hook::Hook, plane::Plane, secret::Secret, store_v4::StoreV4,
-    transport::Transport,
+use busbar_contract::abi::transport::FramePiece;
+use busbar_plugin_loader::dispatch::{load_dropped, load_linked, Dispatcher, Kind};
+use busbar_plugin_test::{
+    rendering_of, Auth, Export, Hook, Host, Image, LoadError, Mutant, Plane, Refused, Secret,
+    StoreV4 as Store, Transport,
 };
-use busbar_plugin_loader::dispatch::{
-    load_dropped, load_linked, Dispatcher, Kind, LinkedRow, LoadError,
-};
-use std::sync::{
-    atomic::{AtomicPtr, AtomicU64, Ordering},
-    Mutex,
-};
-static SERIAL: Mutex<()> = Mutex::new(());
-static CHANGED: AtomicPtr<Door> = AtomicPtr::new(std::ptr::null_mut());
-static READY_CALLS: AtomicU64 = AtomicU64::new(0);
-extern "C" fn changed_door() -> *const Door {
-    CHANGED.load(Ordering::SeqCst)
+use busbar_transport_http::linked::{door, KEY};
+
+fn host() -> Host {
+    Host::new(busbar_contract::services::test_caller_binding())
 }
-fn actual() -> DoorParts {
-    // SAFETY: the actual product exports a valid immutable static door.
-    let parts = unsafe { Door::read_parts((row().door)()) };
-    DoorParts {
-        size: std::mem::size_of::<Door>() as u32,
-        ..parts
+
+/// The real door's Statement, rendered.
+fn stated() -> Vec<u8> {
+    rendering_of(door).expect("the door states itself")
+}
+
+/// Why `host` refused to load `img`.
+fn refused(host: &Host, img: Image<Transport>) -> LoadError {
+    match host.open(img, "the-instance", b"{}").err() {
+        Some(Refused::Load(e)) => e,
+        other => panic!("not refused at load: {other:?}"),
     }
 }
-fn change(parts: DoorParts) {
-    // SAFETY: only immutable metadata or the narrow failing-ready callback changes; the real
-    // product's complete ABI operation table remains live for the process lifetime.
-    let door = unsafe { Door::__from_parts(parts) };
-    CHANGED.store(Box::into_raw(Box::new(door)), Ordering::SeqCst);
-}
+
 fn assert_rebuild(error: &LoadError) {
     assert!(
         error
@@ -46,217 +40,161 @@ fn assert_rebuild(error: &LoadError) {
         "{error}"
     );
 }
+
 #[test]
 fn red_a_door_at_another_kind_abi_is_refused() {
-    let _guard = SERIAL.lock().unwrap();
-    let real = actual();
-    let host = KindCode::Transport.abi_version();
-    assert_eq!(real.kind_abi, host);
-    let d = Dispatcher::new(
-        Default::default(),
-        busbar_contract::services::test_caller_binding(),
-    );
-    for abi in [host + 1, host.wrapping_sub(1)] {
-        change(DoorParts {
-            kind_abi: abi,
-            ..real
-        });
+    let host_abi = KindCode::Transport.abi_version();
+    let real = rendering::read(&stated()).expect("a readable Statement");
+    assert_eq!(real.kind_abi, host_abi);
+    let h = host();
+    for abi in [host_abi + 1, host_abi.wrapping_sub(1)] {
         let want = LoadError::KindAbi {
             kind: KindCode::Transport,
             door: abi,
-            host,
+            host: host_abi,
         };
-        let e = busbar_plugin_loader::dispatch::load::rendering_of_raw(changed_door).unwrap_err();
+        let e = refused(
+            &h,
+            Image::<Transport>::mutant(Mutant::of(door).kind_abi(abi)),
+        );
         assert_eq!(e, want);
         assert!(e.to_string().contains("rebuild"));
-        let e = LinkedRow::of_raw(changed_door)
-            .and_then(|r| load_linked::<Transport>(&r, bind(&d)).map(|_| ()))
-            .unwrap_err();
-        assert_eq!(e, want);
-        let mut stated = row().statement;
+        let mut changed = stated();
         let at = RENDERING_MAGIC.len() + 8;
-        stated[at..at + 4].copy_from_slice(&abi.to_le_bytes());
-        let e = load_dropped::<Transport>(&cdylib(), &stated, bind(&d))
-            .err()
-            .unwrap();
-        assert_eq!(e, LoadError::ManifestKindAbi { stated: abi, host });
+        changed[at..at + 4].copy_from_slice(&abi.to_le_bytes());
+        let e = refused(&h, Image::<Transport>::cdylib_stated(&cdylib(), &changed));
+        assert_eq!(
+            e,
+            LoadError::ManifestKindAbi {
+                stated: abi,
+                host: host_abi
+            }
+        );
     }
 }
+
 #[test]
 fn red_a_door_built_against_another_kind_layout_is_refused() {
-    let _guard = SERIAL.lock().unwrap();
-    let real = actual();
     let kind = KindCode::Transport;
-    let host = kind.layout_fingerprint();
-    assert_eq!(real.layout, host);
-    let d = Dispatcher::new(
-        Default::default(),
-        busbar_contract::services::test_caller_binding(),
+    let host_layout = kind.layout_fingerprint();
+    let h = host();
+    // The real door states this host's layout: it is admitted, which no other layout is (below).
+    drop(
+        h.open(Image::<Transport>::linked(door), "the-instance", b"{}")
+            .expect("the real door states this host's layout"),
     );
-    for stated in [host ^ 1, 0] {
-        change(DoorParts {
-            layout: stated,
-            ..real
-        });
-        let refused =
-            busbar_plugin_loader::dispatch::load::rendering_of_raw(changed_door).unwrap_err();
+    for stated_layout in [host_layout ^ 1, 0] {
+        let refused_raw = refused(
+            &h,
+            Image::<Transport>::mutant(Mutant::of(door).layout(stated_layout)),
+        );
         let LoadError::KindLayout {
             kind: named,
             stated: said,
             host: read,
             ..
-        } = &refused
+        } = &refused_raw
         else {
-            panic!("{refused:?}")
+            panic!("{refused_raw:?}")
         };
-        assert_eq!((*named, *said, *read), (kind, stated, host));
-        assert_rebuild(&refused);
-        let honest = LinkedRow {
-            statement: row().statement,
-            door: changed_door,
-        };
+        assert_eq!((*named, *said, *read), (kind, stated_layout, host_layout));
+        assert_rebuild(&refused_raw);
+        // The same door offered with the real door's honest Statement is refused alike.
         assert_eq!(
-            load_linked::<Transport>(&honest, bind(&d)).err(),
-            Some(refused.clone())
-        );
-        assert_eq!(
-            LinkedRow::of_raw(changed_door)
-                .and_then(|r| load_linked::<Transport>(&r, bind(&d)).map(|_| ()))
-                .err(),
-            Some(refused)
+            refused(
+                &h,
+                Image::<Transport>::mutant_as(Mutant::of(door).layout(stated_layout), door),
+            ),
+            refused_raw
         );
     }
 }
+
 #[test]
 fn red_a_transport_built_against_another_frame_piece_is_refused() {
-    let _guard = SERIAL.lock().unwrap();
-    let real = actual();
-    let d = Dispatcher::new(
-        Default::default(),
-        busbar_contract::services::test_caller_binding(),
+    let host_size = std::mem::size_of::<FramePiece>() as u32;
+    let stated_size = host_size - 8;
+    let refused_raw = refused(
+        &host(),
+        Image::<Transport>::mutant(Mutant::of(door).frame_piece_size(stated_size)),
     );
-    // SAFETY: the loaded real transport provides a complete static Statement and TransportTail.
-    let st = unsafe { real.statement.read_unaligned() };
-    let tail = unsafe { st.kind_tail.cast::<TransportTail>().read_unaligned() };
-    let host = std::mem::size_of::<FramePiece>() as u32;
-    let stated = host - 8;
-    let tail = Box::leak(Box::new(TransportTail {
-        frame_piece_size: stated,
-        ..tail
-    }));
-    let st = Box::leak(Box::new(Statement {
-        kind_tail: std::ptr::from_ref(tail).cast::<KindTailHead>(),
-        ..st
-    }));
-    change(DoorParts {
-        statement: st,
-        ..real
-    });
-    let refused = busbar_plugin_loader::dispatch::load::rendering_of_raw(changed_door).unwrap_err();
     let LoadError::FramePieceSize {
         stated: said,
         host: read,
         ..
-    } = &refused
+    } = &refused_raw
     else {
-        panic!("{refused:?}")
+        panic!("{refused_raw:?}")
     };
-    assert_eq!((*said, *read), (stated, host));
-    assert_rebuild(&refused);
-    assert_eq!(
-        LinkedRow::of_raw(changed_door)
-            .and_then(|r| load_linked::<Transport>(&r, bind(&d)).map(|_| ()))
-            .err(),
-        Some(refused)
-    );
+    assert_eq!((*said, *read), (stated_size, host_size));
+    assert_rebuild(&refused_raw);
 }
+
 #[test]
 fn red_a_statement_other_than_the_stated_one_is_refused() {
-    let _guard = SERIAL.lock().unwrap();
-    let real = actual();
-    let d = Dispatcher::new(
-        Default::default(),
-        busbar_contract::services::test_caller_binding(),
-    );
-    // SAFETY: the genuine door's complete immutable static statement was validated above.
-    let st = unsafe { real.statement.read_unaligned() };
-    let st = Box::leak(Box::new(Statement {
-        version: AbiStr::of("0.0.0-conformance-restated"),
-        ..st
-    }));
-    change(DoorParts {
-        statement: st,
-        ..real
-    });
-    let lying = busbar_plugin_loader::dispatch::load::rendering_of_raw(changed_door).unwrap();
-    rendering::read(&lying).unwrap();
-    assert_ne!(lying, row().statement);
-    let mismatched = LinkedRow {
-        statement: lying.clone(),
-        door: row().door,
-    };
+    let real = stated();
+    let version = rendering::read(&real)
+        .expect("a readable Statement")
+        .version;
+    assert!(!version.is_empty(), "the door states a version");
+    // A Statement that says the same of another version: one byte of the stated version changed,
+    // wherever it is the version that changes.
+    let lying = real
+        .windows(version.len())
+        .enumerate()
+        .filter(|(_, w)| *w == version.as_bytes())
+        .find_map(|(at, _)| {
+            let mut changed = real.clone();
+            let last = at + version.len() - 1;
+            changed[last] = if changed[last] == b'x' { b'y' } else { b'x' };
+            rendering::read(&changed)
+                .is_ok_and(|r| r.version != version)
+                .then_some(changed)
+        })
+        .expect("the version is in the rendering");
+    assert_ne!(lying, real);
+    let h = host();
     assert_eq!(
-        load_linked::<Transport>(&mismatched, bind(&d)).err(),
-        Some(LoadError::StatementMismatch)
+        refused(&h, Image::<Transport>::cdylib_stated(&cdylib(), &lying)),
+        LoadError::StatementMismatch
     );
     assert_eq!(
-        load_dropped::<Transport>(&cdylib(), &lying, bind(&d)).err(),
-        Some(LoadError::StatementMismatch)
-    );
-    let mismatched = LinkedRow {
-        statement: row().statement,
-        door: changed_door,
-    };
-    assert_eq!(
-        load_linked::<Transport>(&mismatched, bind(&d)).err(),
-        Some(LoadError::StatementMismatch)
+        refused(
+            &h,
+            Image::<Transport>::mutant_as(
+                Mutant::of(door).version("0.0.0-conformance-restated"),
+                door
+            ),
+        ),
+        LoadError::StatementMismatch
     );
 }
-extern "C" fn fail_ready(
-    _: *mut std::ffi::c_void,
-    _: *const std::ffi::c_void,
-    out: *mut std::ffi::c_void,
-) -> RawOutcome {
-    READY_CALLS.fetch_add(1, Ordering::SeqCst);
-    let raw = RawOutcome::of(Outcome::Failed);
-    // SAFETY: READY receives the host's exclusive complete OutHead.
-    unsafe {
-        let head = &mut *out.cast::<OutHead>();
-        head.outcome = raw;
-        head.error = AbiStr::of("conformance: discovery refused");
-    }
-    raw
-}
+
 #[test]
 fn red_a_failing_ready_refuses_the_boot() {
-    let _guard = SERIAL.lock().unwrap();
-    READY_CALLS.store(0, Ordering::SeqCst);
-    change(DoorParts {
-        ready: Some(fail_ready),
-        ..actual()
-    });
-    let d = Dispatcher::new(
-        Default::default(),
-        busbar_contract::services::test_caller_binding(),
-    );
-    let r = LinkedRow::of_raw(changed_door).unwrap();
-    let p = load_linked::<Transport>(&r, bind(&d)).unwrap();
-    assert!(p.has_ready());
-    super::open(&p);
-    let before = p.test_invocations().0 - p.test_invocations().1;
-    assert_eq!(
-        p.ready(&d, std::time::Duration::from_secs(30)).unwrap_err(),
-        format!(
-            "plugin '{}' ready failed: conformance: discovery refused",
-            p.name()
+    let before = Mutant::failed_readies();
+    let answer = host()
+        .open(
+            Image::<Transport>::mutant(
+                Mutant::of(door).failing_ready("conformance: discovery refused"),
+            ),
+            "the-instance",
+            b"{}",
         )
-    );
+        .err();
     assert_eq!(
-        (p.test_invocations().0 - p.test_invocations().1) - before,
-        1
+        answer,
+        Some(Refused::Ready(format!(
+            "plugin '{KEY}' ready failed: conformance: discovery refused"
+        )))
     );
-    assert_eq!(READY_CALLS.load(Ordering::SeqCst), 1);
+    assert_eq!(Mutant::failed_readies() - before, 1, "one READY crossing");
 }
+
+/// The door, asked for as kind `K`, is refused as the transport it states, linked and dropped in.
+/// Kept on the loader's own rows: the facade's `Image::linked` takes the kind-checked row
+/// (`LinkedRow::of_kind`), which refuses `WrongKind` before admission is asked, where this case
+/// asserts admission's `ManifestKind` (boundary ask, handoff p-ws).
 fn wrong_kind<K: Kind>(want: KindCode) {
     let d = Dispatcher::new(
         Default::default(),
@@ -277,6 +215,7 @@ fn wrong_kind<K: Kind>(want: KindCode) {
         })
     );
 }
+
 #[test]
 fn red_a_door_asked_for_as_another_kind_is_refused() {
     wrong_kind::<Auth>(KindCode::Auth);
@@ -284,12 +223,12 @@ fn red_a_door_asked_for_as_another_kind_is_refused() {
     wrong_kind::<Hook>(KindCode::Hook);
     wrong_kind::<Plane>(KindCode::Plane);
     wrong_kind::<Secret>(KindCode::Secret);
-    wrong_kind::<StoreV4>(KindCode::Store);
+    wrong_kind::<Store>(KindCode::Store);
 }
+
 #[test]
 fn the_declared_needs_are_the_statements() {
-    let r = row();
-    let read = rendering::read(&r.statement).unwrap();
+    let read = rendering::read(&stated()).unwrap();
     assert!(read.needs.is_empty());
     let declares: serde_json::Value =
         serde_json::from_str(include_str!("../../../transport-http/declares.json")).unwrap();
@@ -300,8 +239,7 @@ fn the_declared_needs_are_the_statements() {
 
 #[test]
 fn no_outbound_auth_family_is_driven() {
-    let r = row();
-    let read = rendering::read(&r.statement).unwrap();
+    let read = rendering::read(&stated()).unwrap();
     assert_eq!(read.kind, KindCode::Transport as u32);
     let inputs: serde_json::Value =
         serde_json::from_str(include_str!("../conformance.json")).unwrap();

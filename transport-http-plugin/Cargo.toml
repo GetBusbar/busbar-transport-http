@@ -20,10 +20,16 @@ busbar-contract = { workspace = true }
 [dev-dependencies]
 busbar-contract = { workspace = true, features = ["test-seal"] }
 serde_json = { workspace = true }
-busbar-plugin-loader = { workspace = true, features = ["test-support"] }
-# The plugin test facade (SDK-SAFE-TEST-HOST): R131's scan (`tests/abi_scan.rs`). Dev-only, never shipped.
+# The plugin test facade (SDK-SAFE-TEST-HOST): the safe host every case opens both images through
+# (core's real admission and dispatcher, no unsafe), its Mutant rows, and R131's scan
+# (`tests/abi_scan.rs`). Dev-only, never shipped.
 busbar-plugin-test = { workspace = true }
-# door_both_ways.rs: a real hyper server on the far side of the framer, the cdylib opened through the loader.
+# Core's loader, reached directly only by the two wrong-kind cases (`conformance.rs`,
+# `support/negative.rs`): they assert admission's `ManifestKind` for the linked row, which the
+# facade's kind-checked `Image::linked` answers `WrongKind` before admission (core ask, as
+# transport-ws). Every other case runs on the facade.
+busbar-plugin-loader = { workspace = true, features = ["test-support"] }
+# door_both_ways.rs: a real hyper server on the far side of the framer, both images opened through the facade.
 hyper = { workspace = true }
 hyper-util = { workspace = true }
 http-body-util = { workspace = true }
@@ -34,4 +40,4 @@ tokio = { workspace = true, features = ["net", "rt-multi-thread", "sync", "io-ut
 workspace = true
 
 [package.metadata.busbar.test-artifacts]
-cdylib = ["BUSBAR_TEST_HTTP_CDYLIB"]
+cdylib = ["BUSBAR_PLUGIN_CDYLIB"]

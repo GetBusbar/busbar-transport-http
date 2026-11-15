@@ -336,6 +336,7 @@ name = "busbar-transport-http"
 version = "1.6.0"
 dependencies = [
  "busbar-contract",
+ "busbar-plugin-test",
  "bytes",
  "criterion",
  "foldhash",
