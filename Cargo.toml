@@ -24,6 +24,11 @@ members = [
     "transport-http-plugin",
 ]
 
+# Member features that only a test build may enable (ci/plugin-checks check 4): none. The test-only
+# busbar edges are dev-dependencies (busbar-plugin-test, busbar-contract/test-seal).
+[workspace.metadata.busbar]
+test-only-features = []
+
 [workspace.package]
 edition = "2021"
 rust-version = "1.98"
