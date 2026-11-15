@@ -20,6 +20,28 @@ use busbar_contract::abi::transport::route::{field_holds, path_matches, LineEntr
 /// copied line by line.
 pub use busbar_contract::abi::transport::guest_policy::GuestLine as Line;
 
+/// A kept guest list, in match order: read as a slice of [`Line`]s.
+#[derive(Debug, Default)]
+pub struct Lines(pub Vec<Line>);
+
+impl std::ops::Deref for Lines {
+    type Target = [Line];
+    fn deref(&self) -> &[Line] {
+        &self.0
+    }
+}
+
+/// A kept list's distinct peer-point auths, in list order: read as a slice.
+#[derive(Debug, Default)]
+pub struct Peers(pub Vec<AuthRef>);
+
+impl std::ops::Deref for Peers {
+    type Target = [AuthRef];
+    fn deref(&self) -> &[AuthRef] {
+        &self.0
+    }
+}
+
 /// The line the host lent, copied out; `None` when its route's path or a predicate name is not
 /// UTF-8 (`Lent::<LineEntry>::route_view`). Each text is copied into the line's own field.
 #[must_use]
@@ -51,11 +73,11 @@ pub fn line_of(l: Lent<'_, LineEntry>) -> Option<Line> {
 /// The lent list, copied out whole ([`line_of`] each, into the kept list's own storage); `None`
 /// when any line's route is not text.
 #[must_use]
-pub fn copied<'a>(lent: impl Iterator<Item = Lent<'a, LineEntry>>) -> Option<Arc<Vec<Line>>> {
-    let mut kept = Arc::new(Vec::with_capacity(lent.size_hint().0));
+pub fn copied<'a>(lent: impl Iterator<Item = Lent<'a, LineEntry>>) -> Option<Arc<Lines>> {
+    let mut kept = Arc::new(Lines(Vec::with_capacity(lent.size_hint().0)));
     let lines = Arc::get_mut(&mut kept)?;
     for l in lent {
-        lines.push(line_of(l)?);
+        lines.0.push(line_of(l)?);
     }
     Some(kept)
 }
@@ -98,10 +120,10 @@ fn path_view(line: &Line) -> RouteView<'_> {
 /// The distinct auth handles `lines` call at the peer point, in list order: what an accepted
 /// connection checks once before any stream, read off the list when it is kept ([`Lists`]).
 #[must_use]
-pub fn peers_of(lines: &[Line]) -> Arc<Vec<AuthRef>> {
-    let mut kept = Arc::new(Vec::new());
+pub fn peers_of(lines: &[Line]) -> Arc<Peers> {
+    let mut kept = Arc::new(Peers::default());
     if let Some(peers) = Arc::get_mut(&mut kept) {
-        peers.extend(
+        peers.0.extend(
             lines
                 .iter()
                 .enumerate()
@@ -118,7 +140,7 @@ pub fn peers_of(lines: &[Line]) -> Arc<Vec<AuthRef>> {
 }
 
 /// A kept guest list and its peer auths ([`peers_of`]).
-pub type Listed = (Arc<Vec<Line>>, Arc<Vec<AuthRef>>);
+pub type Listed = (Arc<Lines>, Arc<Peers>);
 
 /// How many listeners' guest lists an instance keeps copied.
 const LISTS_KEPT: usize = 16;
@@ -138,11 +160,11 @@ impl Lists {
         &self,
         key: usize,
         same: impl Fn(&[Line]) -> bool,
-        copy: impl FnOnce() -> Option<Arc<Vec<Line>>>,
+        copy: impl FnOnce() -> Option<Arc<Lines>>,
     ) -> Option<Listed> {
         let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some((l, p)) = kept.get(&key) {
-            if same(l.as_slice()) {
+            if same(&l[..]) {
                 return Some((Arc::clone(l), Arc::clone(p)));
             }
         }
