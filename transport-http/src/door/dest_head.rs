@@ -4,10 +4,12 @@
 //! The request target as the URL parser serialises it: a space in a model name goes out as `%20`,
 //! never refused.
 
+use busbar_contract::secure::SecureVec;
+
 /// Why a target cannot be written.
 pub const REFUSED: &str = "a request target holds CR, LF or NUL";
 
-fn hex(out: &mut Vec<u8>, b: u8) {
+fn hex(out: &mut SecureVec, b: u8) {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     out.extend_from_slice(&[b'%', HEX[usize::from(b >> 4)], HEX[usize::from(b & 15)]]);
 }
@@ -33,7 +35,7 @@ fn is_dot_dot(seg: &[u8]) -> bool {
 
 /// `target` as written on the request line.  # Errors  [`REFUSED`]: the target holds CR, LF or
 /// NUL.
-pub fn encode_target(target: &[u8]) -> Result<Vec<u8>, &'static str> {
+pub fn encode_target(target: &[u8]) -> Result<SecureVec, &'static str> {
     if target.iter().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
         return Err(REFUSED);
     }
@@ -46,9 +48,9 @@ pub fn encode_target(target: &[u8]) -> Result<Vec<u8>, &'static str> {
         .iter()
         .rposition(|b| *b > 0x20)
         .map_or(start, |at| at + 1);
-    let mut filtered = zeroize::Zeroizing::new(Vec::with_capacity(end - start));
+    let mut filtered = SecureVec::with_capacity(end - start).unwrap_or_default();
     for &b in target[start..end].iter().filter(|b| **b != b'\t') {
-        busbar_contract::secure::append(&mut filtered, &[b]);
+        filtered.extend_from_slice(&[b]);
     }
     let target = filtered;
     #[cfg(test)]
@@ -62,12 +64,12 @@ pub fn encode_target(target: &[u8]) -> Result<Vec<u8>, &'static str> {
         None => (target, None),
     };
 
-    let mut absolute = zeroize::Zeroizing::new(Vec::with_capacity(path.len().saturating_add(1)));
+    let mut absolute = SecureVec::with_capacity(path.len().saturating_add(1)).unwrap_or_default();
     if path.first().is_none_or(|b| *b != b'/' && *b != b'\\') {
-        busbar_contract::secure::append(&mut absolute, b"/");
+        absolute.extend_from_slice(b"/");
     }
     for &b in path {
-        busbar_contract::secure::append(&mut absolute, &[if b == b'\\' { b'/' } else { b }]);
+        absolute.extend_from_slice(&[if b == b'\\' { b'/' } else { b }]);
     }
     let path = absolute;
     #[cfg(test)]
@@ -80,49 +82,48 @@ pub fn encode_target(target: &[u8]) -> Result<Vec<u8>, &'static str> {
         .filter(|b| **b == b'/')
         .count()
         .saturating_sub(1);
-    let mut out = zeroize::Zeroizing::new(Vec::with_capacity(
-        target.len().saturating_mul(3).saturating_add(1),
-    ));
+    let mut out = SecureVec::with_capacity(target.len().saturating_mul(3).saturating_add(1))
+        .unwrap_or_default();
     for (i, seg) in path.split(|b| *b == b'/').skip(1).enumerate() {
         if is_dot_dot(seg) {
             let back = out.iter().rposition(|b| *b == b'/').unwrap_or(0);
             out.truncate(back);
             if i == last {
-                out.push(b'/');
+                out.extend_from_slice(b"/");
             }
         } else if is_dot(seg) {
             if i == last {
-                out.push(b'/');
+                out.extend_from_slice(b"/");
             }
         } else {
-            out.push(b'/');
+            out.extend_from_slice(b"/");
             for &b in seg {
                 #[cfg(test)]
                 crate::wipe_probe::watch("target encoded", &out);
                 if in_path_set(b) {
                     hex(&mut out, b);
                 } else {
-                    out.push(b);
+                    out.extend_from_slice(&[b]);
                 }
             }
         }
     }
     if out.is_empty() {
-        out.push(b'/');
+        out.extend_from_slice(b"/");
     }
     if let Some(query) = query {
-        busbar_contract::secure::append(&mut out, b"?");
+        out.extend_from_slice(b"?");
         for &b in query {
             #[cfg(test)]
             crate::wipe_probe::watch("target encoded", &out);
             if in_query_set(b) {
                 hex(&mut out, b);
             } else {
-                busbar_contract::secure::append(&mut out, &[b]);
+                out.extend_from_slice(&[b]);
             }
         }
     }
     #[cfg(test)]
     crate::wipe_probe::watch("target encoded", &out);
-    Ok(std::mem::take(&mut *out))
+    Ok(out)
 }

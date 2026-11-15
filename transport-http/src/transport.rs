@@ -4,7 +4,7 @@
 //! The framer entry's own message rendering: an outbound envelope rendered as the one HTTP/1.1
 //! request message the door's `encode` answers, the bytes the egress cross-check reads.
 
-use zeroize::Zeroizing;
+use busbar_contract::secure::SecureVec;
 
 /// An RFC 9110 `token`: one or more `tchar`. A field name is one; anything else (a `:`, a space,
 /// a control byte, a non-ASCII byte) is not a name this wire can carry back out unchanged.
@@ -47,7 +47,7 @@ pub(crate) fn is_field_value(value: &[u8]) -> bool {
 pub(crate) fn render_head<'f, I>(
     fields: impl Fn() -> I,
     body_len: usize,
-) -> Result<Zeroizing<Vec<u8>>, busbar_contract::transport::wire::Encode>
+) -> Result<SecureVec, busbar_contract::transport::wire::Encode>
 where
     I: Iterator<Item = (&'f str, &'f [u8])>,
 {
@@ -76,21 +76,21 @@ where
         size += name.len() + value.len() + 4;
     }
 
-    let mut out = Zeroizing::new(Vec::with_capacity(size));
-    busbar_contract::secure::append(&mut out, method);
-    busbar_contract::secure::append(&mut out, b" ");
-    busbar_contract::secure::append(&mut out, path);
-    busbar_contract::secure::append(&mut out, b" HTTP/1.1\r\n");
+    let mut out = SecureVec::with_capacity(size).unwrap_or_default();
+    out.extend_from_slice(method);
+    out.extend_from_slice(b" ");
+    out.extend_from_slice(path);
+    out.extend_from_slice(b" HTTP/1.1\r\n");
     for (name, value) in fields() {
         if name.eq_ignore_ascii_case("method") || name.eq_ignore_ascii_case("path") {
             continue;
         }
-        busbar_contract::secure::append(&mut out, name.as_bytes());
-        busbar_contract::secure::append(&mut out, b": ");
-        busbar_contract::secure::append(&mut out, value);
-        busbar_contract::secure::append(&mut out, b"\r\n");
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(b": ");
+        out.extend_from_slice(value);
+        out.extend_from_slice(b"\r\n");
     }
-    busbar_contract::secure::append(&mut out, b"\r\n");
+    out.extend_from_slice(b"\r\n");
 
     let framed = crate::raw::Head::parse(&out)
         .ok()

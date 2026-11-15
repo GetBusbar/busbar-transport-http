@@ -21,13 +21,14 @@ use busbar_contract::abi::host::service::{
 use busbar_contract::abi::mechanism::ticket::Ticket;
 use busbar_contract::abi::sdk::services::{HeadViewArgs, Pend, Place, RefusalCopy, ServiceError};
 use busbar_contract::abi::sdk::transport::policy::Loans;
+use busbar_contract::abi::sdk::wipe::wipe_bytes;
 use busbar_contract::abi::transport::fields;
 use busbar_contract::abi::transport::guest_policy::Policy;
+use busbar_contract::secure::SecureVec;
 use bytes::Bytes;
 use foldhash::{HashMap, HashSet};
 use hyper::body::{Body, Frame, Incoming, SizeHint};
 use hyper_util::server::conn::auto;
-use zeroize::Zeroize;
 
 use super::engine::{extend_wiped, Failure, Tasks, HEAD_MAX_BYTES};
 use super::guest::{self, Line, Matched};
@@ -633,7 +634,7 @@ impl Accepted {
     /// Let the bytes kept for a hand-over as sent go, zeroised.
     fn let_raw_go(&mut self) {
         if let Some(mut raw) = self.raw.take() {
-            raw.zeroize();
+            wipe_bytes(&mut raw);
         }
     }
 
@@ -643,8 +644,8 @@ impl Accepted {
         if let Some(left) = self.leftover.as_mut() {
             left.resize(left.capacity(), 0);
             let (x, y) = left.as_mut_slices();
-            x.zeroize();
-            y.zeroize();
+            x.fill(0);
+            y.fill(0);
         }
     }
 
@@ -694,13 +695,13 @@ impl Accepted {
             self.ended_by = Some("the HTTP preface disagrees with the negotiated protocol".into());
             self.conn = None;
             self.ended = true;
-            self.lead.zeroize();
+            wipe_bytes(&mut self.lead);
             self.let_raw_go();
             return false;
         }
         self.h2 = spoken == b"h2";
         self.spoken = Some(position);
-        self.lead.zeroize();
+        wipe_bytes(&mut self.lead);
         self.lead = Vec::new();
         true
     }
@@ -949,18 +950,7 @@ impl Accepted {
             return Ok(());
         }
         let status = final_status(status, false).map_or(500, |s| s.as_u16());
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "error: the host refusing a stream answers its refusal body, copied once into the answer"
-        )]
-        let framed = frame_refusal(
-            a,
-            RefusalCopy {
-                status: u32::from(status),
-                fields: Vec::new(),
-                body: bytes.to_vec(),
-            },
-        );
+        let framed = frame_refusal(a, u32::from(status), &[], Bytes::copy_from_slice(bytes));
         if !framed {
             return Err(Failure::formatted(format_args!(
                 "refuse: {status} is no answer"
@@ -1090,7 +1080,7 @@ impl Accepted {
             };
 
             if let Some(mut raw) = self.raw.take() {
-                raw.zeroize();
+                wipe_bytes(&mut raw);
             }
             let switched = code.as_u16() == SWITCHING_PROTOCOLS && a.upgrade.is_some();
             a.switched = switched;
@@ -1353,16 +1343,16 @@ impl Accepted {
             .switched
             .is_some();
         if self.leftover.is_none() && !switched {
-            if let Some(raw) = self.raw.take() {
-                let mut raw = zeroize::Zeroizing::new(raw);
+            if let Some(mut raw) = self.raw.take() {
                 #[cfg(test)]
                 crate::wipe_probe::watch("detach leftover", &raw);
                 if raw.starts_with(H2_PREFACE) {
+                    wipe_bytes(&mut raw);
                     return Ok(None);
                 }
 
                 self.conn = None;
-                self.leftover = Some(std::mem::take(&mut *raw).into());
+                self.leftover = Some(raw.into());
                 self.ended = true;
             }
         }
@@ -1408,24 +1398,24 @@ impl Accepted {
             let mut upgraded = upgraded
                 .map_err(|e| Failure::formatted(format_args!("detach: the switch failed: {e}")))?;
 
-            let mut rest = zeroize::Zeroizing::new(Vec::new());
+            let mut rest = SecureVec::new();
             let waker = Waker::noop();
             let mut cx = Context::from_waker(waker);
-            let mut buf = zeroize::Zeroizing::new(vec![0_u8; 16 * 1024]);
+            let mut buf = SecureVec::zeroed(16 * 1024);
             #[cfg(test)]
             crate::wipe_probe::watch("detach read", &buf);
             loop {
-                let mut rb = hyper::rt::ReadBuf::new(&mut buf);
+                let mut rb = hyper::rt::ReadBuf::new(&mut buf[..]);
                 match hyper::rt::Read::poll_read(Pin::new(&mut upgraded), &mut cx, rb.unfilled()) {
                     Poll::Ready(Ok(())) if !rb.filled().is_empty() => {
-                        extend_wiped(&mut rest, rb.filled());
+                        rest.extend_from_slice(rb.filled());
                         #[cfg(test)]
                         crate::wipe_probe::watch("detach leftover", &rest);
                     }
                     _ => break,
                 }
             }
-            self.leftover = Some(std::mem::take(&mut *rest).into());
+            self.leftover = Some(rest.into_vec().into());
             self.ended = true;
         }
         Ok(self.leftover.as_mut())
@@ -1712,11 +1702,11 @@ fn strip(
 
 /// Frame the kernel's refusal on `a`'s stream, verbatim: its status, its fields in order, its
 /// body at its stated size.
-fn frame_refusal(a: &mut Answer, r: RefusalCopy) -> bool {
+fn frame_refusal(a: &mut Answer, status: u32, fields: &[(String, Vec<u8>)], body: Bytes) -> bool {
     let Some(respond) = a.respond.take() else {
         return false;
     };
-    let Some(status) = u16::try_from(r.status)
+    let Some(status) = u16::try_from(status)
         .ok()
         .filter(|status| (200..=599).contains(status))
         .and_then(|status| http::StatusCode::from_u16(status).ok())
@@ -1724,21 +1714,19 @@ fn frame_refusal(a: &mut Answer, r: RefusalCopy) -> bool {
         return false;
     };
     let mut b = http::Response::builder().status(status);
-    for (name, value) in &r.fields {
+    for (name, value) in fields {
         b = b.header(name.as_str(), value.as_slice());
     }
-    let len = r.body.len() as u64;
-    let q = Arc::new(Mutex::new(ReplyQ {
+    let len = body.len() as u64;
+    let mut reply = ReplyQ {
         ended: true,
-        queued: r.body.len(),
-        chunks: if r.body.is_empty() {
-            VecDeque::new()
-        } else {
-            // busbar:expect(bp::into_alloc, reason = "error: a refused request's answer is the refusal's body, queued once as it is framed")
-            VecDeque::from([Bytes::from(r.body)])
-        },
+        queued: body.len(),
         ..ReplyQ::default()
-    }));
+    };
+    if !body.is_empty() {
+        reply.chunks.push_back(body);
+    }
+    let q = Arc::new(Mutex::new(reply));
     let Ok(resp) = b.body(Reply(q.clone(), Some(len))) else {
         return false;
     };
@@ -2178,7 +2166,8 @@ impl Accepted {
         });
         let answered = k.refuse(seq, unit, cause, line, id, &view);
         drop(fields);
-        let framed = answered.is_ok_and(|r| frame_refusal(a, r));
+        let framed =
+            answered.is_ok_and(|r| frame_refusal(a, r.status, &r.fields, Bytes::from(r.body)));
         if !framed {
             return fail(a, did);
         }
@@ -2239,7 +2228,7 @@ const fn auth_key(auth: AuthRef) -> (u64, u64) {
 /// Let a held body go: zeroised, and its allocation freed, not kept for a record that may outlive
 /// it.
 fn let_held_go(held: &mut Vec<u8>) {
-    held.zeroize();
+    wipe_bytes(held);
     *held = Vec::new();
 }
 
@@ -2308,7 +2297,7 @@ fn go_up(id: u64, a: &mut Answer, out: &mut VecDeque<Piece>) {
         crate::wipe_probe::watch("admitted body", &body);
         out.push_back(Piece::data(
             id,
-            super::engine::held_bytes(zeroize::Zeroizing::new(body)),
+            super::engine::held_bytes(SecureVec::from(body)),
         ));
         let_held_go(&mut a.held);
     }
@@ -2330,22 +2319,22 @@ fn head_piece(stream: u64, parts: &http::request::Parts) -> Piece {
         busbar_contract::abi::host::service::SCHEME_UNDECLARED,
     )
     .authority;
-    let mut block = zeroize::Zeroizing::new(Vec::new());
+    let mut block = SecureVec::new();
     for (name, value) in &parts.headers {
-        extend_wiped(&mut block, name.as_str().as_bytes());
-        extend_wiped(&mut block, fields::SEPARATOR);
-        extend_wiped(&mut block, value.as_bytes());
-        extend_wiped(&mut block, fields::LINE_END);
+        block.extend_from_slice(name.as_str().as_bytes());
+        block.extend_from_slice(fields::SEPARATOR);
+        block.extend_from_slice(value.as_bytes());
+        block.extend_from_slice(fields::LINE_END);
     }
     let fields_end = block.len();
     match parts.uri.path_and_query() {
-        Some(p) => extend_wiped(&mut block, p.as_str().as_bytes()),
+        Some(p) => block.extend_from_slice(p.as_str().as_bytes()),
         None => {
             let _ = write!(Wiped(&mut block), "{}", parts.uri);
         }
     }
     let target_end = block.len();
-    extend_wiped(&mut block, authority.as_bytes());
+    block.extend_from_slice(authority.as_bytes());
     let held = super::engine::held_bytes(block);
     Piece {
         head: Some(HeadWords {
@@ -2358,12 +2347,12 @@ fn head_piece(stream: u64, parts: &http::request::Parts) -> Piece {
     }
 }
 
-/// Text written onto the end of a wiped buffer ([`extend_wiped`]).
-struct Wiped<'a>(&'a mut Vec<u8>);
+/// Text written onto the end of a wiping buffer ([`SecureVec`]).
+struct Wiped<'a>(&'a mut SecureVec);
 
 impl std::fmt::Write for Wiped<'_> {
     fn write_str(&mut self, s: &str) -> std::fmt::Result {
-        extend_wiped(self.0, s.as_bytes());
+        self.0.extend_from_slice(s.as_bytes());
         Ok(())
     }
 }

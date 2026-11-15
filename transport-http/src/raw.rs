@@ -269,9 +269,9 @@ impl HeadAt {
 #[derive(Default)]
 pub(crate) struct ChunkedDecoder {
     state: ChunkState,
-    line: zeroize::Zeroizing<Vec<u8>>,
+    line: busbar_contract::secure::SecureVec,
     want: usize,
-    body: zeroize::Zeroizing<Vec<u8>>,
+    body: busbar_contract::secure::SecureVec,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -329,7 +329,7 @@ impl ChunkedDecoder {
                 ChunkState::Done => return Ok(at),
                 ChunkState::Data => {
                     let n = self.want.min(rest.len());
-                    crate::door::engine::extend_wiped(&mut self.body, &rest[..n]);
+                    self.body.extend_from_slice(&rest[..n]);
                     #[cfg(test)]
                     crate::wipe_probe::watch("chunk decoded", &self.body);
                     self.want -= n;
@@ -357,7 +357,7 @@ impl ChunkedDecoder {
                 ChunkState::Size | ChunkState::Trailers => {
                     let end = memchr::memchr(b'\n', rest);
                     let part = &rest[..end.unwrap_or(rest.len())];
-                    crate::door::engine::extend_wiped(&mut self.line, part);
+                    self.line.extend_from_slice(part);
                     #[cfg(test)]
                     crate::wipe_probe::watch("chunk line", &self.line);
                     let Some(end) = end else {
@@ -375,7 +375,7 @@ impl ChunkedDecoder {
     /// anywhere else makes it malformed (RFC 9112 7.1), never a byte spliced out.
     fn end_line(&mut self) -> Result<(), ChunkedMalformed> {
         if self.line.last() == Some(&b'\r') {
-            self.line.pop();
+            self.line.truncate(self.line.len() - 1);
         }
         if self.line.contains(&b'\r') {
             return Err(ChunkedMalformed);
@@ -393,7 +393,7 @@ impl ChunkedDecoder {
             _ if line.contains(&b':') => ChunkState::Trailers,
             _ => return Err(ChunkedMalformed),
         };
-        zeroize::Zeroize::zeroize(&mut *self.line);
+        self.line.clear();
         Ok(())
     }
 
@@ -411,7 +411,7 @@ impl ChunkedDecoder {
 
     /// The decoded body.
     #[must_use]
-    pub(crate) fn take(self) -> zeroize::Zeroizing<Vec<u8>> {
+    pub(crate) fn take(self) -> busbar_contract::secure::SecureVec {
         self.body
     }
 }

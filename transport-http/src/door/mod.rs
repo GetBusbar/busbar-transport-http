@@ -1244,7 +1244,7 @@ fn hand_detached(rest: &mut std::collections::VecDeque<u8>, n: usize, mut into: 
         into(&back[..n - first]);
     }
     for byte in rest.range_mut(..n) {
-        zeroize::Zeroize::zeroize(byte);
+        *byte = 0;
     }
     rest.drain(..n);
 }
@@ -1254,8 +1254,9 @@ fn hand_detached(rest: &mut std::collections::VecDeque<u8>, n: usize, mut into: 
 fn take_detached(
     rest: &mut std::collections::VecDeque<u8>,
     n: usize,
-) -> zeroize::Zeroizing<Vec<u8>> {
-    let mut taken = zeroize::Zeroizing::new(Vec::with_capacity(n));
+) -> busbar_contract::secure::SecureVec {
+    let mut taken =
+        busbar_contract::secure::SecureVec::with_capacity(n).expect("room for the taken bytes");
     hand_detached(rest, n, |bytes| taken.extend_from_slice(bytes));
     crate::wipe_probe::watch("detach taken", &taken);
     taken
@@ -1322,7 +1323,6 @@ impl SafeSlot for Encode {
         let Ok(target) = target else {
             return failed(&mut o, ENCODE_REFUSED);
         };
-        let target = target.map(zeroize::Zeroizing::new);
         if fields
             .iter()
             .any(|f| f.field(|x| &x.name).as_str().is_err())
