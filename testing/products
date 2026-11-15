@@ -1,3 +1,0 @@
-# Sibling plugins these tests load; CI builds each at the pinned commit. Re-pin with the fleet.
-busbar-store-sqlite a87fc3b32c1e2b33e7fec6b9c75d96efaf569ae5 busbar-store-sqlite-plugin
-busbar-auth-oidc 44ce6add21b0796077284cd7ab1417bdfe728b82 busbar-auth-oidc-plugin

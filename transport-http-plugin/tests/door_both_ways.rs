@@ -4794,6 +4794,20 @@ impl AcceptHost {
         (result, retained, more)
     }
 
+    /// `ingest` of no bytes with the far side's end (`end = 1`).
+    fn ingest_end(&mut self) -> Outcome {
+        let mut i: IngestIn = z();
+        i.head.ticket = self.ticket;
+        i.framing = self.framing;
+        i.end = 1;
+        i.sink = self.sink();
+        let mut o: FramerOut = z();
+        // SAFETY: this fixture lends the matching concrete ABI frames and owns their nested buffers
+        // and the door instance for this synchronous call; the selected slot and index agree.
+        let result = unsafe { call(self.ops.ingest, self.inst, &mut i, &mut o, slot::INGEST) };
+        self.take(result, &o)
+    }
+
     fn drain_retained(&mut self, mut answer: (Outcome, Option<u64>, bool)) -> u64 {
         for _ in 0..256 {
             assert_eq!(answer.0, Outcome::Ready);
@@ -4877,6 +4891,57 @@ fn pending_input_reports_pressure_and_resumes(label: &str, ops: &'static Ops) {
         "auth resumes the original completion handle"
     );
     h.close();
+}
+
+/// The far side ends while auth still holds the head: the end is kept, not acted on, and the
+/// parked request's body is delivered whole and once when the original completion resumes.
+fn eof_while_auth_pends_keeps_the_parked_body_whole(label: &str, ops: &'static Ops) {
+    let mut h = AcceptHost::open_with(
+        ops,
+        vec![line(3, POINT_HEAD, METHOD_POST, "/v1/messages", 0)],
+        Script {
+            pend: 1,
+            ..Script::default()
+        },
+    );
+    let wire = b"POST /v1/messages HTTP/1.1\r\nhost: busbar.test\r\ncontent-length: 5\r\n\r\nwhole";
+    let first = h.ingest_retained(wire, 0);
+    assert_eq!(first.0, Outcome::Pending, "{label}");
+    let pending = h.ticket;
+    h.ticket.slot += 1;
+    let ended = h.ingest_end();
+    assert_ne!(
+        ended,
+        Outcome::Failed,
+        "{label}: EOF must not fail a parked ingest"
+    );
+    assert_eq!(h.heads_up(), 0, "{label}: auth still prevents publication");
+    h.ticket = pending;
+    let resumed = h.ingest_retained(&[], FLAG_RESUME);
+    h.drain_retained(resumed);
+    assert_eq!(h.heads_up(), 1, "{label}");
+    let actual: Vec<u8> = h
+        .got
+        .iter()
+        .filter(|g| g.2 & PIECE_FIELDS == 0)
+        .flat_map(|g| g.1.iter().copied())
+        .collect();
+    assert_eq!(
+        actual, b"whole",
+        "{label}: the body is whole and delivered once"
+    );
+    let seqs = h.seqs();
+    assert_eq!(seqs.len(), 2, "{label}");
+    assert_eq!(
+        seqs[0], seqs[1],
+        "{label}: auth resumes the original completion handle"
+    );
+    h.close();
+}
+
+#[test]
+fn eof_while_auth_pends_keeps_the_parked_body_whole_linked_and_dropped_in() {
+    both(eof_while_auth_pends_keeps_the_parked_body_whole);
 }
 
 fn head_body_larger_than_receive_window_keeps_progress(label: &str, ops: &'static Ops) {
