@@ -3,7 +3,7 @@
 
 //! The settings document: its four keys, their defaults, what is refused, and the ALPN offer they choose.
 
-use std::time::Duration;
+use std::{collections::BTreeSet, time::Duration};
 
 use busbar_plugin_abi::fail::refused::R_CONFIG;
 
@@ -74,21 +74,20 @@ fn the_offer_follows_the_two_keys() {
 fn the_schema_names_the_parsers_keys() {
     let schema: serde_json::Value =
         serde_json::from_str(include_str!("../../settings.schema.json")).unwrap();
-    let mut keys: Vec<&str> = schema["properties"]
+    let keys: BTreeSet<&str> = schema["properties"]
         .as_object()
         .unwrap()
         .keys()
         .map(String::as_str)
         .collect();
-    keys.sort();
     assert_eq!(
         keys,
-        [
+        BTreeSet::from([
             "advanced.upstream_h2_prior_knowledge",
             "advanced.upstream_http1_only",
             "limits.request_body_max_bytes",
             "limits.upstream_request_timeout_secs",
-        ]
+        ])
     );
     assert_eq!(schema["additionalProperties"], false);
 }
