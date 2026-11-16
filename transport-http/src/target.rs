@@ -2,14 +2,15 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! The request target as the URL parser serialises it: a space in a model name goes out as `%20`,
-//! never refused.
+//! never refused. Core hands the framer the plane's `H_PATH` (path and query as the plane stated them);
+//! this is the one place it becomes the bytes of a request line.
 
-use busbar_contract::secure::SecureVec;
+use zeroize::Zeroize;
 
 /// Why a target cannot be written.
 pub const REFUSED: &str = "a request target holds CR, LF or NUL";
 
-fn hex(out: &mut SecureVec, b: u8) {
+fn hex(out: &mut Vec<u8>, b: u8) {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     out.extend_from_slice(&[b'%', HEX[usize::from(b >> 4)], HEX[usize::from(b & 15)]]);
 }
@@ -33,9 +34,12 @@ fn is_dot_dot(seg: &[u8]) -> bool {
             .any(|d| seg.eq_ignore_ascii_case(d))
 }
 
-/// `target` as written on the request line.  # Errors  [`REFUSED`]: the target holds CR, LF or
-/// NUL.
-pub fn encode_target(target: &[u8]) -> Result<SecureVec, &'static str> {
+/// `target` as written on the request line.
+///
+/// # Errors
+///
+/// [`REFUSED`]: the target holds CR, LF or NUL.
+pub fn encode_target(target: &[u8]) -> Result<Vec<u8>, &'static str> {
     if target.iter().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
         return Err(REFUSED);
     }
@@ -48,82 +52,68 @@ pub fn encode_target(target: &[u8]) -> Result<SecureVec, &'static str> {
         .iter()
         .rposition(|b| *b > 0x20)
         .map_or(start, |at| at + 1);
-    let mut filtered = SecureVec::with_capacity(end - start).unwrap_or_default();
-    for &b in target[start..end].iter().filter(|b| **b != b'\t') {
-        filtered.extend_from_slice(&[b]);
-    }
-    let target = filtered;
-    #[cfg(test)]
-    crate::wipe_probe::watch("target filtered", &target);
-    let target = target
+    let mut filtered: Vec<u8> = Vec::with_capacity(end - start);
+    filtered.extend(target[start..end].iter().copied().filter(|b| *b != b'\t'));
+    let kept = filtered
         .iter()
         .position(|b| *b == b'#')
-        .map_or(&target[..], |at| &target[..at]);
-    let (path, query) = match target.iter().position(|b| *b == b'?') {
-        Some(at) => (&target[..at], Some(&target[at + 1..])),
-        None => (target, None),
+        .map_or(&filtered[..], |at| &filtered[..at]);
+    let (path, query) = match kept.iter().position(|b| *b == b'?') {
+        Some(at) => (&kept[..at], Some(&kept[at + 1..])),
+        None => (kept, None),
     };
 
-    let mut absolute = SecureVec::with_capacity(path.len().saturating_add(1)).unwrap_or_default();
+    let mut absolute: Vec<u8> = Vec::with_capacity(path.len().saturating_add(1));
     if path.first().is_none_or(|b| *b != b'/' && *b != b'\\') {
-        absolute.extend_from_slice(b"/");
+        absolute.push(b'/');
     }
-    for &b in path {
-        absolute.extend_from_slice(&[if b == b'\\' { b'/' } else { b }]);
-    }
-    let path = absolute;
-    #[cfg(test)]
-    crate::wipe_probe::watch("target path", &path);
+    absolute.extend(path.iter().map(|&b| if b == b'\\' { b'/' } else { b }));
     // The segments after the leading `/`, resolved as they are met: each kept one is written as
     // `/` and its encoded bytes, and a `..` takes back the last one written (to its `/`; no
     // encoded byte is a `/`), so no list of segments is kept.
-    let last = path
+    let last = absolute
         .iter()
         .filter(|b| **b == b'/')
         .count()
         .saturating_sub(1);
-    let mut out = SecureVec::with_capacity(target.len().saturating_mul(3).saturating_add(1))
-        .unwrap_or_default();
-    for (i, seg) in path.split(|b| *b == b'/').skip(1).enumerate() {
+    let mut out: Vec<u8> = Vec::with_capacity(kept.len().saturating_mul(3).saturating_add(1));
+    for (i, seg) in absolute.split(|b| *b == b'/').skip(1).enumerate() {
         if is_dot_dot(seg) {
             let back = out.iter().rposition(|b| *b == b'/').unwrap_or(0);
             out.truncate(back);
             if i == last {
-                out.extend_from_slice(b"/");
+                out.push(b'/');
             }
         } else if is_dot(seg) {
             if i == last {
-                out.extend_from_slice(b"/");
+                out.push(b'/');
             }
         } else {
-            out.extend_from_slice(b"/");
+            out.push(b'/');
             for &b in seg {
-                #[cfg(test)]
-                crate::wipe_probe::watch("target encoded", &out);
                 if in_path_set(b) {
                     hex(&mut out, b);
                 } else {
-                    out.extend_from_slice(&[b]);
+                    out.push(b);
                 }
             }
         }
     }
     if out.is_empty() {
-        out.extend_from_slice(b"/");
+        out.push(b'/');
     }
     if let Some(query) = query {
-        out.extend_from_slice(b"?");
+        out.push(b'?');
         for &b in query {
-            #[cfg(test)]
-            crate::wipe_probe::watch("target encoded", &out);
             if in_query_set(b) {
                 hex(&mut out, b);
             } else {
-                out.extend_from_slice(&[b]);
+                out.push(b);
             }
         }
     }
-    #[cfg(test)]
-    crate::wipe_probe::watch("target encoded", &out);
+    // The scratch copies held the stated target (a query can carry a credential): wiped before they drop.
+    filtered.zeroize();
+    absolute.zeroize();
     Ok(out)
 }

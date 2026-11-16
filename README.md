@@ -11,56 +11,43 @@ First-party signed kind:transport plugin cdylib: the http transport, packaged as
 
 ## What it is for
 
-`busbar-transport-http` frames HTTP requests and responses for the `http`, `https` and `sse`
-claims. It supports HTTP/1.1 and HTTP/2 on outgoing connections and accepted listeners. An SSE
-response is carried incrementally as HTTP body data. Busbar's connector owns the socket and TLS;
-this plugin runs the protocol over the bytes and clock supplied by the host.
+`busbar-transport-http` is the `http` framer of the MIN-3 transport kind (ABI-MIN3-INTERFACE §8.7). Busbar's
+core owns listeners, sockets, TLS, ALPN, accept and dial, and decides every route, authentication and refusal;
+this plugin turns the bytes of an accepted conn into HTTP/1.1 or HTTP/2 streams, and the streams core opens on a
+dialled conn into bytes. An SSE response is carried incrementally as body data. The plugin drives hyper's server
+and client over the SDK's in-plugin `MemIo`, and opens no socket of its own.
+
+* `offer`: a listener advertises `h2` and `http/1.1`; a dial offers `h2`, `http/1.1` or both (settings below),
+  then the one default head line `accept: */*`.
+* `emit(E_REFUSE)`: a status response with core's text as the body (a head already sent: an abort).
+* `emit(E_CLOSE)`: hyper's graceful shutdown (an h2 GOAWAY; nothing on HTTP/1.1).
+* UPGRADE is answered only to a `101` head on a stream whose request asked to upgrade; the plugin writes nothing
+  for the 101 and hands over the bytes it read after the request's head (first request of the conn only).
+* STREAM_FULL / STREAM_WRITABLE bound each stream's outbound queue.
 
 ## Config
 
-Configured under the `http` module name. The plugin reads these existing settings paths:
+Configured under the `http` module name (the former name of the plugin). The settings keep their 1.5.5 paths:
 
 | Setting | Default | Effect |
 |---|---|---|
-| `advanced.upstream_h2_prior_knowledge` | `false` | Use HTTP/2 without protocol negotiation, including on cleartext connections. |
-| `advanced.upstream_http1_only` | `false` | Restrict outgoing connections to HTTP/1.1; this takes precedence over prior knowledge. |
-| `limits.upstream_request_timeout_secs` | `300` | Bound each outgoing attempt from its first emit through the end of its response body. |
-| `limits.request_body_max_bytes` | `33554432` (32 MiB) | Bound an emitted request body; also derive the accepted body's existing total read deadline. |
+| `advanced.upstream_h2_prior_knowledge` | `false` | Use HTTP/2 without protocol negotiation, including on cleartext dials. |
+| `advanced.upstream_http1_only` | `false` | Restrict dials to HTTP/1.1; this takes precedence over prior knowledge. |
+| `limits.upstream_request_timeout_secs` | `300` | Bound each dialled exchange from its head through the end of its response body. |
+| `limits.request_body_max_bytes` | `33554432` (32 MiB) | Bound a dialled request body. |
 
-Counts must be positive, flags must be booleans, and unknown settings are refused. Response
-bodies stream without a transport-local size ceiling. Accepted requests use the host's selected
-guest policy and authentication before they reach the plane; a `HeadBody` policy holds the body
-under that line's body limit. The accepted side retains the existing header/body read and idle
-bounds. An unanswered HTTP/1 upgrade can be handed to its upgrade framer as sent, and a completed
-`101` switch hands over the subsequent bytes. HTTP/2 stays on its original framing.
-
-## Differences from 1.5.5
-
-Initially silent accepted connections now enter the existing 30-second idle close bound,
-including before HTTP protocol detection, to bound pre-authentication resource retention.
-Plugin-owned credential-bearing header, target and wire copies are wiped or streamed directly
-into the host sink. Body and handover-copy limits are checked before allocating an over-limit
-copy. Valid request and response wire behavior is unchanged by these hardening measures.
-Accepted connections now reject request bytes that contradict the protocol negotiated by TLS,
-before request authentication or admission. Cleartext protocol detection remains supported.
+Counts must be positive integers, flags must be booleans, and unknown settings are refused. The plugin has no
+data and no older settings shape (no 1.5.5 config can hold a transport instance), so `open`'s own migration is a
+single read of the current shape and writes nothing back.
 
 ## Build
 
-```bash
-cargo build --release -p busbar-transport-http-plugin
-```
+CI builds the release image with the `dropped-in` feature of `busbar-transport-http-plugin`.
 
 ## Tests
 
-```bash
-cargo test --workspace --locked
-```
-
-The historical `h2_parity` comparisons and the recorded 1.5.5 wire-golden comparison are ignored
-by default. Run them explicitly with `--ignored` when investigating historical differences;
-their frame and HPACK byte identity is diagnostic, not the 1.6 acceptance contract. Current
-protocol, request/response semantics, authentication, credential sensitivity and resource-bound
-tests remain active. Original recorded golden fixtures are unchanged.
+The plugin's tests drive it through the SDK's safe test host (`busbar-plugin-test`): the transport and migrate
+suites, plus the unit tests of the settings, the target encoder and the head records.
 
 ## License
 

@@ -2,34 +2,35 @@
 [package]
 name = "busbar-transport-http-plugin"
 version = "1.6.0"
-publish = false            # first-party signed cdylib, shipped as a packed/signed tarball, not to crates.io
-edition = "2021"
+edition.workspace = true
 rust-version.workspace = true
-description = "First-party signed kind:transport plugin cdylib: the `http` transport, packaged as a droppable busbar plugin. Drop the signed tarball into `plugins/` and the boot seal folds the wire beside the linked ones."
-license = "Apache-2.0"
+license.workspace = true
+publish.workspace = true
+description = "First-party signed kind:transport plugin cdylib: the http transport, packaged as a droppable busbar plugin. Drop the signed tarball into plugins/."
 
 [lib]
-# cdylib: the DROPPED-IN door (a signed tarball in `plugins/`), exporting `busbar_plugin_door`.
-# rlib: what `cargo test` links, and what makes `cargo test` emit the cdylib the conformance tests load.
+# cdylib: the DROPPED-IN image (a signed tarball in `plugins/`), exporting `busbar_plugin`.
+# rlib: what `cargo test` links (a cdylib-only package builds a trivial test harness and never
+# produces the library). The conformance suites admit the release cdylib `BUSBAR_PLUGIN_CDYLIB` names.
 crate-type = ["cdylib", "rlib"]
 
-[dependencies]
-busbar-transport-http = { path = "../transport-http" }
-busbar-contract = { workspace = true }
-
-[dev-dependencies]
-busbar-contract = { workspace = true, features = ["test-seal"] }
-serde_json = { workspace = true }
-busbar-plugin-loader = { workspace = true, features = ["test-support"] }
-# door_both_ways.rs: a real hyper server on the far side of the framer, the cdylib opened through the loader.
-hyper = { workspace = true }
-hyper-util = { workspace = true }
-http-body-util = { workspace = true }
-bytes = { workspace = true }
-tokio = { workspace = true, features = ["net", "rt-multi-thread", "sync", "io-util", "time", "macros"] }
+[features]
+# THE DROPPED-IN EXPORT: `export!` emits the one C symbol `busbar_plugin`, and ONLY the dropped-in cdylib may
+# export it (compiled in = dropped in, one table: a busbar build that links this crate as a row, alone or
+# beside others, must carry no symbol, or two in one binary multiply define it under `lto = "fat"`). OFF by
+# default; CI's release cdylib step turns it on for the shipped artifact.
+dropped-in = []
 
 [lints]
 workspace = true
 
+[dependencies]
+# THE LOGIC, same repo: its `PLUGIN` is the header this image exports.
+busbar-transport-http = { path = "../transport-http" }
+busbar-plugin-abi = { workspace = true }
+
+[dev-dependencies]
+busbar-plugin-test = { workspace = true }
+
 [package.metadata.busbar.test-artifacts]
-cdylib = ["BUSBAR_TEST_HTTP_CDYLIB"]
+cdylib = ["BUSBAR_PLUGIN_CDYLIB"]
