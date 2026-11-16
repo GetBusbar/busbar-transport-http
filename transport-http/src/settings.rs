@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use busbar_plugin_abi::fail::{refused::R_CONFIG, Fail};
 use serde::Deserialize;
-use sonic_rs::RawNumber;
+use sonic_rs::Value;
 
 /// `advanced.upstream_h2_prior_knowledge`.
 const H2_PRIOR_KNOWLEDGE: &str = "advanced.upstream_h2_prior_knowledge";
@@ -50,13 +50,13 @@ struct Bag {
         rename = "limits.upstream_request_timeout_secs",
         deserialize_with = "present"
     )]
-    request_timeout: Option<RawNumber>,
+    request_timeout: Option<Value>,
     #[serde(
         default,
         rename = "limits.request_body_max_bytes",
         deserialize_with = "present"
     )]
-    body_max: Option<RawNumber>,
+    body_max: Option<Value>,
 }
 
 /// `Some` for any value the field's type accepts, so that `null` is the type's refusal and not "absent".
@@ -97,13 +97,11 @@ fn refuse(text: String) -> Fail {
 }
 
 /// A count above zero, as an unsigned integer token.
-fn count(key: &str, raw: Option<RawNumber>, default: u64) -> Result<u64, Fail> {
+fn count(key: &str, raw: Option<Value>, default: u64) -> Result<u64, Fail> {
     match raw {
         None => Ok(default),
         Some(raw) => raw
-            .as_str()
-            .parse::<u64>()
-            .ok()
+            .as_u64()
             .filter(|n| *n > 0)
             .ok_or_else(|| refuse(format!("settings: {key} must be a count above 0"))),
     }
