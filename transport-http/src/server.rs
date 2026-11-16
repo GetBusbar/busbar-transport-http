@@ -281,6 +281,14 @@ impl ServerSession {
                 self.reset(stream);
             }
             E_REFUSE => {
+                // The argument is checked before the stream is looked up (C-TRANSPORT-REFUSE: a status outside
+                // 400..=599 is R_INVALID whatever the stream).
+                if !(400..=599).contains(&(arg & 0xFFFF)) {
+                    return Err(Fail::refused_because(
+                        refused::R_INVALID,
+                        "a refusal's status is outside 400..=599",
+                    ));
+                }
                 self.known(stream)?;
                 self.refuse(stream, arg, bytes)?;
             }
