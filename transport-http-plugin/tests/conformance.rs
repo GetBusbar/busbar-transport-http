@@ -16,8 +16,7 @@ use busbar_transport_http_plugin::PLUGIN;
 const GET: &[u8] = b"GET /v1/models HTTP/1.1\r\nhost: peer.test\r\n\r\n";
 
 /// An HTTP/1.1 POST with a declared body, the head and the body in two reads: still one stream.
-const POST_HEAD: &[u8] =
-    b"POST /v1/chat HTTP/1.1\r\nhost: peer.test\r\ncontent-length: 2\r\n\r\n";
+const POST_HEAD: &[u8] = b"POST /v1/chat HTTP/1.1\r\nhost: peer.test\r\ncontent-length: 2\r\n\r\n";
 
 /// The h2 client preface, an empty SETTINGS frame, then HEADERS on stream 1 (END_HEADERS | END_STREAM) holding
 /// `:method GET`, `:scheme http`, `:path /`, `:authority test` (HPACK: 0x82 0x86 0x84 0x41 0x04 "test").
