@@ -1,5 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
+//
+// RESTORED (TST-4): the file as it stood on origin/dev, with a_worker_resume_and_lifecycle_hop_retain_the_submitted_framing_scope
+// and the Host helpers only it used (wait_pending, release) back, unchanged. The STH-P port deleted them; it builds
+// dispatch::Frame values and crosses them with Plugin::call, call_inline and submit_lent under a hand-made
+// FramingContext. Missing SDK rows (busbar-release planning/design/STH-ROWS-DELTA.md): a framing scope and a
+// worker-submitted crossing on the facade's `Opened` (no row in STH-ROWS-DELTA; D-6 covers the ticketed submit only).
+//
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

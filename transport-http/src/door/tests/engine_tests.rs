@@ -1312,18 +1312,19 @@ fn a_task_spawned_in_the_last_round_runs_without_an_unrelated_host_wake() {
 #[test]
 fn queued_request_body_ownership_is_wiped_when_the_framing_is_dropped() {
     for chunked in [false, true] {
-        let probe = crate::wipe_probe::Probe::start();
-        let mut framing = Framing::dial("http://peer.test/", Proto::H2, posture(30), 0).unwrap();
-        let request: &[u8] = if chunked {
-            b"POST / HTTP/1.1\r\nhost: peer.test\r\ntransfer-encoding: chunked\r\n\r\ne\r\nrequest-secret\r\n0\r\n\r\n"
-        } else {
-            b"POST / HTTP/1.1\r\nhost: peer.test\r\ncontent-length: 14\r\n\r\nrequest-secret"
-        };
-        framing.emit(1, request, true, 0, 0).unwrap();
-        assert!(matches!(framing.exchanges[0], Stage::Queued(..)));
-        drop(framing);
-
-        probe.finish().assert_wiped_on_linux(&[if chunked {
+        crate::wipe_probe::Probe::run(b"request-secret", || {
+            let mut framing =
+                Framing::dial("http://peer.test/", Proto::H2, posture(30), 0).unwrap();
+            let request: &[u8] = if chunked {
+                b"POST / HTTP/1.1\r\nhost: peer.test\r\ntransfer-encoding: chunked\r\n\r\ne\r\nrequest-secret\r\n0\r\n\r\n"
+            } else {
+                b"POST / HTTP/1.1\r\nhost: peer.test\r\ncontent-length: 14\r\n\r\nrequest-secret"
+            };
+            framing.emit(1, request, true, 0, 0).unwrap();
+            assert!(matches!(framing.exchanges[0], Stage::Queued(..)));
+            drop(framing);
+        })
+        .assert_wiped(&[if chunked {
             "chunk decoded"
         } else {
             "queued request body"
