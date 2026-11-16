@@ -80,7 +80,7 @@ fn the_schema_names_the_parsers_keys() {
         .keys()
         .map(String::as_str)
         .collect();
-    keys.sort_unstable();
+    keys.sort();
     assert_eq!(
         keys,
         [
