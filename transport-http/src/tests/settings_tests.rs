@@ -1,0 +1,94 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! The settings document: its four keys, their defaults, what is refused, and the ALPN offer they choose.
+
+use std::time::Duration;
+
+use busbar_plugin_abi::fail::refused::R_CONFIG;
+
+use crate::settings::{load, offer_for, Settings};
+
+/// Empty bytes, blank bytes and `{}` are the defaults.
+#[test]
+fn empty_blank_and_empty_object_are_the_defaults() {
+    for text in ["", "  \n", "{}"] {
+        assert_eq!(
+            load(text.as_bytes()).unwrap(),
+            Settings::default(),
+            "{text:?}"
+        );
+    }
+    let d = Settings::default();
+    assert!(!d.prior_knowledge && !d.http1_only);
+    assert_eq!(d.request_timeout, Duration::from_secs(300));
+    assert_eq!(d.body_max, 33_554_432);
+}
+
+/// Every key is read at its 1.5.5 path.
+#[test]
+fn every_key_is_read() {
+    let s = load(
+        br#"{"advanced.upstream_h2_prior_knowledge":true,"advanced.upstream_http1_only":true,
+            "limits.upstream_request_timeout_secs":7,"limits.request_body_max_bytes":18446744073709551615}"#,
+    )
+    .unwrap();
+    assert!(s.prior_knowledge && s.http1_only);
+    assert_eq!(s.request_timeout, Duration::from_secs(7));
+    assert_eq!(s.body_max, u64::MAX);
+}
+
+/// An unknown key, `null`, a wrong type and a zero count are refused (REFUSED R_CONFIG), as 1.5.5 refused them.
+#[test]
+fn bad_documents_are_refused() {
+    for text in [
+        "[]",
+        "null",
+        r#"{"surprise":1}"#,
+        r#"{"advanced.upstream_http1_only":null}"#,
+        r#"{"advanced.upstream_http1_only":"true"}"#,
+        r#"{"advanced.upstream_h2_prior_knowledge":1}"#,
+        r#"{"limits.upstream_request_timeout_secs":0}"#,
+        r#"{"limits.request_body_max_bytes":0}"#,
+        r#"{"limits.request_body_max_bytes":1.5}"#,
+        r#"{"limits.request_body_max_bytes":-1}"#,
+        r#"{"limits.request_body_max_bytes":"9"}"#,
+        r#"{"limits.upstream_request_timeout_secs":null}"#,
+    ] {
+        let fail = load(text.as_bytes()).expect_err(text);
+        assert_eq!(fail.code(), R_CONFIG, "{text}");
+    }
+}
+
+/// The offer: both ids by default, h2 only on prior knowledge, http/1.1 only under `http1_only` (which wins).
+#[test]
+fn the_offer_follows_the_two_keys() {
+    assert_eq!(offer_for(false, false), ["h2", "http/1.1"]);
+    assert_eq!(offer_for(true, false), ["h2"]);
+    assert_eq!(offer_for(false, true), ["http/1.1"]);
+    assert_eq!(offer_for(true, true), ["http/1.1"]);
+}
+
+/// The schema file states exactly the keys the parser reads.
+#[test]
+fn the_schema_names_the_parsers_keys() {
+    let schema: serde_json::Value =
+        serde_json::from_str(include_str!("../../settings.schema.json")).unwrap();
+    let mut keys: Vec<&str> = schema["properties"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "advanced.upstream_h2_prior_knowledge",
+            "advanced.upstream_http1_only",
+            "limits.request_body_max_bytes",
+            "limits.upstream_request_timeout_secs",
+        ]
+    );
+    assert_eq!(schema["additionalProperties"], false);
+}
