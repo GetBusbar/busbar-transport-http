@@ -67,6 +67,10 @@ url = { workspace = true }
 # fixture implementor of the SEALED `KernelSeal` trait; this crate's test harnesses used to
 # forge their own. Dev-only and feature-gated, so it is absent from every release build.
 busbar-contract = { workspace = true, features = ["test-seal"] }
+# THE PLUGIN TEST FACADE (SDK-SAFE-TEST-HOST): the tests enter the door through its host (core's real
+# admission and dispatcher) and watch allocations with its one test allocator, with no unsafe.
+# Dev-only, never shipped.
+busbar-plugin-test = { workspace = true }
 # THE FAR END THAT READS THE HEAD (`door/tests`, ruling 23): an HTTP/2 server reading the door's
 # own wire, so the cell compares the head the auth saw with every line a far end receives. Already
 # in this lock through hyper's `http2` feature: no crate is added.
@@ -78,8 +82,6 @@ hyper-util = { workspace = true }
 futures = { workspace = true }
 # THE HOT-PATH BENCHES (`benches/hot_paths.rs`): the door driven through its own table, timed.
 criterion = { workspace = true }
-# The benches' thread CPU clock. Already in this lock through the tree: no crate is added.
-libc = { workspace = true }
 
 [[bench]]
 name = "hot_paths"

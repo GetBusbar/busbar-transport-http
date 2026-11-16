@@ -24,6 +24,11 @@ members = [
     "transport-http-plugin",
 ]
 
+# Member features that only a test build may enable (ci/plugin-checks check 4): none. The test-only
+# busbar edges are dev-dependencies (busbar-plugin-test, busbar-contract/test-seal).
+[workspace.metadata.busbar]
+test-only-features = []
+
 [workspace.package]
 edition = "2021"
 rust-version = "1.98"
@@ -54,6 +59,7 @@ large_futures = "deny"
 [workspace.dependencies]
 busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "4c826bf2343d632a06085da43ad9ad81b8f9d499" }
 busbar-plugin-loader = { git = "https://github.com/GetBusbar/busbar", rev = "4c826bf2343d632a06085da43ad9ad81b8f9d499" }
+busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "4c826bf2343d632a06085da43ad9ad81b8f9d499" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"

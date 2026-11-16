@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
+//
+// RESTORED (TST-4), unchanged: the whole file as it stood on origin/dev (4 cases), deleted by the STH-P port.
+// Missing SDK row (busbar-release planning/design/STH-ROWS-DELTA.md): D-8, the `Loans` head setters
+// (`head.extensions`), because every case lends the `fields.sensitive` classification in EMIT's head extensions.
+//
 
 use std::collections::BTreeMap;
 use std::ffi::c_void;

@@ -6,15 +6,16 @@
 
 mod common;
 
-use std::mem::{size_of, zeroed};
+use std::mem::size_of;
 use std::path::PathBuf;
 
-use busbar_contract::abi::mechanism::call::{AbiStr, Blob, Field, InHead, Op, OutHead, BLOB_JSON};
-use busbar_contract::abi::mechanism::lifecycle::{slot as life, OpenIn, OpenOut};
+use busbar_contract::abi::host::service::SCHEME_PLAIN;
+use busbar_contract::abi::mechanism::call::Outcome;
 use busbar_contract::abi::transport::{
-    slot, BeginIn, ConnFacts, EmitIn, EncodeIn, FramePiece, FramerOut, FramerSink, IngestIn,
-    LocateIn, LocateOut, Ops, SIDE_DIAL,
+    slot, BeginIn, ConnFacts, EmitIn, EncodeIn, FramerOut, FramerSink, IngestIn, LocateIn,
+    SIDE_DIAL,
 };
+use busbar_plugin_test::{Buf, Called, Host, Image, Loans, Opened, Transport};
 use serde_json::Value;
 
 use common::{frame_name, h2_frames, H2Frame};
@@ -43,50 +44,6 @@ const REQUIRED: &[&str] = &[
     "egress.fetch__plugins__url",
     "ops.raw__header-order",
 ];
-
-fn z<T>() -> T {
-    // SAFETY: plain C data; all-zero is valid.
-    unsafe { zeroed() }
-}
-
-fn s(text: &str) -> AbiStr {
-    AbiStr {
-        ptr: text.as_ptr(),
-        len: text.len(),
-    }
-}
-
-/// # Safety
-/// The caller supplies this slot's concrete ABI input/output types, live nested ranges, and
-/// the instance belonging to this door (or null only for an operation permitting no instance).
-unsafe fn call<I, O>(
-    op: Option<Op>,
-    inst: *mut std::ffi::c_void,
-    i: &mut I,
-    o: &mut O,
-    index: u32,
-) {
-    // SAFETY: `I`/`O` lead with their heads.
-    unsafe {
-        let ih = std::ptr::from_mut(i).cast::<InHead>();
-        (*ih).size = size_of::<I>() as u32;
-        (*ih).op = index;
-        (*std::ptr::from_mut(o).cast::<OutHead>()).size = size_of::<O>() as u32;
-    }
-    // SAFETY: the caller upholds this raw shim's exact slot, frame, instance and live-range contract.
-    let r = unsafe {
-        (op.expect("slot"))(
-            inst,
-            std::ptr::from_ref(i).cast(),
-            std::ptr::from_mut(o).cast(),
-        )
-    };
-    assert_eq!(
-        r.outcome(),
-        busbar_contract::abi::mechanism::call::Outcome::Ready,
-        "door op {index} did not answer READY"
-    );
-}
 
 /// Busbar's own capture cells at the pin, never a copy in this repo (the fleet template deletes
 /// one): `BUSBAR_WIRE_GOLDEN_DIR` names the cells dir itself; otherwise `BUSBAR_GOLDEN_DIR`
@@ -197,14 +154,31 @@ fn plane_fields(r: &Recorded) -> Vec<(String, String)> {
 
 const WIRE_CAP: usize = 1 << 20;
 
-/// The door, opened with a settings blob, framing one dialled connection.
+/// Lends the sink every crossing of a connection is lent (its clock at `now_ns`); answers the key
+/// to its wire buffer.
+fn lend(s: &mut Loans<FramerSink>, now_ns: u64) -> Buf<u8> {
+    s.now_monotonic_ns(now_ns)
+        .now_unix_ns(1_790_000_000_000_000_000);
+    let _ = (s.frame(WIRE_CAP), s.pieces(64));
+    s.wire(WIRE_CAP)
+}
+
+/// Lends `$i` (an `in` with a framer sink) the connection's sink: the key to its wire buffer.
+macro_rules! lend_sink {
+    ($i:expr, $now:expr) => {{
+        let mut wire = None;
+        $i.sink(|s| wire = Some(lend(s, $now)));
+        wire.expect("the sink was built")
+    }};
+}
+
+/// The door, opened with a settings blob through the facade's host, framing one dialled
+/// connection.
 struct Door {
-    ops: &'static Ops,
-    inst: *mut std::ffi::c_void,
+    // Dropped first (CLOSE runs), then the host that bound it.
+    t: Opened<Transport>,
+    _host: Host,
     framing: u64,
-    wire: Vec<u8>,
-    frame: Vec<u8>,
-    pieces: Vec<FramePiece>,
     now_ns: u64,
     /// Every byte the door handed the host for the far end, in order.
     sent: Vec<u8>,
@@ -212,76 +186,59 @@ struct Door {
     target: String,
 }
 
+/// A framer answer, READY: the framing it named and the wire bytes it yielded, copied out.
+fn framed<In>(called: Called<'_, In, FramerOut>, wire: &Buf<u8>, op: &str) -> (u64, Vec<u8>) {
+    match called {
+        Called::Ready(a) => {
+            assert_eq!(
+                a.outcome(),
+                Outcome::Ready,
+                "door op {op} did not answer READY: {:?}",
+                a.error()
+            );
+            let n = a.get(|o| o.yielded).wire_len as usize;
+            (a.get(|o| o.framing), a.read(wire)[..n].to_vec())
+        }
+        Called::Pending(p) => {
+            p.leak_loans();
+            panic!("door op {op} answered SHORT");
+        }
+    }
+}
+
 impl Door {
     fn open_at(settings: &str, agreed: &str, target: &str) -> Self {
-        let d = busbar_transport_http::door();
-        // SAFETY: the door's `'static` table.
-        let ops: &'static Ops = unsafe { &*(*d).ops().cast::<Ops>() };
-        let mut i: OpenIn = z();
-        i.settings = Blob {
-            ptr: settings.as_ptr(),
-            len: settings.len(),
-            fmt: BLOB_JSON,
-            flags: 0,
-        };
-        let mut o: OpenOut = z();
-        // SAFETY: this fixture lends the matching concrete ABI frames and owns their nested buffers
-        // and the door instance for this synchronous call; the selected slot and index agree.
-        unsafe {
-            call(
-                ops.head.open,
-                std::ptr::null_mut(),
-                &mut i,
-                &mut o,
-                life::OPEN,
+        let host = Host::new(busbar_contract::services::test_caller_binding());
+        let t = host
+            .open(
+                Image::<Transport>::linked(busbar_transport_http::door),
+                "http",
+                settings.as_bytes(),
             )
-        };
+            .expect("the http door opens");
         let mut door = Self {
-            ops,
-            inst: o.instance,
+            t,
+            _host: host,
             framing: 0,
-            wire: vec![0; WIRE_CAP],
-            frame: vec![0; WIRE_CAP],
-            pieces: vec![z(); 64],
             now_ns: 5_000_000_000,
             sent: Vec::new(),
             target: target.to_owned(),
         };
-        let mut facts: ConnFacts = z();
-        facts.size = size_of::<ConnFacts>() as u32;
-        facts.agreed_protocol = s(agreed);
-        let mut b: BeginIn = z();
-        b.side = SIDE_DIAL;
-        b.target = s(target);
-        b.facts = &facts;
-        b.sink = door.sink();
-        let mut fo: FramerOut = z();
-        // SAFETY: this fixture lends the matching concrete ABI frames and owns their nested buffers
-        // and the door instance for this synchronous call; the selected slot and index agree.
-        unsafe { call(door.ops.begin, door.inst, &mut b, &mut fo, slot::BEGIN) };
-        door.framing = fo.framing;
-        door.take(&fo);
+        let mut b = Loans::<BeginIn>::new();
+        b.side(SIDE_DIAL)
+            .scheme(SCHEME_PLAIN)
+            .target(target)
+            .facts(|l| {
+                l.push(|f| {
+                    f.size(size_of::<ConnFacts>() as u32)
+                        .agreed_protocol(agreed);
+                });
+            });
+        let wire = lend_sink!(b, door.now_ns);
+        let (framing, sent) = framed(door.t.call::<{ slot::BEGIN }>(b), &wire, "begin");
+        door.framing = framing;
+        door.sent.extend_from_slice(&sent);
         door
-    }
-
-    fn sink(&mut self) -> FramerSink {
-        FramerSink {
-            wire: self.wire.as_mut_ptr(),
-            wire_cap: WIRE_CAP,
-            frame: self.frame.as_mut_ptr(),
-            frame_cap: WIRE_CAP,
-            pieces: self.pieces.as_mut_ptr(),
-            pieces_cap: self.pieces.len(),
-            heads: std::ptr::null_mut(),
-            heads_cap: 0,
-            now_monotonic_ns: self.now_ns,
-            now_unix_ns: 1_790_000_000_000_000_000,
-        }
-    }
-
-    fn take(&mut self, o: &FramerOut) {
-        let n = o.yielded.wire_len as usize;
-        self.sent.extend_from_slice(&self.wire[..n]);
     }
 
     /// Render `fields` + `body` as the one request message, and send it on `stream`.
@@ -294,14 +251,8 @@ impl Door {
         body: &[u8],
     ) {
         let mut all = vec![
-            Field {
-                name: s("method"),
-                value: s(method),
-            },
-            Field {
-                name: s("path"),
-                value: s(path),
-            },
+            ("method".to_owned(), method.to_owned()),
+            ("path".to_owned(), path.to_owned()),
         ];
 
         let mut fields = fields.to_vec();
@@ -320,76 +271,71 @@ impl Door {
         {
             fields.push(("content-length".to_owned(), body.len().to_string()));
         }
-        all.extend(fields.iter().map(|(n, v)| Field {
-            name: s(n),
-            value: s(v),
-        }));
-        let mut e: EncodeIn = z();
-        e.fields = all.as_ptr();
-        e.fields_len = all.len();
-        e.body = body.as_ptr();
-        e.body_len = body.len();
-        e.sink = self.sink();
-        let mut eo: FramerOut = z();
-        // SAFETY: this fixture lends the matching concrete ABI frames and owns their nested buffers
-        // and the door instance for this synchronous call; the selected slot and index agree.
-        unsafe { call(self.ops.encode, self.inst, &mut e, &mut eo, slot::ENCODE) };
-        let message = self.wire[..eo.yielded.wire_len as usize].to_vec();
-        let mut m: EmitIn = z();
-        m.framing = self.framing;
-        m.stream = stream;
-        m.bytes = message.as_ptr();
-        m.len = message.len();
-        m.end_of_frame = 1;
-        m.sink = self.sink();
-        let mut mo: FramerOut = z();
-        // SAFETY: this fixture lends the matching concrete ABI frames and owns their nested buffers
-        // and the door instance for this synchronous call; the selected slot and index agree.
-        unsafe { call(self.ops.emit, self.inst, &mut m, &mut mo, slot::EMIT) };
-        self.take(&mo);
+        all.extend(fields);
+        let mut e = Loans::<EncodeIn>::new();
+        e.fields(|l| {
+            for (n, v) in &all {
+                l.push(|f| {
+                    f.name(n).value(v);
+                });
+            }
+        })
+        .body(body);
+        let wire = lend_sink!(e, self.now_ns);
+        let (_, message) = framed(self.t.call::<{ slot::ENCODE }>(e), &wire, "encode");
+        let mut m = Loans::<EmitIn>::new();
+        m.framing(self.framing)
+            .stream(stream)
+            .bytes(&message)
+            .end_of_frame(1);
+        let wire = lend_sink!(m, self.now_ns);
+        let (_, sent) = framed(self.t.call::<{ slot::EMIT }>(m), &wire, "emit");
+        self.sent.extend_from_slice(&sent);
     }
 
     /// The far end sent `bytes`.
     fn ingest(&mut self, bytes: &[u8]) {
-        let mut i: IngestIn = z();
-        i.framing = self.framing;
-        i.bytes = bytes.as_ptr();
-        i.len = bytes.len();
-        i.sink = self.sink();
-        let mut o: FramerOut = z();
-        // SAFETY: this fixture lends the matching concrete ABI frames and owns their nested buffers
-        // and the door instance for this synchronous call; the selected slot and index agree.
-        unsafe { call(self.ops.ingest, self.inst, &mut i, &mut o, slot::INGEST) };
-        self.take(&o);
+        let mut i = Loans::<IngestIn>::new();
+        i.framing(self.framing).bytes(bytes);
+        let wire = lend_sink!(i, self.now_ns);
+        let (_, sent) = framed(self.t.call::<{ slot::INGEST }>(i), &wire, "ingest");
+        self.sent.extend_from_slice(&sent);
+    }
+}
+
+/// `locate` of `target` on `d` (READY), its buffers lent as the host lends them: the defaults
+/// bytes it wrote and the length statement it asked for.
+fn locate(d: &mut Door, target: &str) -> (String, u8) {
+    let mut i = Loans::<LocateIn>::new();
+    i.target(target);
+    let _ = (i.authority_buf(512), i.name_buf(512), i.alpn_buf(64));
+    let defaults = i.defaults_buf(512);
+    match d.t.call::<{ slot::LOCATE }>(i) {
+        Called::Ready(a) => {
+            assert_eq!(
+                a.outcome(),
+                Outcome::Ready,
+                "door op locate did not answer READY: {:?}",
+                a.error()
+            );
+            let n = a.get(|o| o.defaults_written) as usize;
+            (
+                String::from_utf8_lossy(&a.read(&defaults)[..n]).into_owned(),
+                a.get(|o| o.states_length),
+            )
+        }
+        Called::Pending(p) => {
+            p.leak_loans();
+            panic!("door op locate answered SHORT");
+        }
     }
 }
 
 impl Door {
     /// THE FRAMER'S OWN HEAD LINES `locate` states for `target` (`LocateIn::defaults_buf`): what
     /// the host adds to a request head that does not carry them, before the auth signs it.
-    fn defaults(&self, target: &str) -> String {
-        let (mut a, mut n, mut l, mut d) = (vec![0; 512], vec![0; 512], vec![0; 64], vec![0; 512]);
-        let mut i: LocateIn = z();
-        i.target = s(target);
-        (i.authority_buf, i.authority_cap) = (a.as_mut_ptr(), a.len());
-        (i.name_buf, i.name_cap) = (n.as_mut_ptr(), n.len());
-        (i.alpn_buf, i.alpn_cap) = (l.as_mut_ptr(), l.len());
-        (i.defaults_buf, i.defaults_cap) = (d.as_mut_ptr(), d.len());
-        let mut o: LocateOut = z();
-        // SAFETY: this fixture lends the matching concrete ABI frames and owns their nested buffers
-        // and the door instance for this synchronous call; the selected slot and index agree.
-        unsafe { call(self.ops.locate, self.inst, &mut i, &mut o, slot::LOCATE) };
-        String::from_utf8_lossy(&d[..o.defaults_written as usize]).into_owned()
-    }
-}
-
-impl Drop for Door {
-    fn drop(&mut self) {
-        let mut c: InHead = z();
-        let mut co: OutHead = z();
-        // SAFETY: this fixture lends the matching concrete ABI frames and owns their nested buffers
-        // and the door instance for this synchronous call; the selected slot and index agree.
-        unsafe { call(self.ops.head.close, self.inst, &mut c, &mut co, life::CLOSE) };
+    fn defaults(&mut self, target: &str) -> String {
+        locate(self, target).0
     }
 }
 
@@ -751,7 +697,7 @@ fn an_h2_request_over_a_secured_connection_says_scheme_https() {
 
 #[test]
 fn locate_states_the_framers_own_head_lines() {
-    let door = Door::open_at("{}", "http/1.1", "http://127.0.0.1:9");
+    let mut door = Door::open_at("{}", "http/1.1", "http://127.0.0.1:9");
     assert_eq!(
         door.defaults("http://127.0.0.1:9"),
         "accept: */*\r\nhost: 127.0.0.1:9\r\n"
@@ -773,17 +719,7 @@ fn locate_states_the_framers_own_head_lines() {
 /// `locate` asks the host to state the request length.
 #[test]
 fn locate_asks_the_host_to_state_the_length() {
-    let door = Door::open_at("{}", "http/1.1", "http://127.0.0.1:9");
-    let (mut a, mut n, mut l, mut d) = (vec![0; 512], vec![0; 512], vec![0; 64], vec![0; 512]);
-    let mut i: LocateIn = z();
-    i.target = s("http://127.0.0.1:9");
-    (i.authority_buf, i.authority_cap) = (a.as_mut_ptr(), a.len());
-    (i.name_buf, i.name_cap) = (n.as_mut_ptr(), n.len());
-    (i.alpn_buf, i.alpn_cap) = (l.as_mut_ptr(), l.len());
-    (i.defaults_buf, i.defaults_cap) = (d.as_mut_ptr(), d.len());
-    let mut o: LocateOut = z();
-    // SAFETY: this fixture lends the matching concrete ABI frames and owns their nested buffers
-    // and the door instance for this synchronous call; the selected slot and index agree.
-    unsafe { call(door.ops.locate, door.inst, &mut i, &mut o, slot::LOCATE) };
-    assert_eq!(o.states_length, 1);
+    let mut door = Door::open_at("{}", "http/1.1", "http://127.0.0.1:9");
+    let (_, states_length) = locate(&mut door, "http://127.0.0.1:9");
+    assert_eq!(states_length, 1);
 }

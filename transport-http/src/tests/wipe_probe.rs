@@ -1,179 +1,58 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-use std::alloc::{GlobalAlloc, Layout, System};
+//! THE WIPE PROOF of this crate's unit tests, a canary scan (owner ruling Q24), with no `unsafe`.
+//! The crate's one test allocator is the plugin test facade's [`Watch`] (SDK-SAFE-TEST-HOST 3.4).
+//! While a [`Probe`] runs its closure, every block the calling thread frees (a grown buffer's old
+//! block included) is scanned for the secret the test planted, and one block the test names
+//! ([`block_of`]) is read as it is freed. Production code still registers each owned secret
+//! payload under a label (`#[cfg(test)]` [`watch`] and [`watch_through`]), so a test still asserts
+//! its payloads were reached; the scan is the proof that none was freed holding the secret.
+
 use std::cell::RefCell;
-#[cfg(target_os = "linux")]
-use std::{cell::Cell, fs::File, os::unix::fs::FileExt, sync::OnceLock};
 
-#[cfg(target_os = "linux")]
-static MEMORY: OnceLock<File> = OnceLock::new();
+use busbar_plugin_test::{Block, Freed, Watch};
 
-#[cfg(target_os = "linux")]
-#[derive(Debug, PartialEq, Eq)]
-enum Observation {
-    Wiped,
-    Unwiped,
-    Bounds,
-    MissingReader,
-    ShortRead,
-    ReadError,
-}
+/// THE ONE TEST ALLOCATOR of this crate's unit tests: a plain system allocator until a [`Probe`]
+/// arms it.
+#[global_allocator]
+static ALLOCATOR: Watch = Watch::new();
 
+/// One registered payload: where its allocation starts and how much of it is initialized.
 #[derive(Debug)]
 struct Record {
     label: &'static str,
-    address: usize,
+    at: *const u8,
     len: usize,
-    freed: bool,
-    #[cfg(target_os = "linux")]
-    observation: Option<Observation>,
-}
-
-struct State {
-    active: bool,
-    records: Vec<Record>,
 }
 
 thread_local! {
-    static STATE: RefCell<State> = const {
-        RefCell::new(State { active: false, records: Vec::new() })
-    };
-    #[cfg(target_os = "linux")]
-    static READING: Cell<bool> = const { Cell::new(false) };
-    #[cfg(target_os = "linux")]
-    static REENTERED: Cell<bool> = const { Cell::new(false) };
-}
-
-struct Observing;
-
-#[cfg(target_os = "linux")]
-fn read_reentered_allocator() -> bool {
-    READING
-        .try_with(|reading| {
-            if reading.get() {
-                let _ = REENTERED.try_with(|flag| flag.set(true));
-                true
-            } else {
-                false
-            }
-        })
-        .unwrap_or(false)
-}
-
-// SAFETY: allocations and physical frees use System unchanged. The source allocation is never
-// dereferenced through Rust in dealloc: Linux copies its registered byte prefix through a
-// preopened /proc/self/mem descriptor into initialized stack storage before System frees it.
-// Reading even a previously initialized prefix as a Rust slice at dealloc is not justified.
-// No allocation capacity, unrelated allocation, object padding or physically freed memory is read.
-// These synchronous resolver tests register and drop payloads on the same test thread.
-// The registry itself can reallocate under a RefCell borrow; try_borrow_mut then skips that
-// metadata allocation. Registered payloads are never dropped while that borrow is held.
-unsafe impl GlobalAlloc for Observing {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        #[cfg(target_os = "linux")]
-        read_reentered_allocator();
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        #[cfg(target_os = "linux")]
-        let reentered = read_reentered_allocator();
-        #[cfg(not(target_os = "linux"))]
-        let reentered = false;
-        let _ = STATE.try_with(|state| {
-            if reentered {
-                return;
-            }
-            let Ok(mut state) = state.try_borrow_mut() else {
-                return;
-            };
-            if !state.active {
-                return;
-            }
-            for record in state
-                .records
-                .iter_mut()
-                .filter(|record| !record.freed && record.address == ptr as usize)
-            {
-                record.freed = true;
-                #[cfg(target_os = "linux")]
-                let _ = READING.try_with(|reading| {
-                    reading.set(true);
-                    record.observation = Some(observe(record.address, record.len, layout.size()));
-                    reading.set(false);
-                });
-            }
-        });
-        unsafe { System.dealloc(ptr, layout) }
-    }
-}
-
-#[global_allocator]
-static ALLOCATOR: Observing = Observing;
-
-#[cfg(target_os = "linux")]
-fn observe(address: usize, len: usize, allocation_size: usize) -> Observation {
-    if len > allocation_size || address.checked_add(len).is_none() {
-        return Observation::Bounds;
-    }
-    let Some(memory) = MEMORY.get() else {
-        return Observation::MissingReader;
-    };
-    let Ok(address) = u64::try_from(address) else {
-        return Observation::Bounds;
-    };
-    let mut chunk = [0_u8; 4096];
-    let mut offset = 0;
-    let mut wiped = true;
-    while offset < len {
-        let count = chunk.len().min(len - offset);
-        let Some(at) = address.checked_add(offset as u64) else {
-            return Observation::Bounds;
-        };
-        match memory.read_at(&mut chunk[..count], at) {
-            Ok(read) if read == count => {
-                wiped &= chunk[..count].iter().all(|byte| *byte == 0);
-                offset += count;
-            }
-            Ok(_) => return Observation::ShortRead,
-            Err(_) => return Observation::ReadError,
-        }
-    }
-    if wiped {
-        Observation::Wiped
-    } else {
-        Observation::Unwiped
-    }
+    /// The payloads registered while this thread runs a [`Probe`]; `None` while none runs.
+    static REGISTRY: RefCell<Option<Vec<Record>>> = const { RefCell::new(None) };
 }
 
 /// Register only an initialized Vec/String/OsString byte payload, at its allocation's start. The
-/// caller retains ordinary ownership and must not retype or make the registered prefix
-/// uninitialized.
+/// caller retains ordinary ownership; nothing is read through the registration.
 pub(super) fn watch(label: &'static str, bytes: &[u8]) {
     if bytes.is_empty() {
         return;
     }
-    STATE.with(|state| {
-        let mut state = state.borrow_mut();
-        if !state.active {
+    let at = bytes.as_ptr();
+    REGISTRY.with(|registry| {
+        let mut registry = registry.borrow_mut();
+        let Some(records) = registry.as_mut() else {
             return;
-        }
-        let address = bytes.as_ptr() as usize;
-        if let Some(record) = state
-            .records
+        };
+        if let Some(record) = records
             .iter_mut()
-            .find(|record| !record.freed && record.address == address && record.label == label)
+            .find(|record| record.at == at && record.label == label)
         {
             record.len = record.len.max(bytes.len());
         } else {
-            state.records.push(Record {
+            records.push(Record {
                 label,
-                address,
+                at,
                 len: bytes.len(),
-                freed: false,
-                #[cfg(target_os = "linux")]
-                observation: None,
             });
         }
     });
@@ -181,215 +60,255 @@ pub(super) fn watch(label: &'static str, bytes: &[u8]) {
 
 /// Register the payload that starts at `start`'s allocation and runs through the end of `through`
 /// (a later slice of the same allocation), so a slice held at an offset of one wiped buffer is still
-/// observed: the whole prefix up to and including it must be wiped when the buffer is freed.
+/// registered: the whole prefix up to and including it is the payload.
 pub(super) fn watch_through(label: &'static str, start: &[u8], through: &[u8]) {
     let end = (through.as_ptr() as usize).saturating_add(through.len());
     let len = end.saturating_sub(start.as_ptr() as usize);
     if through.is_empty() || len < start.len() {
         return;
     }
-    STATE.with(|state| {
-        let mut state = state.borrow_mut();
-        if !state.active {
+    REGISTRY.with(|registry| {
+        let mut registry = registry.borrow_mut();
+        let Some(records) = registry.as_mut() else {
             return;
-        }
-        state.records.push(Record {
+        };
+        records.push(Record {
             label,
-            address: start.as_ptr() as usize,
+            at: start.as_ptr(),
             len,
-            freed: false,
-            #[cfg(target_os = "linux")]
-            observation: None,
         });
     });
 }
 
-pub(super) struct Probe;
+/// Inside a [`Probe`]: the payload last registered as `label` is the scope's one named block, its
+/// registered prefix read as it is freed ([`Report::block`]). The last call wins.
+pub(super) fn block_of(label: &str) {
+    let named = REGISTRY.with(|registry| {
+        registry.borrow().as_ref().and_then(|records| {
+            records
+                .iter()
+                .rev()
+                .find(|record| record.label == label)
+                .map(|record| (record.at, record.len))
+        })
+    });
+    let (at, len) = named.unwrap_or_else(|| panic!("no payload was registered for {label}"));
+    ALLOCATOR.block(at, len);
+}
 
-impl Probe {
-    pub(super) fn start() -> Self {
-        #[cfg(target_os = "linux")]
-        MEMORY
-            .get_or_init(|| File::open("/proc/self/mem").expect("open the Linux memory observer"));
-        STATE.with(|state| {
-            let mut state = state.borrow_mut();
-            assert!(!state.active, "one probe per test thread");
-            state.records.clear();
-            state.active = true;
+/// This thread's registrations, kept while a [`Probe`] runs and dropped however it ends.
+struct Registering;
+
+impl Registering {
+    fn start() -> Self {
+        REGISTRY.with(|registry| {
+            let mut registry = registry.borrow_mut();
+            assert!(registry.is_none(), "one probe per test thread");
+            *registry = Some(Vec::with_capacity(64));
         });
-        #[cfg(target_os = "linux")]
-        REENTERED.with(|flag| flag.set(false));
         Self
     }
 
-    pub(super) fn finish(self) -> Report {
-        let records = STATE.with(|state| {
-            let mut state = state.borrow_mut();
-            state.active = false;
-            std::mem::take(&mut state.records)
-        });
-        #[cfg(target_os = "linux")]
-        assert!(
-            !REENTERED.with(|flag| flag.replace(false)),
-            "the memory read reentered the allocator"
-        );
-        Report(records)
+    fn finish(self) -> Vec<Record> {
+        REGISTRY
+            .with(|registry| registry.borrow_mut().take())
+            .unwrap_or_default()
     }
 }
 
-impl Drop for Probe {
+impl Drop for Registering {
     fn drop(&mut self) {
-        let _ = STATE.try_with(|state| {
-            let mut state = state.borrow_mut();
-            state.active = false;
-            state.records.clear();
+        let _ = REGISTRY.try_with(|registry| {
+            if let Ok(mut registry) = registry.try_borrow_mut() {
+                *registry = None;
+            }
         });
     }
 }
 
-pub(super) struct Report(Vec<Record>);
+/// One wipe proof's scope.
+pub(super) struct Probe;
+
+impl Probe {
+    /// Runs `f` with every block this thread frees meanwhile scanned for `canary` (the secret the
+    /// test planted) and every payload registration kept.
+    pub(super) fn run(canary: &'static [u8], f: impl FnOnce()) -> Report {
+        Self::keeping(canary, f).1
+    }
+
+    /// [`Probe::run`], answering what `f` answered: it is dropped after the scope, so a value the
+    /// test owns that holds its own copy of the secret (an answer owning the loans that lent it)
+    /// is never scanned.
+    pub(super) fn keeping<R>(canary: &'static [u8], f: impl FnOnce() -> R) -> (R, Report) {
+        let registering = Registering::start();
+        let mut kept = None;
+        let freed = ALLOCATOR.armed_here(canary, || kept = Some(f()));
+        let records = registering.finish();
+        (kept.expect("the scope ran"), Report { records, freed })
+    }
+}
+
+/// What one [`Probe`] saw: the payloads registered, and what the scope freed.
+pub(super) struct Report {
+    records: Vec<Record>,
+    freed: Freed,
+}
 
 impl Report {
-    pub(super) fn assert_wiped_on_linux(&self, labels: &[&str]) {
+    /// Each of `labels` was registered, some payload was, and no block freed in the scope (a
+    /// grown buffer's old block included) still held the planted secret.
+    pub(super) fn assert_wiped(&self, labels: &[&str]) {
         for label in labels {
             assert!(
-                self.0.iter().any(|record| record.label == *label),
+                self.records.iter().any(|record| record.label == *label),
                 "no initialized payload was registered for {label}: {:?}",
-                self.0
+                self.records
             );
         }
-        assert!(!self.0.is_empty(), "the probe must observe a payload");
-        for record in &self.0 {
-            assert!(
-                record.freed,
-                "payload destruction was not observed: {record:?}"
-            );
-            #[cfg(target_os = "linux")]
-            assert_eq!(
-                record.observation,
-                Some(Observation::Wiped),
-                "complete OS observation must find a wiped payload: {record:?}"
-            );
-        }
-        #[cfg(not(target_os = "linux"))]
-        eprintln!("memory-proof gap: this platform checks behavior and matched frees only; byte wiping requires the Linux /proc/self/mem observer");
+        assert!(!self.records.is_empty(), "the probe must observe a payload");
+        assert_eq!(
+            self.freed.blocks_containing_canary, 0,
+            "every block freed in the scope is wiped of the planted secret: {:?}",
+            self.freed
+        );
     }
 
     pub(super) fn allocations(&self) -> usize {
-        self.0.len()
+        self.records.len()
     }
 
     pub(super) fn allocations_for(&self, label: &str) -> usize {
-        self.0.iter().filter(|record| record.label == label).count()
+        self.records
+            .iter()
+            .filter(|record| record.label == label)
+            .count()
+    }
+
+    /// What the block named by [`block_of`] held as it was freed; `None` if it was not freed in
+    /// the scope.
+    pub(super) fn block(&self) -> Option<Block> {
+        self.freed.block
+    }
+
+    /// What the scope freed.
+    pub(super) fn freed(&self) -> Freed {
+        self.freed
     }
 }
 
 #[test]
-#[cfg(target_os = "linux")]
 fn an_unwiped_payload_is_detected_without_reading_its_spare_capacity() {
-    let probe = Probe::start();
-    let mut payload = Vec::with_capacity(16_384);
-    payload.resize(8193, 0);
-    payload[8192] = b'!';
-    watch("control", &payload);
+    let report = Probe::run(b"!", || {
+        let mut payload = Vec::with_capacity(16_384);
+        payload.resize(8193, 0);
+        payload[8192] = b'!';
+        watch("control", &payload);
+        block_of("control");
 
-    drop(Vec::<u8>::with_capacity(8192));
-    drop(payload);
-    let report = probe.finish();
+        drop(Vec::<u8>::with_capacity(8192));
+        drop(payload);
+    });
     assert_eq!(report.allocations(), 1);
     assert_eq!(report.allocations_for("control"), 1);
-    assert!(report.0[0].freed, "the negative control was actually freed");
+    assert!(
+        report.block().is_some(),
+        "the negative control was actually freed"
+    );
     assert_eq!(
-        report.0[0].observation,
-        Some(Observation::Unwiped),
+        report.block(),
+        Some(Block {
+            nonzero: true,
+            canary: true
+        }),
         "a complete read must detect the nonzero byte in the final chunk"
+    );
+    assert!(
+        report.freed().blocks_containing_canary >= 1,
+        "the scan finds the unwiped payload too"
     );
 }
 
 #[test]
 fn a_held_payload_has_a_matched_free_and_is_wiped_on_linux() {
-    let probe = Probe::start();
-    let mut payload = Vec::with_capacity(16_384);
-    payload.resize(8193, b'!');
-    watch("held control", &payload);
-    drop(busbar_contract::abi::sdk::cred::Held::new(payload));
-    let report = probe.finish();
+    let report = Probe::run(b"!!!!!!!!!!!!!!!!", || {
+        let mut payload = Vec::with_capacity(16_384);
+        payload.resize(8193, b'!');
+        watch("held control", &payload);
+        block_of("held control");
+        drop(busbar_contract::abi::sdk::cred::Held::new(payload));
+    });
     assert_eq!(report.allocations(), 1);
     assert_eq!(report.allocations_for("held control"), 1);
-    report.assert_wiped_on_linux(&["held control"]);
+    assert_eq!(
+        report.block(),
+        Some(Block {
+            nonzero: false,
+            canary: false
+        }),
+        "the held payload's own free is observed, wiped"
+    );
+    report.assert_wiped(&["held control"]);
 }
 
 #[test]
 fn a_live_payload_has_no_deallocation_receipt() {
-    let probe = Probe::start();
     let payload = b"still owned".to_vec();
-    watch("live", &payload);
-    let report = probe.finish();
+    let report = Probe::run(b"still owned", || {
+        watch("live", &payload);
+        block_of("live");
+    });
     assert_eq!(report.allocations(), 1);
-    assert!(
-        !report.0[0].freed,
+    assert_eq!(
+        report.block(),
+        None,
         "registration is not a destruction receipt"
     );
     drop(payload);
 }
 
 /// The actual Encode slot must release its normalized target on both success and every later
-/// refusal path.
+/// refusal path. It is entered through the plugin test facade's host (core's real dispatcher); the
+/// loans that lend the target own a copy of it, so each answer (which owns its loans) is dropped
+/// after the scope.
 #[test]
 fn encode_keeps_target_wiping_custody_on_success_short_sink_and_invalid_fields() {
-    use busbar_contract::abi::mechanism::call::{AbiStr, Field, Outcome};
-    use busbar_contract::abi::transport::{slot, EncodeIn, FramerOut, Ops};
+    use busbar_contract::abi::mechanism::call::Outcome;
+    use busbar_contract::abi::transport::{slot, EncodeIn};
+    use busbar_plugin_test::{Called, Host, Image, Loans, Transport};
     let target = format!(
         "/credential-{}/../target?key={}",
         " ".repeat(1024),
         "target-secret".repeat(100)
     );
+    let host = Host::new(busbar_contract::services::test_caller_binding());
+    let mut t = host
+        .open(Image::<Transport>::linked(crate::door::door), "http", b"")
+        .expect("the door opens");
     for (capacity, invalid_field) in [(16_384, false), (0, false), (16_384, true)] {
-        let mut wire = vec![0_u8; capacity];
-        let field = Field {
-            name: AbiStr {
-                ptr: b"bad:name".as_ptr(),
-                len: 8,
-            },
-            value: AbiStr {
-                ptr: b"value".as_ptr(),
-                len: 5,
-            },
-        };
-        // SAFETY: these are plain C ABI records; all zero fields are valid absent values. The
-        // target, optional field and initialized output storage stay live across the slot call.
-        let (mut input, mut output): (EncodeIn, FramerOut) = unsafe { std::mem::zeroed() };
-        input.head.size = std::mem::size_of::<EncodeIn>() as u32;
-        input.head.op = slot::ENCODE;
-        output.head.size = std::mem::size_of::<FramerOut>() as u32;
-        input.method = AbiStr {
-            ptr: b"GET".as_ptr(),
-            len: 3,
-        };
-        input.target = AbiStr {
-            ptr: target.as_ptr(),
-            len: target.len(),
-        };
+        let mut i = Loans::<EncodeIn>::new();
+        let mut wire = None;
+        i.method(b"GET").target(target.as_bytes());
         if invalid_field {
-            input.fields = std::ptr::from_ref(&field);
-            input.fields_len = 1;
+            i.fields(|list| {
+                list.push(|f| {
+                    f.name(b"bad:name").value(b"value");
+                });
+            });
         }
-        input.sink.wire = wire.as_mut_ptr();
-        input.sink.wire_cap = wire.len();
-        // SAFETY: the linked door and its ops are static ABI records owned by this crate.
-        let ops = unsafe { &*(*crate::door::door()).ops().cast::<Ops>() };
-        let probe = Probe::start();
-        // SAFETY: EncodeIn/FramerOut are this linked table's exact ENCODE frames; field, target,
-        // body and writable wire storage remain owned and live until this synchronous call returns.
-        // ENCODE is stateless and permits the null instance used here.
-        let result = unsafe {
-            ops.encode.expect("Encode is served")(
-                std::ptr::null_mut(),
-                std::ptr::from_ref(&input).cast(),
-                std::ptr::from_mut(&mut output).cast(),
-            )
-        }
-        .outcome();
+        i.sink(|s| {
+            if capacity != 0 {
+                wire = Some(s.wire(capacity));
+            }
+        });
+        let (called, report) = Probe::keeping(b"target-secret", || t.call::<{ slot::ENCODE }>(i));
+        let a = match called {
+            Called::Ready(a) => a,
+            Called::Pending(p) => {
+                p.leak_loans();
+                panic!("ENCODE answered SHORT");
+            }
+        };
+        let result = a.outcome();
         assert_eq!(
             result,
             if capacity != 0 && !invalid_field {
@@ -398,15 +317,16 @@ fn encode_keeps_target_wiping_custody_on_success_short_sink_and_invalid_fields()
                 Outcome::Failed
             }
         );
+        let wire_len = a.get(|o| o.yielded).wire_len;
         if result == Outcome::Ready {
-            assert!(wire[..output.yielded.wire_len as usize]
+            let wire = a.read(wire.as_ref().expect("a wire was lent"));
+            assert!(wire[..wire_len as usize]
                 .windows(13)
                 .any(|bytes| bytes == b"target-secret"));
         } else {
-            assert_eq!(output.yielded.wire_len, 0);
+            assert_eq!(wire_len, 0);
         }
-        probe
-            .finish()
-            .assert_wiped_on_linux(&["target filtered", "target path", "target encoded"]);
+        drop(a);
+        report.assert_wiped(&["target filtered", "target path", "target encoded"]);
     }
 }
