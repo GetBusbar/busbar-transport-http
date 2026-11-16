@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use busbar_plugin_abi::fail::{refused::R_CONFIG, Fail};
 use serde::Deserialize;
-use sonic_rs::Value;
+use sonic_rs::{JsonValueTrait, Value};
 
 /// `advanced.upstream_h2_prior_knowledge`.
 const H2_PRIOR_KNOWLEDGE: &str = "advanced.upstream_h2_prior_knowledge";
