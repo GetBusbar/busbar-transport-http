@@ -198,14 +198,6 @@ impl Hub {
         self.lock().events.push_back(event);
     }
 
-    /// The next stream id.
-    pub(crate) fn allocate(&self) -> u64 {
-        let mut st = self.lock();
-        let id = st.next;
-        st.next += 1;
-        id
-    }
-
     /// Whether `stream` was ever allocated.
     pub(crate) fn known(&self, stream: u64) -> bool {
         let st = self.lock();
