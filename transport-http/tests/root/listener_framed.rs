@@ -1548,130 +1548,100 @@ async fn answer(s: &mut tokio::net::TcpStream) -> String {
 
 #[tokio::test]
 async fn the_data_listener_is_served_through_its_framers_accept_side() {
-    let _publishing = anonymous_policy().await;
-    let observed = ObservedDoor::new(actual_transport(busbar_transport_http::door));
-    let door: Arc<dyn FramerDoor> = observed.clone();
-    let framer = data_framer(Arc::new(move |scheme| {
-        (scheme == DATA_SCHEME).then(|| door.clone())
-    }))
-    .unwrap();
-    let declared = framer
-        .guests()
-        .expect("the listener publishes its guest lines");
-    assert_eq!(
-        declared
-            .lines()
-            .iter()
-            .map(|line| (line.line, line.points, !line.auth.is_none()))
-            .collect::<Vec<_>>(),
-        vec![(0, 0, true)],
-        "the sealed single anonymous declaration uses ordinal zero and a host-issued auth handle"
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("binds");
-    let addr = listener.local_addr().expect("bound");
-    let router = Router::new().route("/hello", axum::routing::get(|| async { "hi" }));
-    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let served = tokio::spawn(super::super::serve_admitted_framed(
-        super::super::SocketAdmits::new(listener),
-        router,
-        None,
-        async {
-            let _ = stopped.await;
+    // TST-2 native fixture migration: this was a public anonymous route, not a
+    // plane task. Use the actual captured /livez declaration and its two-byte
+    // response; the native fixture checks the bound public route authority.
+    let observed = Arc::new(std::sync::Mutex::new(None));
+    let wrapped = observed.clone();
+    crate::tests::native_listener::with_real_http(
+        move |port| {
+            let port = native_listener_observer::ObservedNativeHttp::new(port);
+            *wrapped.lock().unwrap() = Some(port.clone());
+            Some(port)
         },
-        None,
-        Some(framer),
-    ));
-    let mut s = tokio::net::TcpStream::connect(addr)
-        .await
-        .expect("connects");
-    s.write_all(b"GET /hello HTTP/1.1\r\nhost: t\r\n\r\n")
-        .await
-        .expect("writes");
-    let got = answer(&mut s).await;
-    assert!(got.starts_with("HTTP/1.1 200 OK\r\n"), "{got:?}");
-    assert!(got.contains("content-length: 2\r\n"), "{got:?}");
-    assert!(got.ends_with("\r\n\r\nhi"), "{got:?}");
-    assert_eq!(
-        observed.count(|call| matches!(call, ObservedCall::Emit { status: 200, .. })),
-        1,
-        "the response head went down through the actual framer exactly once"
-    );
-    assert_eq!(
-        observed.count(|call| matches!(
-            call,
-            ObservedCall::Begin {
-                side: busbar_contract::abi::transport::SIDE_ACCEPT,
-                lines: 1
-            }
-        )),
-        1,
-        "the actual framing begins on the accepting side lent the checked anonymous guest line"
-    );
-
-    s.write_all(b"GET /hello HTTP/1.1\r\nhost: t\r\n\r\n")
-        .await
-        .unwrap();
-    let second = answer(&mut s).await;
-    assert!(second.starts_with("HTTP/1.1 200 OK\r\n"), "{second:?}");
-    assert!(second.ends_with("\r\n\r\nhi"), "{second:?}");
-    drop(s);
-    let _ = stop.send(());
-    tokio::time::timeout(Duration::from_secs(10), served)
-        .await
-        .expect("the listener drains")
-        .expect("joins")
-        .expect("serves");
+        move |addr| async move {
+            let observed = observed.lock().unwrap().as_ref().unwrap().clone();
+            let mut s = tokio::net::TcpStream::connect(addr)
+                .await
+                .expect("connects");
+            s.write_all(b"GET /livez HTTP/1.1\r\nhost: t\r\n\r\n")
+                .await
+                .expect("writes");
+            let got = answer(&mut s).await;
+            assert!(got.starts_with("HTTP/1.1 200 OK\r\n"), "{got:?}");
+            assert!(got.contains("content-length: 2\r\n"), "{got:?}");
+            assert!(got.ends_with("\r\n\r\nok"), "{got:?}");
+            assert_eq!(got.split_once("\r\n\r\n").unwrap().1, "ok");
+            assert_eq!(
+                observed.response_heads(200),
+                1,
+                "the response head went down through the actual framer exactly once"
+            );
+            assert_eq!(
+                observed.accepting_begins(),
+                1,
+                "the actual native framing begins on the accepting side exactly once"
+            );
+            s.write_all(b"GET /livez HTTP/1.1\r\nhost: t\r\n\r\n")
+                .await
+                .unwrap();
+            let second = answer(&mut s).await;
+            assert!(second.starts_with("HTTP/1.1 200 OK\r\n"), "{second:?}");
+            assert!(second.contains("content-length: 2\r\n"), "{second:?}");
+            assert!(second.ends_with("\r\n\r\nok"), "{second:?}");
+            assert_eq!(second.split_once("\r\n\r\n").unwrap().1, "ok");
+            assert_eq!(observed.response_heads(200), 2);
+            assert_eq!(
+                observed.accepting_begins(),
+                1,
+                "keepalive reuses the original accepted session"
+            );
+            drop(s);
+        },
+    )
+    .await
+    .expect("the listener serves and drains its actual workers");
 }
+
+#[path = "native_listener_observer.rs"]
+mod native_listener_observer;
 
 #[tokio::test]
 async fn a_data_listener_without_an_accepting_framer_refuses_before_serving_http() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = socket.local_addr().unwrap();
     let routed = Arc::new(AtomicUsize::new(0));
     let seen = Arc::clone(&routed);
-    let router = Router::new().route(
-        "/probe",
-        axum::routing::get(move || {
+    let response = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let received = response.clone();
+    // An empty actual supplier table is refused by native planning before the
+    // helper can bind or invoke this socket exercise; no HTTP fallback exists.
+    let result = crate::tests::native_listener::with_real_http(
+        |_| None,
+        move |address| async move {
             seen.fetch_add(1, Ordering::SeqCst);
-            async { "must not bypass the transport" }
-        }),
-    );
-    let (stop, stopped) = tokio::sync::oneshot::channel();
-    let served = tokio::spawn(super::super::serve_admitted_framed(
-        super::super::SocketAdmits::new(socket),
-        router,
-        None,
-        async {
-            let _ = stopped.await;
+            if let Ok(mut client) = tokio::net::TcpStream::connect(address).await {
+                let _ = client
+                    .write_all(b"GET /probe HTTP/1.1\r\nhost: t\r\nconnection: close\r\n\r\n")
+                    .await;
+                let mut bytes = Vec::new();
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(10), client.read_to_end(&mut bytes))
+                        .await
+                        .expect("the server refuses or answers the connection");
+                *received.lock().unwrap() = bytes;
+            }
         },
-        None,
-        None,
-    ));
-    let mut response = Vec::new();
-    if let Ok(mut client) = tokio::net::TcpStream::connect(address).await {
-        let _ = client
-            .write_all(b"GET /probe HTTP/1.1\r\nhost: t\r\nconnection: close\r\n\r\n")
-            .await;
-
-        let _ = tokio::time::timeout(Duration::from_secs(10), client.read_to_end(&mut response))
-            .await
-            .expect("the server refuses or answers the connection");
-    }
-    let _ = stop.send(());
-    let result = tokio::time::timeout(Duration::from_secs(10), served)
-        .await
-        .unwrap()
-        .unwrap();
+    )
+    .await;
     let error =
         result.expect_err("a missing data framer must refuse, not select the core HTTP loop");
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
-    assert!(error.to_string().contains("accepting transport framer"));
+    assert!(error
+        .to_string()
+        .contains("no native transport declares this initial listener slot"));
     assert_eq!(routed.load(Ordering::SeqCst), 0);
-    assert!(response.is_empty());
+    assert!(response.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
