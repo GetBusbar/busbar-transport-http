@@ -20,7 +20,7 @@ use busbar_plugin_abi::kinds::transport::transport::{
     SH_END_STREAM,
 };
 use busbar_plugin_abi::memio::{MemExec, MemIo, Ran};
-use busbar_plugin_abi::records::{Full, Nested, Out, Pod, Writer};
+use busbar_plugin_abi::records::{Full, Nested, Out, Pod, U32s, Writer};
 use bytes::Bytes;
 use http::HeaderMap;
 use http_body::{Body, Frame, SizeHint};
@@ -457,6 +457,37 @@ impl Writer for Tap<'_, '_> {
             return Ok(());
         }
         self.w.put(t, body)
+    }
+    fn put_parts(&mut self, t: u16, parts: &[&[u8]]) -> Result<(), Full> {
+        if t == tag::WAKE_AT {
+            let mut ns = [0u8; 8];
+            let mut at = 0;
+            for part in parts {
+                let take = part.len().min(ns.len() - at);
+                ns[at..at + take].copy_from_slice(&part[..take]);
+                at += take;
+            }
+            if at == ns.len() {
+                self.wake = Some(u64::from_le_bytes(ns));
+            }
+            return Ok(());
+        }
+        self.w.put_parts(t, parts)
+    }
+    fn put_pod_nested<T: Pod>(
+        &mut self,
+        t: u16,
+        prefix: &T,
+        fill: impl FnOnce(&mut Nested<'_>) -> Result<(), Full>,
+    ) -> Result<(), Full> {
+        self.w.put_pod_nested(t, prefix, fill)
+    }
+    fn put_u32s(
+        &mut self,
+        t: u16,
+        fill: impl FnOnce(&mut U32s<'_>) -> Result<(), Full>,
+    ) -> Result<(), Full> {
+        self.w.put_u32s(t, fill)
     }
     fn put_pod<T: Pod>(&mut self, t: u16, v: &T) -> Result<(), Full> {
         self.w.put_pod(t, v)
