@@ -527,7 +527,7 @@ fn a_dialled_body_states_its_length_and_follows_the_head() {
 fn a_dialled_h2_request_is_pinned() {
     let mut head = Reply::new();
     head.put_text(generic::H_METHOD, "GET").expect("fits");
-    head.put_text(generic::H_PATH, "/v1/models/my model?alt=sse")
+    head.put_text(generic::H_PATH, "/x/my item?q=1")
         .expect("fits");
     head.put_text(generic::H_AUTHORITY, "peer.test")
         .expect("fits");
@@ -543,8 +543,8 @@ fn a_dialled_h2_request_is_pinned() {
             "505249202a20485454502f322e300d0a0d0a534d0d0a0d0a",
             "000018040000000000000200000000000400100000000500004000000600004000",
             "000004080000000000003f0001",
-            "00002601050000000182874186aca5b1749509049563b858a4f21684314fa5440a4f2168ff07",
-            "4260420b5383f963e7"
+            "00001e01050000000182874186aca5b1749509048d63cb14fa5440324b4ff9da00ff",
+            "5383f963e7"
         )
     );
 }
