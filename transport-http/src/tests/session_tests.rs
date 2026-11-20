@@ -836,3 +836,147 @@ fn the_idle_notice_is_refused_off_its_shape_and_on_a_dial() {
         .expect_err("a dial takes no idle notice");
     assert_eq!(fail.code(), R_INVALID);
 }
+
+// THE IDLE NOTICE AGAINST PIPELINED AND SPLIT REQUESTS. The notice lets go of hyper's connection only with no
+// stream open, no unread byte and the last four bytes read ending a head. These pin that no request is lost
+// or desynchronised by it: every byte sent is served, in order, whenever the notice falls.
+
+const GET_A: &[u8] = b"GET /a HTTP/1.1\r\nhost: t\r\n\r\n";
+const GET_B: &[u8] = b"GET /b HTTP/1.1\r\nhost: t\r\n\r\n";
+
+/// Answers `stream` with an empty 200 and pumps the conn: everything the two calls wrote or announced.
+fn answer_200(s: &mut ServerSession, now: u64, stream: u64) -> Answer {
+    let mut all = emit(
+        s,
+        now,
+        stream,
+        E_HEAD,
+        SH_END_STREAM,
+        status(200, &[]).as_bytes(),
+    );
+    let mut out = Reply::new();
+    s.timer(now, &mut out).expect("timer");
+    all.extend(read(&out));
+    all
+}
+
+/// Two requests in one read: the first is open, so the notice keeps hyper's connection; the second is served
+/// after the first is answered, as the conn's next stream, and the notice then lets go.
+#[test]
+fn a_pipelined_pair_survives_an_idle_notice_while_the_first_is_open() {
+    let mut s = accepted(1);
+    let mut both = GET_A.to_vec();
+    both.extend_from_slice(GET_B);
+    let first = ingest(&mut s, 2, &both);
+    assert_eq!(heads(&first)[0], (1, true));
+    assert_eq!(idle(&mut s, 3), Answer::new());
+    assert!(s.holders() > 1, "a conn with a stream open let go of hyper");
+    let mut seen = heads(&first);
+    let one = answer_200(&mut s, 4, 1);
+    assert!(
+        written(&one).starts_with(b"HTTP/1.1 200 OK\r\n"),
+        "{:?}",
+        dateless(&written(&one))
+    );
+    seen.extend(heads(&one));
+    // The second request is open now (its head may have come with the first read's answer or this one).
+    assert_eq!(
+        seen,
+        [(1, true), (2, true)],
+        "the pipelined request was lost"
+    );
+    assert_eq!(idle(&mut s, 5), Answer::new());
+    assert!(s.holders() > 1, "a conn with a stream open let go of hyper");
+    let two = answer_200(&mut s, 6, 2);
+    assert!(
+        written(&two).starts_with(b"HTTP/1.1 200 OK\r\n"),
+        "{:?}",
+        dateless(&written(&two))
+    );
+    assert_eq!(s.streams(), 0);
+    assert_eq!(idle(&mut s, 7), Answer::new());
+    assert_eq!(s.holders(), 1);
+    assert_eq!(heads(&ingest(&mut s, 8, GET_A)), [(3, true)]);
+}
+
+/// A whole request followed by the start of another in one read: the tail is not CRLFCRLF, so the notice
+/// keeps hyper's connection even after the first is answered; the rest of the second then completes it.
+#[test]
+fn a_whole_request_and_the_start_of_the_next_are_kept_through_the_notice() {
+    let mut s = accepted(1);
+    served_once(&mut s);
+    let mut chunk = GET_A.to_vec();
+    chunk.extend_from_slice(b"GET /b HTTP/1.1\r\nhost: t\r\n");
+    assert_eq!(heads(&ingest(&mut s, 4, &chunk)), [(2, true)]);
+    let one = answer_200(&mut s, 5, 2);
+    assert_eq!(heads(&one), []);
+    assert_eq!(idle(&mut s, 6), Answer::new());
+    assert!(s.holders() > 1, "a half-read head was let go");
+    assert_eq!(heads(&ingest(&mut s, 7, b"\r\n")), [(3, true)]);
+}
+
+/// A head split at every byte, with the notice between each pair of reads, is served once and whole, and the
+/// conn lets go when the head is answered.
+#[test]
+fn a_head_split_at_every_byte_is_served_once_through_idle_notices() {
+    let mut s = accepted(1);
+    served_once(&mut s);
+    let mut opened = Vec::new();
+    for (i, byte) in GET_A.chunks(1).enumerate() {
+        opened.extend(heads(&ingest(&mut s, 10 + i as u64, byte)));
+        assert_eq!(idle(&mut s, 10 + i as u64), Answer::new());
+        if opened.is_empty() {
+            assert!(s.holders() > 1, "a head part-read was let go at byte {i}");
+        }
+    }
+    assert_eq!(opened, [(2, true)], "the split request was lost or doubled");
+    let one = answer_200(&mut s, 100, 2);
+    assert!(
+        written(&one).starts_with(b"HTTP/1.1 200 OK\r\n"),
+        "{:?}",
+        dateless(&written(&one))
+    );
+    assert_eq!(idle(&mut s, 101), Answer::new());
+    assert_eq!(s.holders(), 1);
+}
+
+/// A head split exactly at its CRLFCRLF (the first read ends in CRLF CR, the next brings LF): the tail the
+/// notice sees is not CRLFCRLF until the head is whole, so nothing is let go in between.
+#[test]
+fn a_head_split_inside_its_final_crlfcrlf_is_not_let_go() {
+    let mut s = accepted(1);
+    served_once(&mut s);
+    let cut = GET_A.len() - 1;
+    assert_eq!(heads(&ingest(&mut s, 4, &GET_A[..cut])), []);
+    assert_eq!(idle(&mut s, 5), Answer::new());
+    assert!(s.holders() > 1, "a head ending CRLFCR was let go");
+    assert_eq!(heads(&ingest(&mut s, 6, &GET_A[cut..])), [(2, true)]);
+}
+
+/// A request whose body is still arriving (content-length stated, body not whole) keeps its stream open, so
+/// the notice keeps hyper's connection and the body arrives whole.
+#[test]
+fn a_body_still_arriving_is_kept_through_the_idle_notice() {
+    let mut s = accepted(1);
+    served_once(&mut s);
+    let head = b"POST /p HTTP/1.1\r\nhost: t\r\ncontent-length: 4\r\n\r\n";
+    let first = ingest(&mut s, 4, head);
+    assert_eq!(heads(&first).len(), 1);
+    assert_eq!(idle(&mut s, 5), Answer::new());
+    assert!(
+        s.holders() > 1,
+        "a conn with a body arriving let go of hyper"
+    );
+    let rest = ingest(&mut s, 6, b"ab");
+    assert_eq!(count(&rest, tag::CLOSE), 0);
+    assert_eq!(idle(&mut s, 7), Answer::new());
+    assert!(s.holders() > 1);
+    let end = ingest(&mut s, 8, b"cd");
+    let mut body = Vec::new();
+    for (t, b) in first.iter().chain(rest.iter()).chain(end.iter()) {
+        if *t == tag::STREAM_BODY {
+            body.extend_from_slice(&b[16..]);
+        }
+    }
+    assert_eq!(body, b"abcd", "the body was lost or desynchronised");
+}
