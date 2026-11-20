@@ -20,7 +20,7 @@ fn parts(req: http::Request<()>) -> http::request::Parts {
 fn an_accepted_request_head_is_records() {
     let req = http::Request::builder()
         .method("POST")
-        .uri("/v1/chat?stream=1")
+        .uri("/xx/echo?stream=1")
         .header("host", "api.example:8443")
         .header("x-a", "1")
         .header("x-a", "2")
@@ -42,7 +42,7 @@ fn an_accepted_request_head_is_records() {
         got,
         [
             "0x20 POST",
-            "0x21 /v1/chat?stream=1",
+            "0x21 /xx/echo?stream=1",
             "0x22 api.example:8443",
             "0x23 https",
             "pair x-a=1",
@@ -133,7 +133,7 @@ fn a_bad_response_head_is_refused() {
 fn core_request_head_is_read() {
     let mut w = Reply::new();
     w.put_text(generic::H_METHOD, "POST").unwrap();
-    w.put_text(generic::H_PATH, "/v1/messages").unwrap();
+    w.put_text(generic::H_PATH, "/x/submitted").unwrap();
     w.put_text(generic::H_AUTHORITY, "api.example").unwrap();
     w.put_text(generic::H_SCHEME, "HTTPS").unwrap();
     w.put_pair(generic::PAIR, "accept", b"*/*").unwrap();
@@ -141,11 +141,12 @@ fn core_request_head_is_read() {
         .unwrap();
     w.put_pod(generic::H_BODY_LEN, &U64Rec { value: 42 })
         .unwrap();
-    let head = read_request_head(w.as_bytes()).unwrap();
+    let head = read_request_head(w.as_bytes(), false).unwrap();
     assert_eq!(head.method, http::Method::POST);
-    assert_eq!(head.path, b"/v1/messages");
-    assert_eq!(head.authority.as_deref(), Some("api.example"));
-    assert_eq!(head.scheme.as_deref(), Some("https"));
+    assert_eq!(head.path, b"/x/submitted");
+    assert_eq!(head.authority, Some("api.example"));
+    // Read as handed: the dial states it lowercased (`a_dialled_h2_request_is_pinned`).
+    assert_eq!(head.scheme, Some("HTTPS"));
     assert_eq!(head.body_len, Some(42));
     assert_eq!(head.headers["accept"], "*/*");
 }
@@ -155,8 +156,98 @@ fn core_request_head_is_read() {
 fn a_dialled_head_needs_a_method_and_a_path() {
     let mut no_path = Reply::new();
     no_path.put_text(generic::H_METHOD, "GET").unwrap();
-    assert!(read_request_head(no_path.as_bytes()).is_err());
+    assert!(read_request_head(no_path.as_bytes(), false).is_err());
     let mut no_method = Reply::new();
     no_method.put_text(generic::H_PATH, "/").unwrap();
-    assert!(read_request_head(no_method.as_bytes()).is_err());
+    assert!(read_request_head(no_method.as_bytes(), false).is_err());
+}
+
+/// One sealed head record: `{ name_len: u32, len: u32 }` then the name.
+fn sealed_record(name: &[u8], len: u32) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&(name.len() as u32).to_le_bytes());
+    body.extend_from_slice(&len.to_le_bytes());
+    body.extend_from_slice(name);
+    body
+}
+
+fn sealed_head(records: &[(u16, Vec<u8>)]) -> Reply {
+    let mut w = Reply::new();
+    w.put_text(generic::H_METHOD, "POST").expect("fits");
+    w.put_text(generic::H_PATH, "/x/submitted").expect("fits");
+    for (tag, body) in records {
+        w.put(*tag, body).expect("fits");
+    }
+    w
+}
+
+/// A sealed value never enters the image: the head carries a filler of the stated length under the
+/// stated name, marked sensitive (the serializer writes no byte of a sensitive value on a labelled conn),
+/// and a sealed query pair is appended to the target as `name=` and a filler whose place is returned.
+#[test]
+fn sealed_head_records_become_fillers_marked_sensitive_in_slot_order() {
+    let head = sealed_head(&[
+        (crate::wire::H_SEALED_QUERY, sealed_record(b"key", 5)),
+        (crate::wire::H_SEALED_PAIR, sealed_record(b"x-api-key", 7)),
+    ]);
+    let read = read_request_head(head.as_bytes(), false).expect("a head");
+    assert_eq!(read.sealed_queries, [(&b"key"[..], 5)]);
+    assert_eq!(read.sealed_pairs, 1);
+    let value = read.headers.get("x-api-key").expect("the sealed line");
+    assert!(value.is_sensitive());
+    assert_eq!(value.len(), 7);
+
+    let mut target = b"/x/submitted".to_vec();
+    let spans = crate::wire::seal_target(&mut target, &read.sealed_queries);
+    assert_eq!(target, b"/x/submitted?key=xxxxx");
+    assert_eq!(spans, [(17, 5)]);
+}
+
+/// Slots are covered in the order the engine declared them, and the wire carries the target before the
+/// lines and each line where its name first appeared: a head whose order the wire could not keep is
+/// refused when it is read, never discovered as an uncovered slot.
+#[test]
+fn a_sealed_order_the_wire_cannot_keep_is_refused() {
+    let query_after_line = sealed_head(&[
+        (crate::wire::H_SEALED_PAIR, sealed_record(b"x-api-key", 7)),
+        (crate::wire::H_SEALED_QUERY, sealed_record(b"key", 5)),
+    ]);
+    assert!(read_request_head(query_after_line.as_bytes(), false).is_err());
+
+    let mut repeated = Reply::new();
+    repeated.put_text(generic::H_METHOD, "GET").expect("fits");
+    repeated.put_text(generic::H_PATH, "/").expect("fits");
+    repeated
+        .put_pair(generic::PAIR, "authorization", b"plain")
+        .expect("fits");
+    repeated
+        .put(
+            crate::wire::H_SEALED_PAIR,
+            &sealed_record(b"authorization", 9),
+        )
+        .expect("fits");
+    assert!(read_request_head(repeated.as_bytes(), false).is_err());
+
+    let zero = sealed_head(&[(crate::wire::H_SEALED_PAIR, sealed_record(b"x-api-key", 0))]);
+    assert!(read_request_head(zero.as_bytes(), false).is_err());
+}
+
+/// HTTP/2 states the authority itself: a `host` line is kept aside when the head is read, so no line is
+/// removed afterwards (a removal would move the last line, and with it a sealed slot's place).
+#[test]
+fn a_host_line_is_kept_aside_for_http2() {
+    let mut w = Reply::new();
+    w.put_text(generic::H_METHOD, "GET").expect("fits");
+    w.put_text(generic::H_PATH, "/").expect("fits");
+    w.put_pair(generic::PAIR, "host", b"peer.test")
+        .expect("fits");
+    w.put_pair(generic::PAIR, "accept", b"*/*").expect("fits");
+    let read = read_request_head(w.as_bytes(), true).expect("a head");
+    assert!(read.headers.get("host").is_none());
+    assert_eq!(
+        read.host.as_ref().map(http::HeaderValue::as_bytes),
+        Some(&b"peer.test"[..])
+    );
+    let kept = read_request_head(w.as_bytes(), false).expect("a head");
+    assert!(kept.headers.get("host").is_some() && kept.host.is_none());
 }

@@ -1,0 +1,3524 @@
+From c680d62ada5b67dfd10ae025afdca768289a86eb Mon Sep 17 00:00:00 2001
+From: Matthew Jackson <1085847+MattJackson@users.noreply.github.com>
+Date: Mon, 16 Nov 2026 18:53:41 -0800
+Subject: [PATCH 1/6] [red-proof h2::serialization] Describe chained DATA only
+ once at encoding
+
+---
+ src/codec/framed_write.rs | 44 +++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 44 insertions(+)
+
+diff --git a/src/codec/framed_write.rs b/src/codec/framed_write.rs
+index efd1966..43601e7 100644
+--- a/src/codec/framed_write.rs
++++ b/src/codec/framed_write.rs
+@@ -376,3 +376,47 @@ mod unstable {
+         }
+     }
+ }
++
++#[cfg(test)]
++mod serialization_tests {
++    use super::*;
++    use crate::serialization::{Event, Observer, ResponseState};
++    use std::sync::{Arc, Mutex};
++
++    #[derive(Debug, Default)]
++    struct Capture(Mutex<Vec<Event>>);
++    impl Observer for Capture {
++        fn record(&self, events: &[Event]) -> io::Result<()> {
++            self.0.lock().unwrap().extend_from_slice(events); Ok(())
++        }
++        fn bind(&self, _wire: u32, host: u64) -> io::Result<Arc<ResponseState>> {
++            Ok(Arc::new(ResponseState::new(host)))
++        }
++        fn reset(&self, _wire: u32) -> io::Result<()> { Ok(()) }
++        fn poll_release(&self, _host: u64, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
++            Poll::Ready(Ok(()))
++        }
++    }
++
++    #[tokio::test]
++    async fn chained_data_is_described_once_before_any_write() {
++        let capture = Arc::new(Capture::default());
++        let mut writer = FramedWrite::new(tokio::io::sink());
++        writer.set_observer(capture.clone());
++        let source = crate::serialization::Source::new(
++            Arc::new(ResponseState::new(47)), capture.clone());
++        writer.set_frame_source(Some(source));
++        let mut frame = frame::Data::new(1.into(), bytes::Bytes::from(vec![3; 4096]));
++        frame.set_end_stream(true);
++        writer.buffer(frame.into()).unwrap();
++        let events = capture.0.lock().unwrap().clone();
++        assert_eq!(&events[..4], &[
++            Event::ReleaseBarrier { stream: 47 },
++            Event::Span { stream: 47, payload: false, len: 9 },
++            Event::Span { stream: 47, payload: true, len: 4096 },
++            Event::End { stream: 47 },
++        ]);
++        futures_util::future::poll_fn(|cx| writer.flush(cx)).await.unwrap();
++        assert_eq!(capture.0.lock().unwrap().iter().filter(|e| matches!(e, Event::Span { payload: true, .. })).count(), 1);
++    }
++}
+-- 
+2.54.0 (Apple Git-157)
+
+
+From a8b6056eb1786b247f80b5bbbb3bba51782c1f27 Mon Sep 17 00:00:00 2001
+From: Matthew Jackson <1085847+MattJackson@users.noreply.github.com>
+Date: Mon, 16 Nov 2026 19:18:35 -0800
+Subject: [PATCH 2/6] [red-proof h2::terminal_release] Distinguish request
+ cleanup from peer reset
+
+---
+ tests/h2-tests/tests/server.rs | 80 ++++++++++++++++++++++++++++++++++
+ 1 file changed, 80 insertions(+)
+
+diff --git a/tests/h2-tests/tests/server.rs b/tests/h2-tests/tests/server.rs
+index 0457a45..55d569e 100644
+--- a/tests/h2-tests/tests/server.rs
++++ b/tests/h2-tests/tests/server.rs
+@@ -1936,3 +1936,83 @@ async fn remote_reset_does_not_panic_connection_driver() {
+         .expect("server task timed out")
+         .expect("server task panicked");
+ }
++
++#[tokio::test]
++async fn terminal_release_preserves_no_error_cleanup_and_sibling_progress() {
++    use h2::serialization::{Event, Observer, ResponseState};
++    use std::{io, sync::{Arc, Mutex}, task::{Context, Poll, Waker}};
++    #[derive(Debug, Default)]
++    struct Observed {
++        events: Mutex<Vec<Event>>,
++        bindings: Mutex<Vec<(u32, Arc<ResponseState>)>>,
++        release: Mutex<(bool, Option<Waker>)>,
++    }
++    impl Observer for Observed {
++        fn record(&self, events: &[Event]) -> io::Result<()> {
++            self.events.lock().unwrap().extend_from_slice(events); Ok(())
++        }
++        fn bind(&self, wire: u32, host: u64) -> io::Result<Arc<ResponseState>> {
++            let state = Arc::new(ResponseState::new(host));
++            self.bindings.lock().unwrap().push((wire, state.clone())); Ok(state)
++        }
++        fn reset(&self, wire: u32) -> io::Result<()> {
++            let state = self.bindings.lock().unwrap().iter().find(|(id, _)| *id == wire).map(|(_, state)| state.clone());
++            if let Some(state) = state { state.abort(self)?; } Ok(())
++        }
++        fn poll_release(&self, host: u64, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
++            let mut release = self.release.lock().unwrap();
++            if host == 99 || release.0 { return Poll::Ready(Ok(())); }
++            release.1 = Some(cx.waker().clone()); Poll::Pending
++        }
++    }
++    for peer_reset in [false, true] {
++        let observed = Arc::new(Observed::default());
++        let (io, mut client) = mock::new();
++        let client_observer = observed.clone();
++        let client = async move {
++            client.assert_server_handshake().await;
++            client.send_frame(frames::headers(1).request("POST", "https://example.com/held")).await;
++            client.send_frame(frames::headers(3).request("GET", "https://example.com/sibling").eos()).await;
++            client.recv_frame(frames::headers(1).response(200)).await;
++            client.recv_frame(frames::headers(3).response(200).eos()).await;
++            client.send_frame(frames::ping([9; 8])).await;
++            client.recv_frame(frames::ping([9; 8]).pong()).await;
++            assert!(!client_observer.events.lock().unwrap().iter().any(|e| matches!(e, Event::Abort { stream: 47 } | Event::End { stream: 47 })));
++            if peer_reset {
++                // Same reason, genuinely different source: this must abort.
++                client.send_frame(frames::reset(1).reason(Reason::NO_ERROR)).await;
++                client.send_frame(frames::ping([10; 8])).await;
++                client.recv_frame(frames::ping([10; 8]).pong()).await;
++            } else {
++                let wake = { let mut release = client_observer.release.lock().unwrap(); release.0 = true; release.1.take() };
++                if let Some(wake) = wake { wake.wake(); }
++                client.recv_frame(frames::data(1, &b"abc"[..]).eos()).await;
++                client.recv_frame(frames::reset(1).reason(Reason::NO_ERROR)).await;
++            }
++        };
++        let server_observer = observed.clone();
++        let server = async move {
++            let mut builder = server::Builder::new();
++            builder.serialization_observer(server_observer);
++            let mut srv = builder.handshake::<_, Bytes>(io).await.unwrap();
++            {
++                let (request, mut response) = srv.next().await.unwrap().unwrap();
++                response.bind_response_identity(47).unwrap();
++                let mut body = response.send_response(http::Response::new(()), false).unwrap();
++                body.send_data(Bytes::from_static(b"abc"), true).unwrap();
++                drop(request); // local normal request-half NO_ERROR cleanup
++            }
++            {
++                let (_request, mut response) = srv.next().await.unwrap().unwrap();
++                response.bind_response_identity(99).unwrap();
++                response.send_response(http::Response::new(()), true).unwrap();
++            }
++            assert!(srv.next().await.is_none());
++        };
++        join(client, server).await;
++        let events = observed.events.lock().unwrap();
++        assert_eq!(events.iter().filter(|e| matches!(e, Event::End { stream: 47 })).count(), usize::from(!peer_reset));
++        assert_eq!(events.iter().filter(|e| matches!(e, Event::Abort { stream: 47 })).count(), usize::from(peer_reset));
++        assert_eq!(events.iter().filter(|e| matches!(e, Event::Quiescent { stream: 47 })).count(), 1);
++    }
++}
+-- 
+2.54.0 (Apple Git-157)
+
+
+From 45b907798147b992b03334e500fdedc8d7e29a40 Mon Sep 17 00:00:00 2001
+From: Matthew Jackson <1085847+MattJackson@users.noreply.github.com>
+Date: Mon, 16 Nov 2026 19:27:26 -0800
+Subject: [PATCH 3/6] Gate terminal frames before scheduling and report exact
+ H2 serialization
+
+---
+ src/codec/error.rs              |   3 +
+ src/codec/framed_write.rs       | 254 ++++++++++++++++++++++++++++++--
+ src/codec/mod.rs                |  13 ++
+ src/lib.rs                      |   2 +
+ src/proto/connection.rs         |   3 +-
+ src/proto/streams/prioritize.rs |  96 +++++++++++-
+ src/proto/streams/send.rs       |  10 +-
+ src/proto/streams/stream.rs     |  28 +++-
+ src/proto/streams/streams.rs    |  68 ++++++++-
+ src/serialization.rs            | 136 +++++++++++++++++
+ src/server.rs                   |  39 +++++
+ tests/h2-tests/tests/server.rs  | 108 +++++++++++---
+ 12 files changed, 712 insertions(+), 48 deletions(-)
+ create mode 100644 src/serialization.rs
+
+diff --git a/src/codec/error.rs b/src/codec/error.rs
+index 3bcd132..a83b189 100644
+--- a/src/codec/error.rs
++++ b/src/codec/error.rs
+@@ -12,6 +12,8 @@ pub enum SendError {
+ /// Errors caused by users of the library
+ #[derive(Debug)]
+ pub enum UserError {
++    /// The exact serialization observer rejected a batch.
++    Serialization,
+     /// The stream ID is no longer accepting frames.
+     InactiveStreamId,
+ 
+@@ -88,6 +90,7 @@ impl fmt::Display for UserError {
+         use self::UserError::*;
+ 
+         fmt.write_str(match *self {
++            Serialization => "serialization observer failed",
+             InactiveStreamId => "inactive stream",
+             UnexpectedFrameType => "unexpected frame type",
+             PayloadTooBig => "payload too big",
+diff --git a/src/codec/framed_write.rs b/src/codec/framed_write.rs
+index 43601e7..dd8da2c 100644
+--- a/src/codec/framed_write.rs
++++ b/src/codec/framed_write.rs
+@@ -30,6 +30,10 @@ pub struct FramedWrite<T, B> {
+ 
+ #[derive(Debug)]
+ struct Encoder<B> {
++    observer: Option<std::sync::Arc<dyn crate::serialization::Observer>>,
++    source: Option<crate::serialization::Source>,
++    continuation_end: bool,
++    poisoned: bool,
+     /// HPACK encoder
+     hpack: hpack::Encoder,
+ 
+@@ -92,6 +96,10 @@ where
+             inner,
+             final_flush_done: false,
+             encoder: Encoder {
++                observer: None,
++                source: None,
++                continuation_end: false,
++                poisoned: false,
+                 hpack: hpack::Encoder::default(),
+                 buf: Cursor::new(BytesMut::with_capacity(DEFAULT_BUFFER_CAPACITY)),
+                 next: None,
+@@ -131,7 +139,13 @@ where
+     /// `poll_ready` must be called first to ensure that a frame may be
+     /// accepted.
+     pub fn buffer(&mut self, item: Frame<B>) -> Result<(), UserError> {
+-        self.encoder.buffer(item)
++        match self.encoder.buffer(item) {
++            // Internal callers know protocol frames are valid and historically
++            // expect this method to succeed. Surface observer IO failure through
++            // poll_ready/flush instead, before any poisoned bytes can escape.
++            Err(UserError::Serialization) => Ok(()),
++            result => result,
++        }
+     }
+ 
+     /// Flush buffered data to the wire
+@@ -140,6 +154,12 @@ where
+         let _e = span.enter();
+ 
+         loop {
++            if self.encoder.poisoned {
++                return Poll::Ready(Err(io::Error::new(
++                    io::ErrorKind::Other,
++                    "serialization observer failed",
++                )));
++            }
+             while !self.encoder.is_empty() {
+                 let n = match self.encoder.next {
+                     Some(Next::Data(ref mut frame)) => {
+@@ -196,6 +216,19 @@ impl<B> Encoder<B>
+ where
+     B: Buf,
+ {
++    fn record(&mut self, events: &[crate::serialization::Event]) -> Result<(), UserError> {
++        if self.poisoned {
++            return Err(Serialization);
++        }
++        if let Some(observer) = &self.observer {
++            if observer.record(events).is_err() {
++                self.poisoned = true;
++                return Err(Serialization);
++            }
++        }
++        Ok(())
++    }
++
+     fn unset_frame(&mut self) -> ControlFlow {
+         // Clear internal buffer
+         self.buf.set_position(0);
+@@ -205,18 +238,44 @@ where
+         match self.next.take() {
+             Some(Next::Data(frame)) => {
+                 self.last_data_frame = Some(frame);
++                self.source.take();
+                 debug_assert!(self.is_empty());
+                 ControlFlow::Break
+             }
+             Some(Next::Continuation(frame)) => {
++                let host = self.source.as_ref().map_or(0, |source| source.identity());
++
+                 // Buffer the continuation frame, then try to write again
+                 let mut buf = limited_write_buf!(self);
+                 if let Some(continuation) = frame.encode(&mut buf) {
+                     self.next = Some(Next::Continuation(continuation));
+                 }
++                let len = self.buf.get_ref().len() as u64;
++                let event = crate::serialization::Event::Span {
++                    stream: host,
++                    payload: false,
++                    len,
++                };
++                let done = self.next.is_none();
++                let ending = done
++                    && self.continuation_end
++                    && self.source.as_ref().map_or(false, |s| !s.aborted());
++                if ending {
++                    let _ =
++                        self.record(&[event, crate::serialization::Event::End { stream: host }]);
++                } else {
++                    let _ = self.record(&[event]);
++                }
++                if done {
++                    self.source.take();
++                    self.continuation_end = false;
++                }
+                 ControlFlow::Continue
+             }
+-            None => ControlFlow::Break,
++            None => {
++                self.source.take();
++                ControlFlow::Break
++            }
+         }
+     }
+ 
+@@ -228,6 +287,32 @@ where
+ 
+         tracing::debug!(frame = ?item, "send");
+ 
++        use crate::serialization::Event;
++        let before = self.buf.get_ref().len();
++        let host = self.source.as_ref().map_or(0, |source| source.identity());
++        let mut ending = false;
++        let mut payload = None;
++        match &item {
++            Frame::Data(frame) => {
++                ending = frame.is_end_stream();
++                payload = Some(frame.payload().remaining());
++            }
++            Frame::Headers(frame) => {
++                ending = frame.is_end_stream();
++            }
++            _ => {}
++        }
++        if self.observer.is_some()
++            && matches!(&item, Frame::Data(_) | Frame::Headers(_))
++            && host == 0
++        {
++            self.poisoned = true;
++            return Err(Serialization);
++        }
++        // The scheduler must already have obtained terminal authorization.
++        if ending {
++            self.record(&[Event::ReleaseBarrier { stream: host }])?;
++        }
+         match item {
+             Frame::Data(mut v) => {
+                 // Ensure that the payload is not greater than the max frame.
+@@ -302,12 +387,48 @@ where
+                 tracing::trace!(rem = self.buf.remaining(), "encoded reset");
+             }
+         }
+-
++        let done = self.next.is_none() || payload.is_some();
++        let successful_end = ending && done && self.source.as_ref().map_or(false, |s| !s.aborted());
++        if let Some(len) = payload {
++            let header = Event::Span {
++                stream: host,
++                payload: false,
++                len: frame::HEADER_LEN as u64,
++            };
++            let body = Event::Span {
++                stream: host,
++                payload: true,
++                len: len as u64,
++            };
++            let end = Event::End { stream: host };
++            match (len != 0, successful_end) {
++                (true, true) => self.record(&[header, body, end])?,
++                (true, false) => self.record(&[header, body])?,
++                (false, true) => self.record(&[header, end])?,
++                (false, false) => self.record(&[header])?,
++            }
++        } else {
++            let span = Event::Span {
++                stream: host,
++                payload: false,
++                len: (self.buf.get_ref().len() - before) as u64,
++            };
++            if successful_end {
++                self.record(&[span, Event::End { stream: host }])?;
++            } else {
++                self.record(&[span])?;
++            }
++        }
++        self.continuation_end = ending && !done;
++        if self.next.is_none() {
++            self.source.take();
++        }
+         Ok(())
+     }
+ 
+     fn has_capacity(&self) -> bool {
+-        self.next.is_none()
++        !self.poisoned
++            && self.next.is_none()
+             && (self.buf.get_ref().capacity() - self.buf.get_ref().len()
+                 >= self.min_buffer_capacity)
+     }
+@@ -327,6 +448,20 @@ impl<B> Encoder<B> {
+ }
+ 
+ impl<T, B> FramedWrite<T, B> {
++    pub(crate) fn set_observer(
++        &mut self,
++        observer: std::sync::Arc<dyn crate::serialization::Observer>,
++    ) {
++        self.encoder.observer = Some(observer);
++    }
++    pub(crate) fn observer(&self) -> Option<std::sync::Arc<dyn crate::serialization::Observer>> {
++        self.encoder.observer.clone()
++    }
++    pub(crate) fn set_frame_source(&mut self, source: Option<crate::serialization::Source>) {
++        debug_assert!(self.encoder.source.is_none());
++        self.encoder.source = source;
++    }
++
+     /// Returns the max frame size that can be sent
+     pub fn max_frame_size(&self) -> usize {
+         self.encoder.max_frame_size()
+@@ -387,12 +522,18 @@ mod serialization_tests {
+     struct Capture(Mutex<Vec<Event>>);
+     impl Observer for Capture {
+         fn record(&self, events: &[Event]) -> io::Result<()> {
+-            self.0.lock().unwrap().extend_from_slice(events); Ok(())
++            self.0.lock().unwrap().extend_from_slice(events);
++            Ok(())
+         }
+         fn bind(&self, _wire: u32, host: u64) -> io::Result<Arc<ResponseState>> {
+             Ok(Arc::new(ResponseState::new(host)))
+         }
+-        fn reset(&self, _wire: u32) -> io::Result<()> { Ok(()) }
++        fn reset(&self, _wire: u32) -> io::Result<()> {
++            Ok(())
++        }
++        fn connection_error(&self) -> io::Result<()> {
++            Ok(())
++        }
+         fn poll_release(&self, _host: u64, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+             Poll::Ready(Ok(()))
+         }
+@@ -403,20 +544,101 @@ mod serialization_tests {
+         let capture = Arc::new(Capture::default());
+         let mut writer = FramedWrite::new(tokio::io::sink());
+         writer.set_observer(capture.clone());
+-        let source = crate::serialization::Source::new(
+-            Arc::new(ResponseState::new(47)), capture.clone());
++        let source =
++            crate::serialization::Source::new(Arc::new(ResponseState::new(47)), capture.clone());
+         writer.set_frame_source(Some(source));
+         let mut frame = frame::Data::new(1.into(), bytes::Bytes::from(vec![3; 4096]));
+         frame.set_end_stream(true);
+         writer.buffer(frame.into()).unwrap();
+         let events = capture.0.lock().unwrap().clone();
+-        assert_eq!(&events[..4], &[
+-            Event::ReleaseBarrier { stream: 47 },
+-            Event::Span { stream: 47, payload: false, len: 9 },
+-            Event::Span { stream: 47, payload: true, len: 4096 },
+-            Event::End { stream: 47 },
+-        ]);
+-        futures_util::future::poll_fn(|cx| writer.flush(cx)).await.unwrap();
+-        assert_eq!(capture.0.lock().unwrap().iter().filter(|e| matches!(e, Event::Span { payload: true, .. })).count(), 1);
++        assert_eq!(
++            &events[..4],
++            &[
++                Event::ReleaseBarrier { stream: 47 },
++                Event::Span {
++                    stream: 47,
++                    payload: false,
++                    len: 9
++                },
++                Event::Span {
++                    stream: 47,
++                    payload: true,
++                    len: 4096
++                },
++                Event::End { stream: 47 },
++            ]
++        );
++        std::future::poll_fn(|cx| writer.flush(cx)).await.unwrap();
++        assert_eq!(
++            capture
++                .0
++                .lock()
++                .unwrap()
++                .iter()
++                .filter(|e| matches!(e, Event::Span { payload: true, .. }))
++                .count(),
++            1
++        );
++    }
++    #[tokio::test]
++    async fn terminal_headers_end_only_after_the_last_continuation_unless_aborted() {
++        for aborted in [false, true] {
++            let capture = Arc::new(Capture::default());
++            let state = Arc::new(ResponseState::new(47));
++            let mut writer: FramedWrite<_, bytes::Bytes> = FramedWrite::new(tokio::io::sink());
++            writer.set_observer(capture.clone());
++            writer.set_frame_source(Some(crate::serialization::Source::new(
++                state.clone(),
++                capture.clone(),
++            )));
++            let response = http::Response::builder()
++                .header("large", "x".repeat(65536))
++                .body(())
++                .unwrap();
++            let frame = crate::server::Peer::convert_send_message(1.into(), response, true);
++            writer.buffer(frame.into()).unwrap();
++            assert!(!capture
++                .0
++                .lock()
++                .unwrap()
++                .iter()
++                .any(|e| matches!(e, Event::End { .. })));
++            if aborted {
++                state.abort(capture.as_ref()).unwrap();
++            }
++            std::future::poll_fn(|cx| writer.flush(cx)).await.unwrap();
++            let events = capture.0.lock().unwrap();
++            assert_eq!(
++                events
++                    .iter()
++                    .filter(|e| matches!(e, Event::End { stream: 47 }))
++                    .count(),
++                usize::from(!aborted)
++            );
++            assert!(
++                events
++                    .iter()
++                    .filter(|e| matches!(
++                        e,
++                        Event::Span {
++                            stream: 47,
++                            payload: false,
++                            ..
++                        }
++                    ))
++                    .count()
++                    > 1
++            );
++            assert!(!events
++                .iter()
++                .any(|e| matches!(e, Event::Span { payload: true, .. })));
++            assert_eq!(
++                events
++                    .iter()
++                    .filter(|e| matches!(e, Event::Quiescent { stream: 47 }))
++                    .count(),
++                1
++            );
++        }
+     }
+ }
+diff --git a/src/codec/mod.rs b/src/codec/mod.rs
+index d7aecee..c7e34e4 100644
+--- a/src/codec/mod.rs
++++ b/src/codec/mod.rs
+@@ -59,6 +59,19 @@ where
+ }
+ 
+ impl<T, B> Codec<T, B> {
++    pub(crate) fn set_observer(
++        &mut self,
++        observer: std::sync::Arc<dyn crate::serialization::Observer>,
++    ) {
++        self.framed_write().set_observer(observer);
++    }
++    pub(crate) fn observer(&self) -> Option<std::sync::Arc<dyn crate::serialization::Observer>> {
++        self.inner.get_ref().observer()
++    }
++    pub(crate) fn set_frame_source(&mut self, source: Option<crate::serialization::Source>) {
++        self.framed_write().set_frame_source(source);
++    }
++
+     /// Updates the max received frame size.
+     ///
+     /// The change takes effect the next time a frame is decoded. In other
+diff --git a/src/lib.rs b/src/lib.rs
+index c04742d..361d2d6 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -162,3 +162,5 @@ impl<T, F: FnMut(&mut Context<'_>) -> Poll<T>> Future for PollFn<F> {
+         (self.0)(cx)
+     }
+ }
++
++pub mod serialization;
+diff --git a/src/proto/connection.rs b/src/proto/connection.rs
+index bb72d60..ca0454c 100644
+--- a/src/proto/connection.rs
++++ b/src/proto/connection.rs
+@@ -154,7 +154,8 @@ where
+                 data_frame_budget: config.data_frame_budget,
+             }
+         }
+-        let streams = Streams::new(streams_config(&config));
++        let mut streams = Streams::new(streams_config(&config));
++        streams.set_observer(codec.observer());
+         let span = tracing::debug_span!(parent: None, "Connection", peer = %P::NAME);
+         span.follows_from(tracing::Span::current());
+         Connection {
+diff --git a/src/proto/streams/prioritize.rs b/src/proto/streams/prioritize.rs
+index 910b257..e531e45 100644
+--- a/src/proto/streams/prioritize.rs
++++ b/src/proto/streams/prioritize.rs
+@@ -24,6 +24,8 @@ use std::{
+ /// idle stream is opened first.
+ #[derive(Debug)]
+ pub(super) struct Prioritize {
++    release_blocked: store::Queue<stream::NextRelease>,
++    scheduled_source: Option<crate::serialization::Source>,
+     /// Queue of streams waiting for socket capacity to send a frame.
+     pending_send: store::Queue<stream::NextSend>,
+ 
+@@ -94,6 +96,8 @@ impl Prioritize {
+         tracing::trace!("Prioritize::new; flow={:?}", flow);
+ 
+         Prioritize {
++            release_blocked: store::Queue::new(),
++            scheduled_source: None,
+             pending_send: store::Queue::new(),
+             pending_capacity: store::Queue::new(),
+             pending_open: store::Queue::new(),
+@@ -410,7 +414,7 @@ impl Prioritize {
+     fn try_assign_capacity(&mut self, stream: &mut store::Ptr) {
+         // Streams over the max concurrent count should not have capacity assign to avoid starving the connection
+         // capacity for open streams
+-        if stream.is_pending_open {
++        if stream.is_pending_open || stream.is_release_blocked {
+             return;
+         }
+ 
+@@ -511,12 +515,41 @@ impl Prioritize {
+         store: &mut Store,
+         counts: &mut Counts,
+         dst: &mut Codec<T, Prioritized<B>>,
++        cx: &mut std::task::Context<'_>,
+     ) -> io::Result<BufferStatus>
+     where
+         T: AsyncWrite + Unpin,
+         B: Buf,
+     {
++        // Poll each held response once per connection wake. The separate
++        // intrusive queue owns no additional payload or connection flow credit.
++        let mut waiting = store::Queue::<stream::NextRelease>::new();
++        while let Some(mut stream) = self.release_blocked.pop(store) {
++            let ready = match stream.response_source.as_ref() {
++                None => true,
++                Some(source) => match source.poll_release(cx) {
++                    std::task::Poll::Pending => false,
++                    std::task::Poll::Ready(Ok(())) => true,
++                    std::task::Poll::Ready(Err(_)) => {
++                        source.abort();
++                        self.clear_queue(buffer, &mut stream);
++                        stream.set_reset(Reason::CANCEL, Initiator::Library);
++                        let reset = frame::Reset::new(stream.id, Reason::CANCEL);
++                        stream.pending_send.push_front(buffer, reset.into());
++                        true
++                    }
++                },
++            };
++            if ready {
++                self.try_assign_capacity(&mut stream);
++                self.pending_send.push(&mut stream);
++            } else {
++                waiting.push(&mut stream);
++            }
++        }
++        self.release_blocked = waiting;
+         // Reclaim any frame that has previously been written
++
+         self.reclaim_frame(buffer, store, dst);
+ 
+         // The max frame length
+@@ -534,7 +567,7 @@ impl Prioritize {
+                 self.try_assign_capacity(&mut stream);
+             }
+ 
+-            match self.pop_frame(buffer, store, max_frame_len, counts) {
++            match self.pop_frame(buffer, store, max_frame_len, counts, cx) {
+                 Some(frame) => {
+                     tracing::trace!(?frame, "writing");
+ 
+@@ -542,7 +575,9 @@ impl Prioritize {
+                     if let Frame::Data(ref frame) = frame {
+                         self.in_flight_data_frame = InFlightData::DataFrame(frame.payload().stream);
+                     }
+-                    dst.buffer(frame).expect("invalid frame");
++                    dst.set_frame_source(self.scheduled_source.take());
++                    dst.buffer(frame)
++                        .map_err(|error| io::Error::new(io::ErrorKind::Other, error))?;
+ 
+                     // Small DATA frames can be fully encoded by `buffer`,
+                     // which records completion in a single codec slot. Reclaim
+@@ -673,6 +708,7 @@ impl Prioritize {
+             tracing::trace!(?frame, "dropping");
+         }
+ 
++        stream.response_source.take();
+         stream.buffered_send_data = 0;
+         stream.requested_send_capacity = 0;
+         if let InFlightData::DataFrame(key) = self.in_flight_data_frame {
+@@ -684,6 +720,11 @@ impl Prioritize {
+     }
+ 
+     pub fn clear_pending_send(&mut self, store: &mut Store, counts: &mut Counts) {
++        while let Some(stream) = self.release_blocked.pop(store) {
++            let reset = stream.is_pending_reset_expiration();
++            counts.transition_after(stream, reset);
++        }
++
+         while let Some(mut stream) = self.pending_send.pop(store) {
+             let is_pending_reset = stream.is_pending_reset_expiration();
+             if let Some(reason) = stream.state.get_scheduled_reset() {
+@@ -706,6 +747,7 @@ impl Prioritize {
+         store: &mut Store,
+         max_len: usize,
+         counts: &mut Counts,
++        cx: &mut std::task::Context<'_>,
+     ) -> Option<Frame<Prioritized<B>>>
+     where
+         B: Buf,
+@@ -799,6 +841,24 @@ impl Prioritize {
+                         continue;
+                     }
+ 
++                    if frame.is_end_stream()
++                        && len as usize == sz
++                        && stream.response_source.as_ref().map_or(false, |source| {
++                            match source.poll_release(cx) {
++                                std::task::Poll::Ready(Ok(())) => false,
++                                std::task::Poll::Pending => true,
++                                std::task::Poll::Ready(Err(_)) => {
++                                    source.abort();
++                                    true
++                                }
++                            }
++                        })
++                    {
++                        stream.pending_send.push_front(buffer, frame.into());
++                        self.release_blocked.push(&mut stream);
++                        self.reclaim_all_capacity(&mut stream, counts);
++                        continue;
++                    }
+                     tracing::trace!(len, "sending data frame");
+ 
+                     // Update the flow control
+@@ -837,6 +897,25 @@ impl Prioritize {
+                         stream: stream.key(),
+                     }))
+                 }
++                Some(Frame::Headers(frame))
++                    if frame.is_end_stream()
++                        && stream
++                            .response_source
++                            .as_ref()
++                            .map_or(false, |source| match source.poll_release(cx) {
++                                std::task::Poll::Ready(Ok(())) => false,
++                                std::task::Poll::Pending => true,
++                                std::task::Poll::Ready(Err(_)) => {
++                                    source.abort();
++                                    true
++                                }
++                            }) =>
++                {
++                    stream.pending_send.push_front(buffer, frame.into());
++                    self.release_blocked.push(&mut stream);
++                    self.reclaim_all_capacity(&mut stream, counts);
++                    continue;
++                }
+                 Some(Frame::PushPromise(pp)) => {
+                     let mut pushed = stream.store_mut().find_mut(&pp.promised_id()).unwrap();
+                     pushed.is_pending_push = false;
+@@ -886,6 +965,17 @@ impl Prioritize {
+                 self.last_opened_id = stream.id;
+             }
+ 
++            if matches!(&frame, Frame::Data(_) | Frame::Headers(_)) {
++                self.scheduled_source = stream.response_source.clone();
++            }
++            let terminal = match &frame {
++                Frame::Data(frame) => frame.is_end_stream(),
++                Frame::Headers(frame) => frame.is_end_stream(),
++                _ => false,
++            };
++            if terminal {
++                stream.response_source.take();
++            }
+             if !stream.pending_send.is_empty() || stream.state.is_scheduled_reset() {
+                 // TODO: Only requeue the sender IF it is ready to send
+                 // the next frame. i.e. don't requeue it if the next
+diff --git a/src/proto/streams/send.rs b/src/proto/streams/send.rs
+index 4d94869..8f7f8c7 100644
+--- a/src/proto/streams/send.rs
++++ b/src/proto/streams/send.rs
+@@ -209,6 +209,9 @@ impl Send {
+         counts: &mut Counts,
+         task: &mut Option<Waker>,
+     ) {
++        if let Some(source) = &stream.response_source {
++            source.abort();
++        }
+         let is_reset = stream.state.is_reset();
+         let is_closed = stream.state.is_closed();
+         let is_empty = stream.pending_send.is_empty();
+@@ -350,12 +353,14 @@ impl Send {
+         store: &mut Store,
+         counts: &mut Counts,
+         dst: &mut Codec<T, Prioritized<B>>,
++        cx: &mut std::task::Context<'_>,
+     ) -> io::Result<BufferStatus>
+     where
+         T: AsyncWrite + Unpin,
+         B: Buf,
+     {
+-        self.prioritize.buffer_pending(buffer, store, counts, dst)
++        self.prioritize
++            .buffer_pending(buffer, store, counts, dst, cx)
+     }
+ 
+     pub fn reclaim_written_frame<T, B>(
+@@ -490,6 +495,9 @@ impl Send {
+         stream: &mut store::Ptr,
+         counts: &mut Counts,
+     ) {
++        if let Some(source) = &stream.response_source {
++            source.abort();
++        }
+         // Clear all pending outbound frames
+         self.prioritize.clear_queue(buffer, stream);
+         self.prioritize.reclaim_all_capacity(stream, counts);
+diff --git a/src/proto/streams/stream.rs b/src/proto/streams/stream.rs
+index ff18745..9444e34 100644
+--- a/src/proto/streams/stream.rs
++++ b/src/proto/streams/stream.rs
+@@ -18,6 +18,9 @@ use std::time::Instant;
+ /// (such as an accept queue), this is **not** tracked by a reference count.
+ /// Thus, `ref_count` can be zero and the stream still has to be kept around.
+ pub(super) struct Stream {
++    pub response_source: Option<crate::serialization::Source>,
++    pub next_release: Option<store::Key>,
++    pub is_release_blocked: bool,
+     /// The h2 stream identifier
+     pub id: StreamId,
+ 
+@@ -159,6 +162,9 @@ impl Stream {
+             .expect("invalid initial send window size");
+ 
+         Stream {
++            response_source: None,
++            next_release: None,
++            is_release_blocked: false,
+             id,
+             state: State::default(),
+             ref_count: 0,
+@@ -259,7 +265,7 @@ impl Stream {
+             // The stream is not in any queue
+             !self.is_pending_send && !self.is_pending_send_capacity &&
+             !self.is_pending_accept && !self.is_pending_window_update &&
+-            !self.is_pending_open && self.reset_at.is_none()
++            !self.is_pending_open && !self.is_release_blocked && self.reset_at.is_none()
+     }
+ 
+     /// Returns true when the consumer of the stream has dropped all handles
+@@ -596,3 +602,23 @@ impl ContentLength {
+         matches!(*self, Self::Head)
+     }
+ }
++
++#[derive(Debug)]
++pub(super) struct NextRelease;
++impl store::Next for NextRelease {
++    fn next(stream: &Stream) -> Option<store::Key> {
++        stream.next_release
++    }
++    fn set_next(stream: &mut Stream, key: Option<store::Key>) {
++        stream.next_release = key;
++    }
++    fn take_next(stream: &mut Stream) -> Option<store::Key> {
++        stream.next_release.take()
++    }
++    fn is_queued(stream: &Stream) -> bool {
++        stream.is_release_blocked
++    }
++    fn set_queued(stream: &mut Stream, val: bool) {
++        stream.is_release_blocked = val;
++    }
++}
+diff --git a/src/proto/streams/streams.rs b/src/proto/streams/streams.rs
+index ea81ee0..3bb89ac 100644
+--- a/src/proto/streams/streams.rs
++++ b/src/proto/streams/streams.rs
+@@ -77,6 +77,7 @@ pub(crate) struct OpaqueStreamRef {
+ /// TODO: better name
+ #[derive(Debug)]
+ struct Inner {
++    observer: Option<Arc<dyn crate::serialization::Observer>>,
+     /// Tracks send & recv stream concurrency.
+     counts: Counts,
+ 
+@@ -128,6 +129,13 @@ where
+         }
+     }
+ 
++    pub(crate) fn set_observer(
++        &mut self,
++        observer: Option<Arc<dyn crate::serialization::Observer>>,
++    ) {
++        self.inner.lock().unwrap().observer = observer;
++    }
++
+     pub fn set_target_connection_window_size(&mut self, size: WindowSize) -> Result<(), Reason> {
+         let mut me = self.inner.lock().unwrap();
+         let me = &mut *me;
+@@ -200,7 +208,7 @@ where
+ 
+             let status = {
+                 let mut me = self.inner.lock().unwrap();
+-                let status = me.buffer_pending(&self.send_buffer, dst)?;
++                let status = me.buffer_pending(&self.send_buffer, dst, cx)?;
+ 
+                 // Register the task while holding the same lock used to
+                 // observe that all pending frames have been buffered. A
+@@ -455,6 +463,7 @@ impl<B> DynStreams<'_, B> {
+ impl Inner {
+     fn new(peer: peer::Dyn, config: Config) -> Arc<Mutex<Self>> {
+         Arc::new(Mutex::new(Inner {
++            observer: None,
+             counts: Counts::new(peer, &config),
+             actions: Actions {
+                 recv: Recv::new(peer, &config),
+@@ -686,6 +695,10 @@ impl Inner {
+             return Err(Error::library_go_away(Reason::PROTOCOL_ERROR));
+         }
+ 
++        if let Some(observer) = &self.observer {
++            observer.reset(u32::from(id)).map_err(Error::from)?;
++        }
++
+         // The GOAWAY process has begun. All streams with a greater ID than
+         // specified as part of GOAWAY should be ignored.
+         if id > self.actions.recv.max_stream_id() {
+@@ -780,6 +793,9 @@ impl Inner {
+     }
+ 
+     fn handle_error<B>(&mut self, send_buffer: &SendBuffer<B>, err: proto::Error) -> StreamId {
++        if let Some(observer) = &self.observer {
++            let _ = observer.connection_error();
++        }
+         let actions = &mut self.actions;
+         let counts = &mut self.counts;
+         let mut send_buffer = send_buffer.inner.lock().unwrap();
+@@ -974,6 +990,7 @@ impl Inner {
+         &mut self,
+         send_buffer: &SendBuffer<B>,
+         dst: &mut Codec<T, Prioritized<B>>,
++        cx: &mut Context<'_>,
+     ) -> io::Result<BufferStatus>
+     where
+         T: AsyncWrite + Unpin,
+@@ -996,11 +1013,13 @@ impl Inner {
+         }
+ 
+         // Send any other pending frames
+-        if self
+-            .actions
+-            .send
+-            .buffer_pending(send_buffer, &mut self.store, &mut self.counts, dst)?
+-            == BufferStatus::CodecFull
++        if self.actions.send.buffer_pending(
++            send_buffer,
++            &mut self.store,
++            &mut self.counts,
++            dst,
++            cx,
++        )? == BufferStatus::CodecFull
+         {
+             return Ok(BufferStatus::CodecFull);
+         }
+@@ -1190,6 +1209,10 @@ where
+ // ===== impl StreamRef =====
+ 
+ impl<B> StreamRef<B> {
++    pub fn bind_response_identity(&mut self, host: u64) -> Result<(), UserError> {
++        self.opaque.bind_response_identity(host)
++    }
++
+     pub fn send_data(&mut self, data: B, end_stream: bool) -> Result<(), UserError>
+     where
+         B: Buf,
+@@ -1463,6 +1486,30 @@ impl<B> Clone for StreamRef<B> {
+ // ===== impl OpaqueStreamRef =====
+ 
+ impl OpaqueStreamRef {
++    pub fn bind_response_identity(&mut self, host: u64) -> Result<(), UserError> {
++        let mut inner = self.inner.lock().unwrap();
++        let observer = match &inner.observer {
++            Some(observer) => observer.clone(),
++            None => return Ok(()),
++        };
++        let mut stream = inner.store.resolve(self.key);
++        if let Some(source) = &stream.response_source {
++            return if source.identity() == host {
++                Ok(())
++            } else {
++                Err(UserError::Serialization)
++            };
++        }
++        if host == 0 || stream.state.is_send_closed() {
++            return Err(UserError::Serialization);
++        }
++        let state = observer
++            .bind(u32::from(stream.id), host)
++            .map_err(|_| UserError::Serialization)?;
++        stream.response_source = Some(crate::serialization::Source::new(state, observer));
++        Ok(())
++    }
++
+     fn new(inner: Arc<Mutex<Inner>>, stream: &mut store::Ptr) -> OpaqueStreamRef {
+         stream.ref_inc();
+         OpaqueStreamRef {
+@@ -1711,6 +1758,15 @@ fn maybe_cancel(stream: &mut store::Ptr, actions: &mut Actions, counts: &mut Cou
+             Reason::CANCEL
+         };
+ 
++        if !(counts.peer().is_server()
++            && stream.state.is_send_closed()
++            && stream.state.is_recv_streaming())
++        {
++            if let Some(source) = &stream.response_source {
++                source.abort();
++            }
++        }
++
+         actions
+             .send
+             .schedule_implicit_reset(stream, reason, counts, &mut actions.task);
+diff --git a/src/serialization.rs b/src/serialization.rs
+new file mode 100644
+index 0000000..e97d732
+--- /dev/null
++++ b/src/serialization.rs
+@@ -0,0 +1,136 @@
++//! Exact server serialization facts, independent of delivery receipts.
++use std::{
++    fmt, io,
++    sync::{
++        atomic::{AtomicBool, AtomicUsize, Ordering},
++        Arc,
++    },
++    task::{Context, Poll},
++};
++
++/// A serializer event in connection byte order.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Event {
++    /// An actual nonempty encoded span.
++    Span {
++        /// Admitted application response identity (zero only for connection control).
++        stream: u64,
++        /// True only for actual DATA application bytes.
++        payload: bool,
++        /// Exact nonzero encoded length.
++        len: u64,
++    },
++    /// The terminal unit was authorized before scheduler admission.
++    ReleaseBarrier {
++        /// Admitted application response identity.
++        stream: u64,
++    },
++    /// The last response frame has been fully encoded.
++    End {
++        /// Admitted application response identity.
++        stream: u64,
++    },
++    /// Response serialization failed.
++    Abort {
++        /// Admitted application response identity.
++        stream: u64,
++    },
++    /// No protocol producer or active codec frame retains this response.
++    Quiescent {
++        /// Admitted application response identity.
++        stream: u64,
++    },
++}
++
++/// Bounded connection observer. It must retain bindings until host settlement
++/// and input retirement, independently of application stream handles.
++pub trait Observer: Send + Sync + fmt::Debug {
++    /// Atomically append a complete finite batch, or accept nothing.
++    fn record(&self, events: &[Event]) -> io::Result<()>;
++    /// Bind an actual responder wire ID to an admitted application identity.
++    fn bind(&self, wire: u32, host: u64) -> io::Result<Arc<ResponseState>>;
++    /// Observe a peer reset even if h2 no longer has an application stream.
++    fn reset(&self, wire: u32) -> io::Result<()>;
++    /// Abort all still-live bindings on a genuine connection error.
++    fn connection_error(&self) -> io::Result<()>;
++    /// Poll terminal authorization using one reserved waker per response.
++    fn poll_release(&self, host: u64, cx: &mut Context<'_>) -> Poll<io::Result<()>>;
++}
++
++/// Identity and abort latch shared only by actual serializer producers and the
++/// bounded live association. Application SendStream clones do not count.
++#[derive(Debug)]
++pub struct ResponseState {
++    host: u64,
++    aborted: AtomicBool,
++    sources: AtomicUsize,
++}
++impl ResponseState {
++    /// Create a state for a nonzero, admitted application identity.
++    pub fn new(host: u64) -> Self {
++        assert_ne!(host, 0);
++        Self {
++            host,
++            aborted: AtomicBool::new(false),
++            sources: AtomicUsize::new(0),
++        }
++    }
++    /// Application identity, never an integer cast of the wire ID.
++    pub fn identity(&self) -> u64 {
++        self.host
++    }
++    /// Latch and report failure once, preserving any prior byte facts.
++    pub fn abort(&self, observer: &dyn Observer) -> io::Result<()> {
++        if !self.aborted.swap(true, Ordering::AcqRel) {
++            observer.record(&[Event::Abort { stream: self.host }])?;
++        }
++        Ok(())
++    }
++}
++
++#[derive(Debug)]
++pub(crate) struct Source {
++    state: Arc<ResponseState>,
++    observer: Arc<dyn Observer>,
++}
++impl Source {
++    pub(crate) fn new(state: Arc<ResponseState>, observer: Arc<dyn Observer>) -> Self {
++        let old = state.sources.fetch_add(1, Ordering::Relaxed);
++        assert!(old < usize::MAX / 2);
++        Self { state, observer }
++    }
++    pub(crate) fn identity(&self) -> u64 {
++        self.state.host
++    }
++    pub(crate) fn aborted(&self) -> bool {
++        self.state.aborted.load(Ordering::Acquire)
++    }
++    pub(crate) fn abort(&self) {
++        // Lifecycle notification storage is reserved at bind. An observer must
++        // latch its own connection fault if this notification cannot be stored.
++        let _ = self.state.abort(self.observer.as_ref());
++    }
++    pub(crate) fn poll_release(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
++        if self.aborted() {
++            return Poll::Ready(Err(io::Error::new(
++                io::ErrorKind::BrokenPipe,
++                "response aborted",
++            )));
++        }
++        self.observer.poll_release(self.state.host, cx)
++    }
++}
++impl Clone for Source {
++    fn clone(&self) -> Self {
++        Self::new(self.state.clone(), self.observer.clone())
++    }
++}
++impl Drop for Source {
++    fn drop(&mut self) {
++        if self.state.sources.fetch_sub(1, Ordering::AcqRel) == 1 {
++            let _ = self.observer.record(&[Event::Quiescent {
++                stream: self.state.host,
++            }]);
++        }
++    }
++}
+diff --git a/src/server.rs b/src/server.rs
+index 931661a..52cf804 100644
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -234,6 +234,7 @@ pub struct Connection<T, B: Buf> {
+ /// ```
+ #[derive(Clone, Debug)]
+ pub struct Builder {
++    observer: Option<std::sync::Arc<dyn crate::serialization::Observer>>,
+     /// Time to keep locally reset streams around before reaping.
+     reset_stream_duration: Duration,
+ 
+@@ -387,6 +388,9 @@ where
+ 
+         // Create the codec.
+         let mut codec = Codec::new(io);
++        if let Some(observer) = &builder.observer {
++            codec.set_observer(observer.clone());
++        }
+ 
+         if let Some(max) = builder.settings.max_frame_size() {
+             codec.set_max_recv_frame_size(max as usize);
+@@ -628,6 +632,15 @@ where
+ // ===== impl Builder =====
+ 
+ impl Builder {
++    /// Install a bounded exact server serialization observer.
++    pub fn serialization_observer(
++        &mut self,
++        observer: std::sync::Arc<dyn crate::serialization::Observer>,
++    ) -> &mut Self {
++        self.observer = Some(observer);
++        self
++    }
++
+     /// Returns a new server builder instance initialized with default
+     /// configuration values.
+     ///
+@@ -661,6 +674,7 @@ impl Builder {
+             settings: Settings::default(),
+             initial_target_connection_window_size: None,
+             max_send_buffer_size: proto::DEFAULT_MAX_SEND_BUFFER_SIZE,
++            observer: None,
+             local_max_error_reset_streams: Some(proto::DEFAULT_LOCAL_RESET_COUNT_MAX),
+             data_frame_budget: proto::DataFrameBudget::Auto,
+         }
+@@ -1143,6 +1157,18 @@ impl Default for Builder {
+ // ===== impl SendResponse =====
+ 
+ impl<B: Buf> SendResponse<B> {
++    /// Get an admission-time binder for the actual responder stream.
++    pub fn response_identity_binder(&self) -> ResponseIdentityBinder {
++        ResponseIdentityBinder {
++            inner: self.inner.clone_to_opaque(),
++        }
++    }
++
++    /// Bind this concrete wire responder before sending its final response.
++    pub fn bind_response_identity(&mut self, host: u64) -> Result<(), crate::Error> {
++        self.inner.bind_response_identity(host).map_err(Into::into)
++    }
++
+     /// Send an interim informational response (1xx status codes)
+     ///
+     /// This method can be called multiple times before calling `send_response()`
+@@ -1786,3 +1812,16 @@ where
+         }
+     }
+ }
++
++/// Admission-time identity binder for this exact HTTP/2 responder.
++/// Clones retain the ordinary application reference, never a serializer source.
++#[derive(Clone, Debug)]
++pub struct ResponseIdentityBinder {
++    inner: proto::OpaqueStreamRef,
++}
++impl ResponseIdentityBinder {
++    /// Bind the admitted application identity before publishing the request.
++    pub fn bind(&mut self, host: u64) -> Result<(), crate::Error> {
++        self.inner.bind_response_identity(host).map_err(Into::into)
++    }
++}
+diff --git a/tests/h2-tests/tests/server.rs b/tests/h2-tests/tests/server.rs
+index 55d569e..d19cb8d 100644
+--- a/tests/h2-tests/tests/server.rs
++++ b/tests/h2-tests/tests/server.rs
+@@ -1940,7 +1940,11 @@ async fn remote_reset_does_not_panic_connection_driver() {
+ #[tokio::test]
+ async fn terminal_release_preserves_no_error_cleanup_and_sibling_progress() {
+     use h2::serialization::{Event, Observer, ResponseState};
+-    use std::{io, sync::{Arc, Mutex}, task::{Context, Poll, Waker}};
++    use std::{
++        io,
++        sync::{Arc, Mutex},
++        task::{Context, Poll, Waker},
++    };
+     #[derive(Debug, Default)]
+     struct Observed {
+         events: Mutex<Vec<Event>>,
+@@ -1949,20 +1953,37 @@ async fn terminal_release_preserves_no_error_cleanup_and_sibling_progress() {
+     }
+     impl Observer for Observed {
+         fn record(&self, events: &[Event]) -> io::Result<()> {
+-            self.events.lock().unwrap().extend_from_slice(events); Ok(())
++            self.events.lock().unwrap().extend_from_slice(events);
++            Ok(())
+         }
+         fn bind(&self, wire: u32, host: u64) -> io::Result<Arc<ResponseState>> {
+             let state = Arc::new(ResponseState::new(host));
+-            self.bindings.lock().unwrap().push((wire, state.clone())); Ok(state)
++            self.bindings.lock().unwrap().push((wire, state.clone()));
++            Ok(state)
+         }
+         fn reset(&self, wire: u32) -> io::Result<()> {
+-            let state = self.bindings.lock().unwrap().iter().find(|(id, _)| *id == wire).map(|(_, state)| state.clone());
+-            if let Some(state) = state { state.abort(self)?; } Ok(())
++            let state = self
++                .bindings
++                .lock()
++                .unwrap()
++                .iter()
++                .find(|(id, _)| *id == wire)
++                .map(|(_, state)| state.clone());
++            if let Some(state) = state {
++                state.abort(self)?;
++            }
++            Ok(())
++        }
++        fn connection_error(&self) -> io::Result<()> {
++            Ok(())
+         }
+         fn poll_release(&self, host: u64, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+             let mut release = self.release.lock().unwrap();
+-            if host == 99 || release.0 { return Poll::Ready(Ok(())); }
+-            release.1 = Some(cx.waker().clone()); Poll::Pending
++            if host == 99 || release.0 {
++                return Poll::Ready(Ok(()));
++            }
++            release.1 = Some(cx.waker().clone());
++            Poll::Pending
+         }
+     }
+     for peer_reset in [false, true] {
+@@ -1971,23 +1992,48 @@ async fn terminal_release_preserves_no_error_cleanup_and_sibling_progress() {
+         let client_observer = observed.clone();
+         let client = async move {
+             client.assert_server_handshake().await;
+-            client.send_frame(frames::headers(1).request("POST", "https://example.com/held")).await;
+-            client.send_frame(frames::headers(3).request("GET", "https://example.com/sibling").eos()).await;
++            client
++                .send_frame(frames::headers(1).request("POST", "https://example.com/held"))
++                .await;
++            client
++                .send_frame(
++                    frames::headers(3)
++                        .request("GET", "https://example.com/sibling")
++                        .eos(),
++                )
++                .await;
+             client.recv_frame(frames::headers(1).response(200)).await;
+-            client.recv_frame(frames::headers(3).response(200).eos()).await;
++            client
++                .recv_frame(frames::headers(3).response(200).eos())
++                .await;
+             client.send_frame(frames::ping([9; 8])).await;
+             client.recv_frame(frames::ping([9; 8]).pong()).await;
+-            assert!(!client_observer.events.lock().unwrap().iter().any(|e| matches!(e, Event::Abort { stream: 47 } | Event::End { stream: 47 })));
++            assert!(!client_observer
++                .events
++                .lock()
++                .unwrap()
++                .iter()
++                .any(|e| matches!(e, Event::Abort { stream: 47 } | Event::End { stream: 47 })));
+             if peer_reset {
+                 // Same reason, genuinely different source: this must abort.
+-                client.send_frame(frames::reset(1).reason(Reason::NO_ERROR)).await;
++                client
++                    .send_frame(frames::reset(1).reason(Reason::NO_ERROR))
++                    .await;
+                 client.send_frame(frames::ping([10; 8])).await;
+                 client.recv_frame(frames::ping([10; 8]).pong()).await;
+             } else {
+-                let wake = { let mut release = client_observer.release.lock().unwrap(); release.0 = true; release.1.take() };
+-                if let Some(wake) = wake { wake.wake(); }
++                let wake = {
++                    let mut release = client_observer.release.lock().unwrap();
++                    release.0 = true;
++                    release.1.take()
++                };
++                if let Some(wake) = wake {
++                    wake.wake();
++                }
+                 client.recv_frame(frames::data(1, &b"abc"[..]).eos()).await;
+-                client.recv_frame(frames::reset(1).reason(Reason::NO_ERROR)).await;
++                client
++                    .recv_frame(frames::reset(1).reason(Reason::NO_ERROR))
++                    .await;
+             }
+         };
+         let server_observer = observed.clone();
+@@ -1998,21 +2044,43 @@ async fn terminal_release_preserves_no_error_cleanup_and_sibling_progress() {
+             {
+                 let (request, mut response) = srv.next().await.unwrap().unwrap();
+                 response.bind_response_identity(47).unwrap();
+-                let mut body = response.send_response(http::Response::new(()), false).unwrap();
++                let mut body = response
++                    .send_response(http::Response::new(()), false)
++                    .unwrap();
+                 body.send_data(Bytes::from_static(b"abc"), true).unwrap();
+                 drop(request); // local normal request-half NO_ERROR cleanup
+             }
+             {
+                 let (_request, mut response) = srv.next().await.unwrap().unwrap();
+                 response.bind_response_identity(99).unwrap();
+-                response.send_response(http::Response::new(()), true).unwrap();
++                response
++                    .send_response(http::Response::new(()), true)
++                    .unwrap();
+             }
+             assert!(srv.next().await.is_none());
+         };
+         join(client, server).await;
+         let events = observed.events.lock().unwrap();
+-        assert_eq!(events.iter().filter(|e| matches!(e, Event::End { stream: 47 })).count(), usize::from(!peer_reset));
+-        assert_eq!(events.iter().filter(|e| matches!(e, Event::Abort { stream: 47 })).count(), usize::from(peer_reset));
+-        assert_eq!(events.iter().filter(|e| matches!(e, Event::Quiescent { stream: 47 })).count(), 1);
++        assert_eq!(
++            events
++                .iter()
++                .filter(|e| matches!(e, Event::End { stream: 47 }))
++                .count(),
++            usize::from(!peer_reset)
++        );
++        assert_eq!(
++            events
++                .iter()
++                .filter(|e| matches!(e, Event::Abort { stream: 47 }))
++                .count(),
++            usize::from(peer_reset)
++        );
++        assert_eq!(
++            events
++                .iter()
++                .filter(|e| matches!(e, Event::Quiescent { stream: 47 }))
++                .count(),
++            1
++        );
+     }
+ }
+-- 
+2.54.0 (Apple Git-157)
+
+
+From 7bf671ceb38a405f12641ded26fb65be6a45279c Mon Sep 17 00:00:00 2001
+From: Matthew Jackson <1085847+MattJackson@users.noreply.github.com>
+Date: Wed, 18 Nov 2026 22:21:00 -0800
+Subject: [PATCH 4/6] Labels on both roles by wire stream, sealed header values
+ and path places, no hold
+
+---
+ src/client.rs             |  29 +++
+ src/codec/framed_write.rs | 361 +++++++++++++++-----------------------
+ src/codec/mod.rs          |  13 +-
+ src/frame/headers.rs      | 149 ++++++++++++++--
+ src/hpack/encoder.rs      |  83 ++++++++-
+ src/serialization.rs      | 203 +++++++++------------
+ src/server.rs             |  19 +-
+ 7 files changed, 483 insertions(+), 374 deletions(-)
+
+diff --git a/src/client.rs b/src/client.rs
+index 9d0ff31..53f639d 100644
+--- a/src/client.rs
++++ b/src/client.rs
+@@ -307,6 +307,9 @@ pub struct PushPromises {
+ /// ```
+ #[derive(Clone, Debug)]
+ pub struct Builder {
++    /// The label sink, when the connection labels its output.
++    labels: Option<std::sync::Arc<dyn crate::serialization::Labels>>,
++
+     /// Time to keep locally reset streams around before reaping.
+     reset_stream_duration: Duration,
+ 
+@@ -659,6 +662,7 @@ impl Builder {
+     /// ```
+     pub fn new() -> Builder {
+         Builder {
++            labels: None,
+             max_send_buffer_size: proto::DEFAULT_MAX_SEND_BUFFER_SIZE,
+             reset_stream_duration: Duration::from_secs(proto::DEFAULT_RESET_STREAM_SECS),
+             reset_stream_max: proto::DEFAULT_RESET_STREAM_MAX,
+@@ -1265,6 +1269,19 @@ impl Default for Builder {
+     }
+ }
+ 
++impl Builder {
++    /// Label every byte this connection encodes (see [`crate::serialization::Labels`]): each frame
++    /// under its wire stream identifier. A request header value marked sensitive, and each place a
++    /// [`crate::serialization::SealedPath`] extension marks, is then a sealed value: never encoded.
++    pub fn labels(
++        &mut self,
++        labels: std::sync::Arc<dyn crate::serialization::Labels>,
++    ) -> &mut Self {
++        self.labels = Some(labels);
++        self
++    }
++}
++
+ /// Creates a new configured HTTP/2 client with default configuration
+ /// values backed by `io`.
+ ///
+@@ -1340,6 +1357,10 @@ where
+ 
+         // Create the codec
+         let mut codec = Codec::new(io);
++        // A client seals: a sensitive request header value is never encoded.
++        if let Some(labels) = &builder.labels {
++            codec.set_labels(labels.clone(), true);
++        }
+ 
+         if let Some(max) = builder.settings.max_frame_size() {
+             codec.set_max_recv_frame_size(max as usize);
+@@ -1651,10 +1672,15 @@ impl Peer {
+                 uri,
+                 headers,
+                 version,
++                mut extensions,
+                 ..
+             },
+             _,
+         ) = request.into_parts();
++        // Places in the path where a sealed value goes (a labelled connection).
++        let sealed_path = extensions
++            .remove::<crate::serialization::SealedPath>()
++            .map(|sealed| sealed.0);
+ 
+         let is_connect = method == Method::CONNECT;
+ 
+@@ -1692,6 +1718,9 @@ impl Peer {
+ 
+         // Create the HEADERS frame
+         let mut frame = Headers::new(id, pseudo, headers);
++        if let Some(spans) = sealed_path {
++            frame.set_sealed_path(spans);
++        }
+ 
+         if end_of_stream {
+             frame.set_end_stream()
+diff --git a/src/codec/framed_write.rs b/src/codec/framed_write.rs
+index dd8da2c..4ec4153 100644
+--- a/src/codec/framed_write.rs
++++ b/src/codec/framed_write.rs
+@@ -30,10 +30,12 @@ pub struct FramedWrite<T, B> {
+ 
+ #[derive(Debug)]
+ struct Encoder<B> {
+-    observer: Option<std::sync::Arc<dyn crate::serialization::Observer>>,
+-    source: Option<crate::serialization::Source>,
++    /// The label sink, when the connection labels its output.
++    labels: Option<std::sync::Arc<dyn crate::serialization::Labels>>,
++    /// The header block being continued ends its stream.
+     continuation_end: bool,
+-    poisoned: bool,
++    /// How a header frame's payload was placed when it holds sealed values (else empty, no memory).
++    segments: Vec<crate::serialization::Segment>,
+     /// HPACK encoder
+     hpack: hpack::Encoder,
+ 
+@@ -96,10 +98,9 @@ where
+             inner,
+             final_flush_done: false,
+             encoder: Encoder {
+-                observer: None,
+-                source: None,
++                labels: None,
+                 continuation_end: false,
+-                poisoned: false,
++                segments: Vec::new(),
+                 hpack: hpack::Encoder::default(),
+                 buf: Cursor::new(BytesMut::with_capacity(DEFAULT_BUFFER_CAPACITY)),
+                 next: None,
+@@ -139,13 +140,7 @@ where
+     /// `poll_ready` must be called first to ensure that a frame may be
+     /// accepted.
+     pub fn buffer(&mut self, item: Frame<B>) -> Result<(), UserError> {
+-        match self.encoder.buffer(item) {
+-            // Internal callers know protocol frames are valid and historically
+-            // expect this method to succeed. Surface observer IO failure through
+-            // poll_ready/flush instead, before any poisoned bytes can escape.
+-            Err(UserError::Serialization) => Ok(()),
+-            result => result,
+-        }
++        self.encoder.buffer(item)
+     }
+ 
+     /// Flush buffered data to the wire
+@@ -154,12 +149,6 @@ where
+         let _e = span.enter();
+ 
+         loop {
+-            if self.encoder.poisoned {
+-                return Poll::Ready(Err(io::Error::new(
+-                    io::ErrorKind::Other,
+-                    "serialization observer failed",
+-                )));
+-            }
+             while !self.encoder.is_empty() {
+                 let n = match self.encoder.next {
+                     Some(Next::Data(ref mut frame)) => {
+@@ -216,17 +205,25 @@ impl<B> Encoder<B>
+ where
+     B: Buf,
+ {
+-    fn record(&mut self, events: &[crate::serialization::Event]) -> Result<(), UserError> {
+-        if self.poisoned {
+-            return Err(Serialization);
++    /// States the labels of one header frame just encoded for `wire`: the buffer grew from `before`.
++    /// With sealed values the frame's payload is runs of encoded bytes around the sealed places.
++    fn label_header_frame(&mut self, wire: u32, before: usize) {
++        let Some(labels) = &self.labels else {
++            self.segments.clear();
++            return;
++        };
++        if self.segments.is_empty() {
++            labels.span(wire, false, self.buf.get_ref().len() - before);
++            return;
+         }
+-        if let Some(observer) = &self.observer {
+-            if observer.record(events).is_err() {
+-                self.poisoned = true;
+-                return Err(Serialization);
++        for segment in self.segments.drain(..) {
++            match segment {
++                crate::serialization::Segment::Bytes(len) => labels.span(wire, false, len),
++                crate::serialization::Segment::Sealed { slot, offset, len } => {
++                    labels.sealed(wire, slot, offset, len)
++                }
+             }
+         }
+-        Ok(())
+     }
+ 
+     fn unset_frame(&mut self) -> ControlFlow {
+@@ -238,44 +235,30 @@ where
+         match self.next.take() {
+             Some(Next::Data(frame)) => {
+                 self.last_data_frame = Some(frame);
+-                self.source.take();
+                 debug_assert!(self.is_empty());
+                 ControlFlow::Break
+             }
+             Some(Next::Continuation(frame)) => {
+-                let host = self.source.as_ref().map_or(0, |source| source.identity());
++                let wire: u32 = frame.stream_id().into();
+ 
+                 // Buffer the continuation frame, then try to write again
+                 let mut buf = limited_write_buf!(self);
+-                if let Some(continuation) = frame.encode(&mut buf) {
++                if let Some(continuation) = frame.encode(&mut buf, &mut self.segments) {
+                     self.next = Some(Next::Continuation(continuation));
+                 }
+-                let len = self.buf.get_ref().len() as u64;
+-                let event = crate::serialization::Event::Span {
+-                    stream: host,
+-                    payload: false,
+-                    len,
+-                };
+-                let done = self.next.is_none();
+-                let ending = done
+-                    && self.continuation_end
+-                    && self.source.as_ref().map_or(false, |s| !s.aborted());
+-                if ending {
+-                    let _ =
+-                        self.record(&[event, crate::serialization::Event::End { stream: host }]);
+-                } else {
+-                    let _ = self.record(&[event]);
+-                }
+-                if done {
+-                    self.source.take();
++                // The buffer was cleared above: the frame is all of it.
++                self.label_header_frame(wire, 0);
++                if self.next.is_none() {
++                    if self.continuation_end {
++                        if let Some(labels) = &self.labels {
++                            labels.end(wire, None);
++                        }
++                    }
+                     self.continuation_end = false;
+                 }
+                 ControlFlow::Continue
+             }
+-            None => {
+-                self.source.take();
+-                ControlFlow::Break
+-            }
++            None => ControlFlow::Break,
+         }
+     }
+ 
+@@ -287,32 +270,30 @@ where
+ 
+         tracing::debug!(frame = ?item, "send");
+ 
+-        use crate::serialization::Event;
++        // The label of this frame: its wire stream for the frames that are part of a message (HEADERS,
++        // DATA, RST_STREAM, PUSH_PROMISE), the connection for every other.
+         let before = self.buf.get_ref().len();
+-        let host = self.source.as_ref().map_or(0, |source| source.identity());
++        let mut wire = 0u32;
+         let mut ending = false;
+         let mut payload = None;
++        let mut reset = None;
+         match &item {
+             Frame::Data(frame) => {
++                wire = frame.stream_id().into();
+                 ending = frame.is_end_stream();
+                 payload = Some(frame.payload().remaining());
+             }
+             Frame::Headers(frame) => {
++                wire = frame.stream_id().into();
+                 ending = frame.is_end_stream();
+             }
++            Frame::PushPromise(frame) => wire = frame.stream_id().into(),
++            Frame::Reset(frame) => {
++                wire = frame.stream_id().into();
++                reset = Some(u32::from(frame.reason()));
++            }
+             _ => {}
+         }
+-        if self.observer.is_some()
+-            && matches!(&item, Frame::Data(_) | Frame::Headers(_))
+-            && host == 0
+-        {
+-            self.poisoned = true;
+-            return Err(Serialization);
+-        }
+-        // The scheduler must already have obtained terminal authorization.
+-        if ending {
+-            self.record(&[Event::ReleaseBarrier { stream: host }])?;
+-        }
+         match item {
+             Frame::Data(mut v) => {
+                 // Ensure that the payload is not greater than the max frame.
+@@ -348,7 +329,8 @@ where
+             }
+             Frame::Headers(v) => {
+                 let mut buf = limited_write_buf!(self);
+-                if let Some(continuation) = v.encode(&mut self.hpack, &mut buf) {
++                if let Some(continuation) = v.encode(&mut self.hpack, &mut buf, &mut self.segments)
++                {
+                     self.next = Some(Next::Continuation(continuation));
+                 }
+             }
+@@ -387,48 +369,35 @@ where
+                 tracing::trace!(rem = self.buf.remaining(), "encoded reset");
+             }
+         }
++        // A DATA frame is whole here even when its payload is chained (written after the buffer); a
++        // header block may continue in CONTINUATION frames, and ends its stream only with the last.
+         let done = self.next.is_none() || payload.is_some();
+-        let successful_end = ending && done && self.source.as_ref().map_or(false, |s| !s.aborted());
+         if let Some(len) = payload {
+-            let header = Event::Span {
+-                stream: host,
+-                payload: false,
+-                len: frame::HEADER_LEN as u64,
+-            };
+-            let body = Event::Span {
+-                stream: host,
+-                payload: true,
+-                len: len as u64,
+-            };
+-            let end = Event::End { stream: host };
+-            match (len != 0, successful_end) {
+-                (true, true) => self.record(&[header, body, end])?,
+-                (true, false) => self.record(&[header, body])?,
+-                (false, true) => self.record(&[header, end])?,
+-                (false, false) => self.record(&[header])?,
++            if let Some(labels) = &self.labels {
++                labels.span(wire, false, frame::HEADER_LEN);
++                if len != 0 {
++                    labels.span(wire, true, len);
++                }
++                if ending {
++                    labels.end(wire, None);
++                }
+             }
+         } else {
+-            let span = Event::Span {
+-                stream: host,
+-                payload: false,
+-                len: (self.buf.get_ref().len() - before) as u64,
+-            };
+-            if successful_end {
+-                self.record(&[span, Event::End { stream: host }])?;
+-            } else {
+-                self.record(&[span])?;
++            self.label_header_frame(wire, before);
++            if let Some(labels) = &self.labels {
++                if let Some(reason) = reset {
++                    labels.end(wire, Some(reason));
++                } else if ending && done {
++                    labels.end(wire, None);
++                }
+             }
+         }
+         self.continuation_end = ending && !done;
+-        if self.next.is_none() {
+-            self.source.take();
+-        }
+         Ok(())
+     }
+ 
+     fn has_capacity(&self) -> bool {
+-        !self.poisoned
+-            && self.next.is_none()
++        self.next.is_none()
+             && (self.buf.get_ref().capacity() - self.buf.get_ref().len()
+                 >= self.min_buffer_capacity)
+     }
+@@ -448,18 +417,15 @@ impl<B> Encoder<B> {
+ }
+ 
+ impl<T, B> FramedWrite<T, B> {
+-    pub(crate) fn set_observer(
++    /// Labels every frame this connection encodes. `seal`: sensitive header values and marked path
++    /// places are sealed (a client; a server writes every value it is given).
++    pub(crate) fn set_labels(
+         &mut self,
+-        observer: std::sync::Arc<dyn crate::serialization::Observer>,
++        labels: std::sync::Arc<dyn crate::serialization::Labels>,
++        seal: bool,
+     ) {
+-        self.encoder.observer = Some(observer);
+-    }
+-    pub(crate) fn observer(&self) -> Option<std::sync::Arc<dyn crate::serialization::Observer>> {
+-        self.encoder.observer.clone()
+-    }
+-    pub(crate) fn set_frame_source(&mut self, source: Option<crate::serialization::Source>) {
+-        debug_assert!(self.encoder.source.is_none());
+-        self.encoder.source = source;
++        self.encoder.labels = Some(labels);
++        self.encoder.hpack.seal.on = seal;
+     }
+ 
+     /// Returns the max frame size that can be sent
+@@ -515,130 +481,91 @@ mod unstable {
+ #[cfg(test)]
+ mod serialization_tests {
+     use super::*;
+-    use crate::serialization::{Event, Observer, ResponseState};
++    use crate::serialization::Labels;
+     use std::sync::{Arc, Mutex};
+ 
+     #[derive(Debug, Default)]
+-    struct Capture(Mutex<Vec<Event>>);
+-    impl Observer for Capture {
+-        fn record(&self, events: &[Event]) -> io::Result<()> {
+-            self.0.lock().unwrap().extend_from_slice(events);
+-            Ok(())
+-        }
+-        fn bind(&self, _wire: u32, host: u64) -> io::Result<Arc<ResponseState>> {
+-            Ok(Arc::new(ResponseState::new(host)))
+-        }
+-        fn reset(&self, _wire: u32) -> io::Result<()> {
+-            Ok(())
++    struct Capture(Mutex<Vec<String>>);
++    impl Labels for Capture {
++        fn span(&self, wire: u32, payload: bool, len: usize) {
++            self.0
++                .lock()
++                .unwrap()
++                .push(format!("span {wire} {payload} {len}"));
+         }
+-        fn connection_error(&self) -> io::Result<()> {
+-            Ok(())
++        fn sealed(&self, wire: u32, slot: u32, offset: u32, len: u32) {
++            self.0
++                .lock()
++                .unwrap()
++                .push(format!("sealed {wire} {slot} {offset} {len}"));
+         }
+-        fn poll_release(&self, _host: u64, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+-            Poll::Ready(Ok(()))
++        fn end(&self, wire: u32, failed: Option<u32>) {
++            self.0
++                .lock()
++                .unwrap()
++                .push(format!("end {wire} {failed:?}"));
+         }
+     }
+ 
+-    #[tokio::test]
+-    async fn chained_data_is_described_once_before_any_write() {
++    fn writer(seal: bool) -> (FramedWrite<tokio::io::Sink, bytes::Bytes>, Arc<Capture>) {
+         let capture = Arc::new(Capture::default());
+         let mut writer = FramedWrite::new(tokio::io::sink());
+-        writer.set_observer(capture.clone());
+-        let source =
+-            crate::serialization::Source::new(Arc::new(ResponseState::new(47)), capture.clone());
+-        writer.set_frame_source(Some(source));
+-        let mut frame = frame::Data::new(1.into(), bytes::Bytes::from(vec![3; 4096]));
+-        frame.set_end_stream(true);
+-        writer.buffer(frame.into()).unwrap();
+-        let events = capture.0.lock().unwrap().clone();
++        writer.set_labels(capture.clone(), seal);
++        (writer, capture)
++    }
++
++    #[test]
++    fn a_data_frame_is_a_control_head_then_payload_and_its_end_stream_ends_the_stream() {
++        let (mut writer, capture) = writer(false);
++        let mut data = frame::Data::new(3.into(), bytes::Bytes::from_static(b"hello"));
++        data.set_end_stream(true);
++        writer.buffer(Frame::Data(data)).unwrap();
+         assert_eq!(
+-            &events[..4],
+-            &[
+-                Event::ReleaseBarrier { stream: 47 },
+-                Event::Span {
+-                    stream: 47,
+-                    payload: false,
+-                    len: 9
+-                },
+-                Event::Span {
+-                    stream: 47,
+-                    payload: true,
+-                    len: 4096
+-                },
+-                Event::End { stream: 47 },
+-            ]
++            *capture.0.lock().unwrap(),
++            ["span 3 false 9", "span 3 true 5", "end 3 None"]
+         );
+-        std::future::poll_fn(|cx| writer.flush(cx)).await.unwrap();
++    }
++
++    #[test]
++    fn a_reset_ends_its_stream_failed_and_connection_frames_are_stream_zero() {
++        let (mut writer, capture) = writer(false);
++        writer
++            .buffer(Frame::Reset(frame::Reset::new(
++                5.into(),
++                crate::Reason::CANCEL,
++            )))
++            .unwrap();
++        writer
++            .buffer(Frame::Ping(frame::Ping::new([0; 8])))
++            .unwrap();
+         assert_eq!(
+-            capture
+-                .0
+-                .lock()
+-                .unwrap()
+-                .iter()
+-                .filter(|e| matches!(e, Event::Span { payload: true, .. }))
+-                .count(),
+-            1
++            *capture.0.lock().unwrap(),
++            ["span 5 false 13", "end 5 Some(8)", "span 0 false 17"]
+         );
+     }
+-    #[tokio::test]
+-    async fn terminal_headers_end_only_after_the_last_continuation_unless_aborted() {
+-        for aborted in [false, true] {
+-            let capture = Arc::new(Capture::default());
+-            let state = Arc::new(ResponseState::new(47));
+-            let mut writer: FramedWrite<_, bytes::Bytes> = FramedWrite::new(tokio::io::sink());
+-            writer.set_observer(capture.clone());
+-            writer.set_frame_source(Some(crate::serialization::Source::new(
+-                state.clone(),
+-                capture.clone(),
+-            )));
+-            let response = http::Response::builder()
+-                .header("large", "x".repeat(65536))
+-                .body(())
+-                .unwrap();
+-            let frame = crate::server::Peer::convert_send_message(1.into(), response, true);
+-            writer.buffer(frame.into()).unwrap();
+-            assert!(!capture
+-                .0
+-                .lock()
+-                .unwrap()
+-                .iter()
+-                .any(|e| matches!(e, Event::End { .. })));
+-            if aborted {
+-                state.abort(capture.as_ref()).unwrap();
+-            }
+-            std::future::poll_fn(|cx| writer.flush(cx)).await.unwrap();
+-            let events = capture.0.lock().unwrap();
+-            assert_eq!(
+-                events
+-                    .iter()
+-                    .filter(|e| matches!(e, Event::End { stream: 47 }))
+-                    .count(),
+-                usize::from(!aborted)
+-            );
+-            assert!(
+-                events
+-                    .iter()
+-                    .filter(|e| matches!(
+-                        e,
+-                        Event::Span {
+-                            stream: 47,
+-                            payload: false,
+-                            ..
+-                        }
+-                    ))
+-                    .count()
+-                    > 1
+-            );
+-            assert!(!events
+-                .iter()
+-                .any(|e| matches!(e, Event::Span { payload: true, .. })));
+-            assert_eq!(
+-                events
+-                    .iter()
+-                    .filter(|e| matches!(e, Event::Quiescent { stream: 47 }))
+-                    .count(),
+-                1
+-            );
+-        }
++
++    #[test]
++    fn a_sensitive_value_on_a_sealing_connection_is_never_encoded_and_the_frame_length_counts_it() {
++        let (mut writer, capture) = writer(true);
++        let mut fields = http::HeaderMap::new();
++        let mut secret = http::HeaderValue::from_static("xxxxxxxxxxxxxxxx");
++        secret.set_sensitive(true);
++        fields.insert("authorization", secret);
++        let pseudo = frame::Pseudo::request(
++            http::Method::GET,
++            http::Uri::from_static("https://example.test/v1"),
++            None,
++        );
++        let headers = frame::Headers::new(1.into(), pseudo, fields);
++        writer.buffer(Frame::Headers(headers)).unwrap();
++        let seen = capture.0.lock().unwrap().clone();
++        // Control bytes, the 16 sealed bytes of slot 0, and nothing after them (the value is last).
++        assert_eq!(seen.len(), 2, "{seen:?}");
++        assert!(seen[0].starts_with("span 1 false "));
++        assert_eq!(seen[1], "sealed 1 0 0 16");
++        let encoded = writer.encoder.buf.get_ref();
++        let stated = u32::from_be_bytes([0, encoded[0], encoded[1], encoded[2]]) as usize;
++        assert_eq!(stated, encoded.len() - frame::HEADER_LEN + 16);
++        assert!(!encoded.windows(4).any(|w| w == b"xxxx"));
+     }
+ }
+diff --git a/src/codec/mod.rs b/src/codec/mod.rs
+index c7e34e4..ef014d3 100644
+--- a/src/codec/mod.rs
++++ b/src/codec/mod.rs
+@@ -59,17 +59,12 @@ where
+ }
+ 
+ impl<T, B> Codec<T, B> {
+-    pub(crate) fn set_observer(
++    pub(crate) fn set_labels(
+         &mut self,
+-        observer: std::sync::Arc<dyn crate::serialization::Observer>,
++        labels: std::sync::Arc<dyn crate::serialization::Labels>,
++        seal: bool,
+     ) {
+-        self.framed_write().set_observer(observer);
+-    }
+-    pub(crate) fn observer(&self) -> Option<std::sync::Arc<dyn crate::serialization::Observer>> {
+-        self.inner.get_ref().observer()
+-    }
+-    pub(crate) fn set_frame_source(&mut self, source: Option<crate::serialization::Source>) {
+-        self.framed_write().set_frame_source(source);
++        self.framed_write().set_labels(labels, seal);
+     }
+ 
+     /// Updates the max received frame size.
+diff --git a/src/frame/headers.rs b/src/frame/headers.rs
+index 74ad723..4779d68 100644
+--- a/src/frame/headers.rs
++++ b/src/frame/headers.rs
+@@ -100,11 +100,16 @@ struct HeaderBlock {
+     /// Pseudo headers, these are broken out as they must be sent as part of the
+     /// headers frame.
+     pseudo: Pseudo,
++
++    /// Client request: the places in `:path` where a sealed value goes (`serialization::SealedPath`).
++    sealed_path: Vec<(u32, u32)>,
+ }
+ 
+ #[derive(Debug)]
+ struct EncodingHeaderBlock {
+     hpack: BytesMut,
++    /// The sealed places of the block (`at` indexes `hpack` as it stands), ascending.
++    marks: Vec<crate::serialization::Mark>,
+ }
+ 
+ const END_STREAM: u8 = 0x1;
+@@ -126,6 +131,7 @@ impl Headers {
+                 fields,
+                 is_over_size: false,
+                 pseudo,
++                sealed_path: Vec::new(),
+             },
+             flags: HeadersFlag::default(),
+         }
+@@ -143,6 +149,7 @@ impl Headers {
+                 fields,
+                 is_over_size: false,
+                 pseudo: Pseudo::default(),
++                sealed_path: Vec::new(),
+             },
+             flags,
+         }
+@@ -208,6 +215,7 @@ impl Headers {
+                 field_size: 0,
+                 is_over_size: false,
+                 pseudo: Pseudo::default(),
++                sealed_path: Vec::new(),
+             },
+             flags,
+         };
+@@ -274,20 +282,27 @@ impl Headers {
+         self.header_block.fields
+     }
+ 
++    /// Marks the places in `:path` where a sealed value goes.
++    pub fn set_sealed_path(&mut self, spans: Vec<(u32, u32)>) {
++        self.header_block.sealed_path = spans;
++    }
++
+     pub fn encode(
+-        self,
++        mut self,
+         encoder: &mut hpack::Encoder,
+         dst: &mut EncodeBuf<'_>,
++        segments: &mut Vec<crate::serialization::Segment>,
+     ) -> Option<Continuation> {
+         // At this point, the `is_end_headers` flag should always be set
+         debug_assert!(self.flags.is_end_headers());
+ 
+         // Get the HEADERS frame head
+         let head = self.head();
++        let sealed_path = std::mem::take(&mut self.header_block.sealed_path);
+ 
+         self.header_block
+-            .into_encoding(encoder)
+-            .encode(&head, dst, Some(encoder), |_| {})
++            .into_encoding(encoder, sealed_path)
++            .encode(&head, dst, Some(encoder), |_| {}, segments)
+     }
+ 
+     fn head(&self) -> Head {
+@@ -368,6 +383,7 @@ impl PushPromise {
+                 fields,
+                 is_over_size: false,
+                 pseudo,
++                sealed_path: Vec::new(),
+             },
+             promised_id,
+             stream_id,
+@@ -459,6 +475,7 @@ impl PushPromise {
+                 field_size: 0,
+                 is_over_size: false,
+                 pseudo: Pseudo::default(),
++                sealed_path: Vec::new(),
+             },
+             promised_id,
+             stream_id: head.stream_id(),
+@@ -506,11 +523,15 @@ impl PushPromise {
+         let head = self.head();
+         let promised_id = self.promised_id;
+ 
+-        self.header_block
+-            .into_encoding(encoder)
+-            .encode(&head, dst, Some(encoder), |dst| {
++        self.header_block.into_encoding(encoder, Vec::new()).encode(
++            &head,
++            dst,
++            Some(encoder),
++            |dst| {
+                 dst.put_u32(promised_id.into());
+-            })
++            },
++            &mut Vec::new(),
++        )
+     }
+ 
+     fn head(&self) -> Head {
+@@ -543,15 +564,23 @@ impl fmt::Debug for PushPromise {
+ // ===== impl Continuation =====
+ 
+ impl Continuation {
++    pub fn stream_id(&self) -> StreamId {
++        self.stream_id
++    }
++
+     fn head(&self) -> Head {
+         Head::new(Kind::Continuation, END_HEADERS, self.stream_id)
+     }
+ 
+-    pub fn encode(self, dst: &mut EncodeBuf<'_>) -> Option<Continuation> {
++    pub fn encode(
++        self,
++        dst: &mut EncodeBuf<'_>,
++        segments: &mut Vec<crate::serialization::Segment>,
++    ) -> Option<Continuation> {
+         // Get the CONTINUATION frame head
+         let head = self.head();
+ 
+-        self.header_block.encode(&head, dst, None, |_| {})
++        self.header_block.encode(&head, dst, None, |_| {}, segments)
+     }
+ }
+ 
+@@ -653,10 +682,14 @@ impl EncodingHeaderBlock {
+         dst: &mut EncodeBuf<'_>,
+         encoder: Option<&mut hpack::Encoder>,
+         f: F,
++        segments: &mut Vec<crate::serialization::Segment>,
+     ) -> Option<Continuation>
+     where
+         F: FnOnce(&mut EncodeBuf<'_>),
+     {
++        if !self.marks.is_empty() {
++            return self.encode_sealed(head, dst, f, segments);
++        }
+         let head_pos = dst.get_ref().len();
+ 
+         // At this point, we don't know how big the h2 frame will be.
+@@ -706,6 +739,92 @@ impl EncodingHeaderBlock {
+ 
+         continuation
+     }
++
++    /// As `encode`, for a block with sealed values. The frame's payload is counted in wire bytes: the
++    /// encoded bytes that are in the buffer and the sealed bytes that are not. A sealed value that does
++    /// not fit the frame continues in the next, from the offset this frame reached. `segments` receives
++    /// the frame as it was laid out, its 9-byte head in the first run.
++    fn encode_sealed<F>(
++        mut self,
++        head: &Head,
++        dst: &mut EncodeBuf<'_>,
++        f: F,
++        segments: &mut Vec<crate::serialization::Segment>,
++    ) -> Option<Continuation>
++    where
++        F: FnOnce(&mut EncodeBuf<'_>),
++    {
++        use crate::serialization::Segment;
++
++        let head_pos = dst.get_ref().len();
++        head.encode(0, dst);
++        let payload_pos = dst.get_ref().len();
++        f(dst);
++
++        // What the frame may still carry, in wire bytes, and what it carries so far.
++        let mut room = dst.remaining_mut();
++        let mut wire = dst.get_ref().len() - payload_pos;
++        // Encoded bytes not yet stated as a run: the frame head and what `f` wrote.
++        let mut run = dst.get_ref().len() - head_pos;
++        segments.clear();
++
++        while room > 0 {
++            match self.marks.first().map(|mark| mark.at) {
++                Some(0) => {
++                    let mark = &mut self.marks[0];
++                    let n = (mark.len as usize).min(room);
++                    if run > 0 {
++                        segments.push(Segment::Bytes(run));
++                        run = 0;
++                    }
++                    segments.push(Segment::Sealed {
++                        slot: mark.slot,
++                        offset: mark.offset,
++                        len: n as u32,
++                    });
++                    mark.offset += n as u32;
++                    mark.len -= n as u32;
++                    room -= n;
++                    wire += n;
++                    if mark.len == 0 {
++                        self.marks.remove(0);
++                    }
++                }
++                next => {
++                    let before_mark = next.unwrap_or(self.hpack.len()).min(self.hpack.len());
++                    if before_mark == 0 {
++                        break;
++                    }
++                    let n = before_mark.min(room);
++                    let part = self.hpack.split_to(n);
++                    dst.put_slice(&part);
++                    for mark in &mut self.marks {
++                        mark.at -= n;
++                    }
++                    run += n;
++                    room -= n;
++                    wire += n;
++                }
++            }
++        }
++        if run > 0 {
++            segments.push(Segment::Bytes(run));
++        }
++
++        let payload_len_be = (wire as u64).to_be_bytes();
++        assert!(payload_len_be[0..5].iter().all(|b| *b == 0));
++        (dst.get_mut()[head_pos..head_pos + 3]).copy_from_slice(&payload_len_be[5..]);
++
++        if self.hpack.is_empty() && self.marks.is_empty() {
++            return None;
++        }
++        debug_assert!(dst.get_ref()[head_pos + 4] & END_HEADERS == END_HEADERS);
++        dst.get_mut()[head_pos + 4] -= END_HEADERS;
++        Some(Continuation {
++            stream_id: head.stream_id(),
++            header_block: self,
++        })
++    }
+ }
+ 
+ // ===== impl Iter =====
+@@ -989,7 +1108,11 @@ impl HeaderBlock {
+         Ok(())
+     }
+ 
+-    fn into_encoding(self, encoder: &mut hpack::Encoder) -> EncodingHeaderBlock {
++    fn into_encoding(
++        self,
++        encoder: &mut hpack::Encoder,
++        sealed_path: Vec<(u32, u32)>,
++    ) -> EncodingHeaderBlock {
+         let mut hpack = encoder.take_scratch();
+         hpack.clear();
+         let headers = Iter {
+@@ -997,9 +1120,13 @@ impl HeaderBlock {
+             fields: self.fields.into_iter(),
+         };
+ 
++        encoder.seal.begin(sealed_path);
+         encoder.encode(headers, &mut hpack);
+ 
+-        EncodingHeaderBlock { hpack }
++        EncodingHeaderBlock {
++            hpack,
++            marks: encoder.seal.take(),
++        }
+     }
+ 
+     /// Calculates the size of the currently decoded header list.
+diff --git a/src/hpack/encoder.rs b/src/hpack/encoder.rs
+index 00b6df6..d1163f6 100644
+--- a/src/hpack/encoder.rs
++++ b/src/hpack/encoder.rs
+@@ -18,6 +18,8 @@ pub struct Encoder {
+     /// across frames instead of being allocated and freed per frame. See
+     /// `take_scratch` / `return_scratch`.
+     scratch: BytesMut,
++    /// The sealed values of the block being encoded (off unless the connection labels its output).
++    pub(crate) seal: crate::serialization::Seal,
+ }
+ 
+ #[derive(Debug, Copy, Clone, Eq, PartialEq)]
+@@ -35,6 +37,7 @@ impl Encoder {
+             max_allowed_size: DEFAULT_MAX_ALLOWED_SIZE,
+             size_update: None,
+             scratch: BytesMut::new(),
++            seal: crate::serialization::Seal::default(),
+         }
+     }
+ 
+@@ -105,11 +108,37 @@ impl Encoder {
+         let span = tracing::trace_span!("hpack::encode");
+         let _e = span.enter();
+ 
++        self.seal.base = dst.len();
+         self.encode_size_updates(dst);
+ 
+         let mut last_index = None;
+ 
+         for header in headers {
++            // A path with sealed places: a never-indexed literal on the static name `:path`, not
++            // Huffman-coded, its whole length stated, its fillers left out and marked. It enters
++            // neither dynamic table, so both ends stay in step whatever the value is.
++            if self.seal.on && !self.seal.path.is_empty() {
++                if let Header::Path(ref path) = header {
++                    let path = path.as_str().as_bytes();
++                    encode_int(4, 4, 0b10000, dst);
++                    encode_int(path.len(), 7, 0, dst);
++                    let spans = std::mem::take(&mut self.seal.path);
++                    let mut at = 0usize;
++                    for (offset, len) in spans {
++                        let (offset, len) = (offset as usize, len as usize);
++                        let (offset, end) =
++                            (offset.min(path.len()), (offset + len).min(path.len()));
++                        if offset < at {
++                            continue;
++                        }
++                        dst.put_slice(&path[at..offset]);
++                        self.seal.mark(dst.len() - self.seal.base, end - offset);
++                        at = end;
++                    }
++                    dst.put_slice(&path[at..]);
++                    continue;
++                }
++            }
+             match header.reify() {
+                 // The header has an associated name. In which case, try to
+                 // index it in the table.
+@@ -160,7 +189,13 @@ impl Encoder {
+             Index::Name(idx, _) => {
+                 let header = self.table.resolve(index);
+ 
+-                encode_not_indexed(idx, header.value_slice(), header.is_sensitive(), dst);
++                encode_not_indexed(
++                    idx,
++                    header.value_slice(),
++                    header.is_sensitive(),
++                    &mut self.seal,
++                    dst,
++                );
+             }
+             Index::Inserted(_) => {
+                 let header = self.table.resolve(index);
+@@ -187,6 +222,7 @@ impl Encoder {
+                     header.name().as_slice(),
+                     header.value_slice(),
+                     header.is_sensitive(),
++                    &mut self.seal,
+                     dst,
+                 );
+             }
+@@ -206,7 +242,13 @@ impl Encoder {
+             | Index::InsertedValue(..) => {
+                 let idx = self.table.resolve_idx(last);
+ 
+-                encode_not_indexed(idx, value.as_ref(), value.is_sensitive(), dst);
++                encode_not_indexed(
++                    idx,
++                    value.as_ref(),
++                    value.is_sensitive(),
++                    &mut self.seal,
++                    dst,
++                );
+             }
+             Index::NotIndexed(_) => {
+                 let last = self.table.resolve(last);
+@@ -215,6 +257,7 @@ impl Encoder {
+                     last.name().as_slice(),
+                     value.as_ref(),
+                     value.is_sensitive(),
++                    &mut self.seal,
+                     dst,
+                 );
+             }
+@@ -232,17 +275,45 @@ fn encode_size_update(val: usize, dst: &mut BytesMut) {
+     encode_int(val, 5, 0b0010_0000, dst)
+ }
+ 
+-fn encode_not_indexed(name: usize, value: &[u8], sensitive: bool, dst: &mut BytesMut) {
++fn encode_not_indexed(
++    name: usize,
++    value: &[u8],
++    sensitive: bool,
++    seal: &mut crate::serialization::Seal,
++    dst: &mut BytesMut,
++) {
+     if sensitive {
+         encode_int(name, 4, 0b10000, dst);
+     } else {
+         encode_int(name, 4, 0, dst);
+     }
+ 
+-    encode_str(value, dst);
++    encode_value(value, sensitive, seal, dst);
+ }
+ 
+-fn encode_not_indexed2(name: &[u8], value: &[u8], sensitive: bool, dst: &mut BytesMut) {
++/// A literal's value. On a labelled connection a sensitive value is sealed: its length is stated raw
++/// (no Huffman coding, so the length on the wire is the value's) and its bytes are left out and marked.
++fn encode_value(
++    value: &[u8],
++    sensitive: bool,
++    seal: &mut crate::serialization::Seal,
++    dst: &mut BytesMut,
++) {
++    if sensitive && seal.on && !value.is_empty() {
++        encode_int(value.len(), 7, 0, dst);
++        seal.mark(dst.len() - seal.base, value.len());
++    } else {
++        encode_str(value, dst);
++    }
++}
++
++fn encode_not_indexed2(
++    name: &[u8],
++    value: &[u8],
++    sensitive: bool,
++    seal: &mut crate::serialization::Seal,
++    dst: &mut BytesMut,
++) {
+     if sensitive {
+         dst.put_u8(0b10000);
+     } else {
+@@ -250,7 +321,7 @@ fn encode_not_indexed2(name: &[u8], value: &[u8], sensitive: bool, dst: &mut Byt
+     }
+ 
+     encode_str(name, dst);
+-    encode_str(value, dst);
++    encode_value(value, sensitive, seal, dst);
+ }
+ 
+ fn encode_str(val: &[u8], dst: &mut BytesMut) {
+diff --git a/src/serialization.rs b/src/serialization.rs
+index e97d732..1f6701e 100644
+--- a/src/serialization.rs
++++ b/src/serialization.rs
+@@ -1,136 +1,93 @@
+-//! Exact server serialization facts, independent of delivery receipts.
+-use std::{
+-    fmt, io,
+-    sync::{
+-        atomic::{AtomicBool, AtomicUsize, Ordering},
+-        Arc,
+-    },
+-    task::{Context, Poll},
+-};
++//! Optional labels for outgoing bytes, on both roles.
++//!
++//! A connection built with a [`Labels`] sink reports, in the order it encodes, which wire stream each
++//! run of encoded bytes belongs to, whether the run is DATA payload or control, where a sealed header
++//! value goes, and when a stream's last frame is encoded. The labels describe encoded bytes, never
++//! socket progress. Every call is infallible and synchronous: nothing is batched, held or bound.
+ 
+-/// A serializer event in connection byte order.
+-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+-pub enum Event {
+-    /// An actual nonempty encoded span.
+-    Span {
+-        /// Admitted application response identity (zero only for connection control).
+-        stream: u64,
+-        /// True only for actual DATA application bytes.
+-        payload: bool,
+-        /// Exact nonzero encoded length.
+-        len: u64,
+-    },
+-    /// The terminal unit was authorized before scheduler admission.
+-    ReleaseBarrier {
+-        /// Admitted application response identity.
+-        stream: u64,
+-    },
+-    /// The last response frame has been fully encoded.
+-    End {
+-        /// Admitted application response identity.
+-        stream: u64,
+-    },
+-    /// Response serialization failed.
+-    Abort {
+-        /// Admitted application response identity.
+-        stream: u64,
+-    },
+-    /// No protocol producer or active codec frame retains this response.
+-    Quiescent {
+-        /// Admitted application response identity.
+-        stream: u64,
+-    },
+-}
++use std::fmt;
+ 
+-/// Bounded connection observer. It must retain bindings until host settlement
+-/// and input retirement, independently of application stream handles.
+-pub trait Observer: Send + Sync + fmt::Debug {
+-    /// Atomically append a complete finite batch, or accept nothing.
+-    fn record(&self, events: &[Event]) -> io::Result<()>;
+-    /// Bind an actual responder wire ID to an admitted application identity.
+-    fn bind(&self, wire: u32, host: u64) -> io::Result<Arc<ResponseState>>;
+-    /// Observe a peer reset even if h2 no longer has an application stream.
+-    fn reset(&self, wire: u32) -> io::Result<()>;
+-    /// Abort all still-live bindings on a genuine connection error.
+-    fn connection_error(&self) -> io::Result<()>;
+-    /// Poll terminal authorization using one reserved waker per response.
+-    fn poll_release(&self, host: u64, cx: &mut Context<'_>) -> Poll<io::Result<()>>;
++/// A connection's label sink. `wire` is the stream identifier of the frame; 0 is the connection.
++pub trait Labels: Send + Sync + fmt::Debug {
++    /// `len` bytes (never 0) were encoded for `wire`. `payload`: DATA frame payload, one for one.
++    /// Everything else is control: frame heads, header blocks, padding, RST_STREAM. Frames that are
++    /// about a stream but not part of its message (WINDOW_UPDATE, PRIORITY) are reported on 0.
++    fn span(&self, wire: u32, payload: bool, len: usize);
++    /// Bytes `offset..offset + len` of sealed value `slot` of `wire` belong here. Nothing was encoded
++    /// for them; the frame's length counts them.
++    fn sealed(&self, wire: u32, slot: u32, offset: u32, len: u32);
++    /// The last frame of `wire` is encoded: END_STREAM (`None`) or RST_STREAM (its reason).
++    fn end(&self, wire: u32, failed: Option<u32>);
+ }
+ 
+-/// Identity and abort latch shared only by actual serializer producers and the
+-/// bounded live association. Application SendStream clones do not count.
+-#[derive(Debug)]
+-pub struct ResponseState {
+-    host: u64,
+-    aborted: AtomicBool,
+-    sources: AtomicUsize,
+-}
+-impl ResponseState {
+-    /// Create a state for a nonzero, admitted application identity.
+-    pub fn new(host: u64) -> Self {
+-        assert_ne!(host, 0);
+-        Self {
+-            host,
+-            aborted: AtomicBool::new(false),
+-            sources: AtomicUsize::new(0),
+-        }
+-    }
+-    /// Application identity, never an integer cast of the wire ID.
+-    pub fn identity(&self) -> u64 {
+-        self.host
+-    }
+-    /// Latch and report failure once, preserving any prior byte facts.
+-    pub fn abort(&self, observer: &dyn Observer) -> io::Result<()> {
+-        if !self.aborted.swap(true, Ordering::AcqRel) {
+-            observer.record(&[Event::Abort { stream: self.host }])?;
+-        }
+-        Ok(())
+-    }
++/// Request extension (client): the places in `:path` where a sealed value goes, as `(offset, len)` into
++/// the path as supplied, ascending and not overlapping. The path holds a filler of `len` bytes at each;
++/// no byte of a filler is encoded. The spans are slots 0, 1, 2, ... in order.
++///
++/// On a connection with a sink, a header value marked sensitive is a sealed value as well: a
++/// never-indexed literal, not Huffman-coded, whose length is stated and whose bytes are not encoded.
++/// Header slots are numbered in encoding order after the path's.
++#[derive(Clone, Debug, Default)]
++pub struct SealedPath(pub Vec<(u32, u32)>);
++
++/// One sealed place in an encoded header block.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) struct Mark {
++    /// Index into the block's encoded bytes (the sealed bytes themselves are not there).
++    pub(crate) at: usize,
++    pub(crate) slot: u32,
++    /// The first byte of the slot not yet placed in a frame.
++    pub(crate) offset: u32,
++    /// Bytes of the slot still to place.
++    pub(crate) len: u32,
+ }
+ 
+-#[derive(Debug)]
+-pub(crate) struct Source {
+-    state: Arc<ResponseState>,
+-    observer: Arc<dyn Observer>,
++/// What the header encoder seals in the block it is encoding.
++#[derive(Debug, Default)]
++pub(crate) struct Seal {
++    /// The connection has a sink: sensitive values are sealed.
++    pub(crate) on: bool,
++    /// The spans of `:path` for the block being encoded.
++    pub(crate) path: Vec<(u32, u32)>,
++    /// The marks of the block being encoded, ascending.
++    pub(crate) marks: Vec<Mark>,
++    next_slot: u32,
++    /// Where the block being encoded starts in the encoder's buffer.
++    pub(crate) base: usize,
+ }
+-impl Source {
+-    pub(crate) fn new(state: Arc<ResponseState>, observer: Arc<dyn Observer>) -> Self {
+-        let old = state.sources.fetch_add(1, Ordering::Relaxed);
+-        assert!(old < usize::MAX / 2);
+-        Self { state, observer }
+-    }
+-    pub(crate) fn identity(&self) -> u64 {
+-        self.state.host
+-    }
+-    pub(crate) fn aborted(&self) -> bool {
+-        self.state.aborted.load(Ordering::Acquire)
+-    }
+-    pub(crate) fn abort(&self) {
+-        // Lifecycle notification storage is reserved at bind. An observer must
+-        // latch its own connection fault if this notification cannot be stored.
+-        let _ = self.state.abort(self.observer.as_ref());
++
++impl Seal {
++    /// Starts a block.
++    pub(crate) fn begin(&mut self, path: Vec<(u32, u32)>) {
++        self.path = path;
++        self.marks.clear();
++        self.next_slot = 0;
+     }
+-    pub(crate) fn poll_release(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+-        if self.aborted() {
+-            return Poll::Ready(Err(io::Error::new(
+-                io::ErrorKind::BrokenPipe,
+-                "response aborted",
+-            )));
++    /// A sealed value of `len` bytes belongs at `at` of the block.
++    pub(crate) fn mark(&mut self, at: usize, len: usize) {
++        if len == 0 {
++            return;
+         }
+-        self.observer.poll_release(self.state.host, cx)
++        self.marks.push(Mark {
++            at,
++            slot: self.next_slot,
++            offset: 0,
++            len: len as u32,
++        });
++        self.next_slot += 1;
+     }
+-}
+-impl Clone for Source {
+-    fn clone(&self) -> Self {
+-        Self::new(self.state.clone(), self.observer.clone())
++    /// The block's marks, leaving none (and no memory when there were none).
++    pub(crate) fn take(&mut self) -> Vec<Mark> {
++        self.path = Vec::new();
++        std::mem::take(&mut self.marks)
+     }
+ }
+-impl Drop for Source {
+-    fn drop(&mut self) {
+-        if self.state.sources.fetch_sub(1, Ordering::AcqRel) == 1 {
+-            let _ = self.observer.record(&[Event::Quiescent {
+-                stream: self.state.host,
+-            }]);
+-        }
+-    }
++
++/// One run of a header frame's payload as it was placed in the frame, in order.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum Segment {
++    /// Encoded bytes (the frame head included in the first).
++    Bytes(usize),
++    /// Sealed bytes: counted by the frame's length, absent from the buffer.
++    Sealed { slot: u32, offset: u32, len: u32 },
+ }
+diff --git a/src/server.rs b/src/server.rs
+index 52cf804..1245474 100644
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -234,7 +234,8 @@ pub struct Connection<T, B: Buf> {
+ /// ```
+ #[derive(Clone, Debug)]
+ pub struct Builder {
+-    observer: Option<std::sync::Arc<dyn crate::serialization::Observer>>,
++    /// The label sink, when the connection labels its output.
++    labels: Option<std::sync::Arc<dyn crate::serialization::Labels>>,
+     /// Time to keep locally reset streams around before reaping.
+     reset_stream_duration: Duration,
+ 
+@@ -388,8 +389,9 @@ where
+ 
+         // Create the codec.
+         let mut codec = Codec::new(io);
+-        if let Some(observer) = &builder.observer {
+-            codec.set_observer(observer.clone());
++        // A server writes every header value it is given: nothing is sealed.
++        if let Some(labels) = &builder.labels {
++            codec.set_labels(labels.clone(), false);
+         }
+ 
+         if let Some(max) = builder.settings.max_frame_size() {
+@@ -632,12 +634,13 @@ where
+ // ===== impl Builder =====
+ 
+ impl Builder {
+-    /// Install a bounded exact server serialization observer.
+-    pub fn serialization_observer(
++    /// Label every byte this connection encodes (see [`crate::serialization::Labels`]): each frame
++    /// under its wire stream identifier.
++    pub fn labels(
+         &mut self,
+-        observer: std::sync::Arc<dyn crate::serialization::Observer>,
++        labels: std::sync::Arc<dyn crate::serialization::Labels>,
+     ) -> &mut Self {
+-        self.observer = Some(observer);
++        self.labels = Some(labels);
+         self
+     }
+ 
+@@ -674,7 +677,7 @@ impl Builder {
+             settings: Settings::default(),
+             initial_target_connection_window_size: None,
+             max_send_buffer_size: proto::DEFAULT_MAX_SEND_BUFFER_SIZE,
+-            observer: None,
++            labels: None,
+             local_max_error_reset_streams: Some(proto::DEFAULT_LOCAL_RESET_COUNT_MAX),
+             data_frame_budget: proto::DataFrameBudget::Auto,
+         }
+-- 
+2.54.0 (Apple Git-157)
+
+
+From 7342a9bbb787c51f0f40ce14243907ee3f2f6145 Mon Sep 17 00:00:00 2001
+From: Matthew Jackson <1085847+MattJackson@users.noreply.github.com>
+Date: Wed, 18 Nov 2026 22:34:23 -0800
+Subject: [PATCH 5/6] Remove the release hold, the response binding and their
+ tests: labels need none of it
+
+---
+ src/codec/error.rs              |   3 -
+ src/proto/connection.rs         |   3 +-
+ src/proto/streams/prioritize.rs |  96 +--------------------
+ src/proto/streams/send.rs       |  10 +--
+ src/proto/streams/stream.rs     |  28 +-----
+ src/proto/streams/streams.rs    |  68 ++-------------
+ src/server.rs                   |  28 +-----
+ tests/h2-tests/tests/server.rs  | 148 --------------------------------
+ 8 files changed, 14 insertions(+), 370 deletions(-)
+
+diff --git a/src/codec/error.rs b/src/codec/error.rs
+index a83b189..3bcd132 100644
+--- a/src/codec/error.rs
++++ b/src/codec/error.rs
+@@ -12,8 +12,6 @@ pub enum SendError {
+ /// Errors caused by users of the library
+ #[derive(Debug)]
+ pub enum UserError {
+-    /// The exact serialization observer rejected a batch.
+-    Serialization,
+     /// The stream ID is no longer accepting frames.
+     InactiveStreamId,
+ 
+@@ -90,7 +88,6 @@ impl fmt::Display for UserError {
+         use self::UserError::*;
+ 
+         fmt.write_str(match *self {
+-            Serialization => "serialization observer failed",
+             InactiveStreamId => "inactive stream",
+             UnexpectedFrameType => "unexpected frame type",
+             PayloadTooBig => "payload too big",
+diff --git a/src/proto/connection.rs b/src/proto/connection.rs
+index ca0454c..bb72d60 100644
+--- a/src/proto/connection.rs
++++ b/src/proto/connection.rs
+@@ -154,8 +154,7 @@ where
+                 data_frame_budget: config.data_frame_budget,
+             }
+         }
+-        let mut streams = Streams::new(streams_config(&config));
+-        streams.set_observer(codec.observer());
++        let streams = Streams::new(streams_config(&config));
+         let span = tracing::debug_span!(parent: None, "Connection", peer = %P::NAME);
+         span.follows_from(tracing::Span::current());
+         Connection {
+diff --git a/src/proto/streams/prioritize.rs b/src/proto/streams/prioritize.rs
+index e531e45..910b257 100644
+--- a/src/proto/streams/prioritize.rs
++++ b/src/proto/streams/prioritize.rs
+@@ -24,8 +24,6 @@ use std::{
+ /// idle stream is opened first.
+ #[derive(Debug)]
+ pub(super) struct Prioritize {
+-    release_blocked: store::Queue<stream::NextRelease>,
+-    scheduled_source: Option<crate::serialization::Source>,
+     /// Queue of streams waiting for socket capacity to send a frame.
+     pending_send: store::Queue<stream::NextSend>,
+ 
+@@ -96,8 +94,6 @@ impl Prioritize {
+         tracing::trace!("Prioritize::new; flow={:?}", flow);
+ 
+         Prioritize {
+-            release_blocked: store::Queue::new(),
+-            scheduled_source: None,
+             pending_send: store::Queue::new(),
+             pending_capacity: store::Queue::new(),
+             pending_open: store::Queue::new(),
+@@ -414,7 +410,7 @@ impl Prioritize {
+     fn try_assign_capacity(&mut self, stream: &mut store::Ptr) {
+         // Streams over the max concurrent count should not have capacity assign to avoid starving the connection
+         // capacity for open streams
+-        if stream.is_pending_open || stream.is_release_blocked {
++        if stream.is_pending_open {
+             return;
+         }
+ 
+@@ -515,41 +511,12 @@ impl Prioritize {
+         store: &mut Store,
+         counts: &mut Counts,
+         dst: &mut Codec<T, Prioritized<B>>,
+-        cx: &mut std::task::Context<'_>,
+     ) -> io::Result<BufferStatus>
+     where
+         T: AsyncWrite + Unpin,
+         B: Buf,
+     {
+-        // Poll each held response once per connection wake. The separate
+-        // intrusive queue owns no additional payload or connection flow credit.
+-        let mut waiting = store::Queue::<stream::NextRelease>::new();
+-        while let Some(mut stream) = self.release_blocked.pop(store) {
+-            let ready = match stream.response_source.as_ref() {
+-                None => true,
+-                Some(source) => match source.poll_release(cx) {
+-                    std::task::Poll::Pending => false,
+-                    std::task::Poll::Ready(Ok(())) => true,
+-                    std::task::Poll::Ready(Err(_)) => {
+-                        source.abort();
+-                        self.clear_queue(buffer, &mut stream);
+-                        stream.set_reset(Reason::CANCEL, Initiator::Library);
+-                        let reset = frame::Reset::new(stream.id, Reason::CANCEL);
+-                        stream.pending_send.push_front(buffer, reset.into());
+-                        true
+-                    }
+-                },
+-            };
+-            if ready {
+-                self.try_assign_capacity(&mut stream);
+-                self.pending_send.push(&mut stream);
+-            } else {
+-                waiting.push(&mut stream);
+-            }
+-        }
+-        self.release_blocked = waiting;
+         // Reclaim any frame that has previously been written
+-
+         self.reclaim_frame(buffer, store, dst);
+ 
+         // The max frame length
+@@ -567,7 +534,7 @@ impl Prioritize {
+                 self.try_assign_capacity(&mut stream);
+             }
+ 
+-            match self.pop_frame(buffer, store, max_frame_len, counts, cx) {
++            match self.pop_frame(buffer, store, max_frame_len, counts) {
+                 Some(frame) => {
+                     tracing::trace!(?frame, "writing");
+ 
+@@ -575,9 +542,7 @@ impl Prioritize {
+                     if let Frame::Data(ref frame) = frame {
+                         self.in_flight_data_frame = InFlightData::DataFrame(frame.payload().stream);
+                     }
+-                    dst.set_frame_source(self.scheduled_source.take());
+-                    dst.buffer(frame)
+-                        .map_err(|error| io::Error::new(io::ErrorKind::Other, error))?;
++                    dst.buffer(frame).expect("invalid frame");
+ 
+                     // Small DATA frames can be fully encoded by `buffer`,
+                     // which records completion in a single codec slot. Reclaim
+@@ -708,7 +673,6 @@ impl Prioritize {
+             tracing::trace!(?frame, "dropping");
+         }
+ 
+-        stream.response_source.take();
+         stream.buffered_send_data = 0;
+         stream.requested_send_capacity = 0;
+         if let InFlightData::DataFrame(key) = self.in_flight_data_frame {
+@@ -720,11 +684,6 @@ impl Prioritize {
+     }
+ 
+     pub fn clear_pending_send(&mut self, store: &mut Store, counts: &mut Counts) {
+-        while let Some(stream) = self.release_blocked.pop(store) {
+-            let reset = stream.is_pending_reset_expiration();
+-            counts.transition_after(stream, reset);
+-        }
+-
+         while let Some(mut stream) = self.pending_send.pop(store) {
+             let is_pending_reset = stream.is_pending_reset_expiration();
+             if let Some(reason) = stream.state.get_scheduled_reset() {
+@@ -747,7 +706,6 @@ impl Prioritize {
+         store: &mut Store,
+         max_len: usize,
+         counts: &mut Counts,
+-        cx: &mut std::task::Context<'_>,
+     ) -> Option<Frame<Prioritized<B>>>
+     where
+         B: Buf,
+@@ -841,24 +799,6 @@ impl Prioritize {
+                         continue;
+                     }
+ 
+-                    if frame.is_end_stream()
+-                        && len as usize == sz
+-                        && stream.response_source.as_ref().map_or(false, |source| {
+-                            match source.poll_release(cx) {
+-                                std::task::Poll::Ready(Ok(())) => false,
+-                                std::task::Poll::Pending => true,
+-                                std::task::Poll::Ready(Err(_)) => {
+-                                    source.abort();
+-                                    true
+-                                }
+-                            }
+-                        })
+-                    {
+-                        stream.pending_send.push_front(buffer, frame.into());
+-                        self.release_blocked.push(&mut stream);
+-                        self.reclaim_all_capacity(&mut stream, counts);
+-                        continue;
+-                    }
+                     tracing::trace!(len, "sending data frame");
+ 
+                     // Update the flow control
+@@ -897,25 +837,6 @@ impl Prioritize {
+                         stream: stream.key(),
+                     }))
+                 }
+-                Some(Frame::Headers(frame))
+-                    if frame.is_end_stream()
+-                        && stream
+-                            .response_source
+-                            .as_ref()
+-                            .map_or(false, |source| match source.poll_release(cx) {
+-                                std::task::Poll::Ready(Ok(())) => false,
+-                                std::task::Poll::Pending => true,
+-                                std::task::Poll::Ready(Err(_)) => {
+-                                    source.abort();
+-                                    true
+-                                }
+-                            }) =>
+-                {
+-                    stream.pending_send.push_front(buffer, frame.into());
+-                    self.release_blocked.push(&mut stream);
+-                    self.reclaim_all_capacity(&mut stream, counts);
+-                    continue;
+-                }
+                 Some(Frame::PushPromise(pp)) => {
+                     let mut pushed = stream.store_mut().find_mut(&pp.promised_id()).unwrap();
+                     pushed.is_pending_push = false;
+@@ -965,17 +886,6 @@ impl Prioritize {
+                 self.last_opened_id = stream.id;
+             }
+ 
+-            if matches!(&frame, Frame::Data(_) | Frame::Headers(_)) {
+-                self.scheduled_source = stream.response_source.clone();
+-            }
+-            let terminal = match &frame {
+-                Frame::Data(frame) => frame.is_end_stream(),
+-                Frame::Headers(frame) => frame.is_end_stream(),
+-                _ => false,
+-            };
+-            if terminal {
+-                stream.response_source.take();
+-            }
+             if !stream.pending_send.is_empty() || stream.state.is_scheduled_reset() {
+                 // TODO: Only requeue the sender IF it is ready to send
+                 // the next frame. i.e. don't requeue it if the next
+diff --git a/src/proto/streams/send.rs b/src/proto/streams/send.rs
+index 8f7f8c7..4d94869 100644
+--- a/src/proto/streams/send.rs
++++ b/src/proto/streams/send.rs
+@@ -209,9 +209,6 @@ impl Send {
+         counts: &mut Counts,
+         task: &mut Option<Waker>,
+     ) {
+-        if let Some(source) = &stream.response_source {
+-            source.abort();
+-        }
+         let is_reset = stream.state.is_reset();
+         let is_closed = stream.state.is_closed();
+         let is_empty = stream.pending_send.is_empty();
+@@ -353,14 +350,12 @@ impl Send {
+         store: &mut Store,
+         counts: &mut Counts,
+         dst: &mut Codec<T, Prioritized<B>>,
+-        cx: &mut std::task::Context<'_>,
+     ) -> io::Result<BufferStatus>
+     where
+         T: AsyncWrite + Unpin,
+         B: Buf,
+     {
+-        self.prioritize
+-            .buffer_pending(buffer, store, counts, dst, cx)
++        self.prioritize.buffer_pending(buffer, store, counts, dst)
+     }
+ 
+     pub fn reclaim_written_frame<T, B>(
+@@ -495,9 +490,6 @@ impl Send {
+         stream: &mut store::Ptr,
+         counts: &mut Counts,
+     ) {
+-        if let Some(source) = &stream.response_source {
+-            source.abort();
+-        }
+         // Clear all pending outbound frames
+         self.prioritize.clear_queue(buffer, stream);
+         self.prioritize.reclaim_all_capacity(stream, counts);
+diff --git a/src/proto/streams/stream.rs b/src/proto/streams/stream.rs
+index 9444e34..ff18745 100644
+--- a/src/proto/streams/stream.rs
++++ b/src/proto/streams/stream.rs
+@@ -18,9 +18,6 @@ use std::time::Instant;
+ /// (such as an accept queue), this is **not** tracked by a reference count.
+ /// Thus, `ref_count` can be zero and the stream still has to be kept around.
+ pub(super) struct Stream {
+-    pub response_source: Option<crate::serialization::Source>,
+-    pub next_release: Option<store::Key>,
+-    pub is_release_blocked: bool,
+     /// The h2 stream identifier
+     pub id: StreamId,
+ 
+@@ -162,9 +159,6 @@ impl Stream {
+             .expect("invalid initial send window size");
+ 
+         Stream {
+-            response_source: None,
+-            next_release: None,
+-            is_release_blocked: false,
+             id,
+             state: State::default(),
+             ref_count: 0,
+@@ -265,7 +259,7 @@ impl Stream {
+             // The stream is not in any queue
+             !self.is_pending_send && !self.is_pending_send_capacity &&
+             !self.is_pending_accept && !self.is_pending_window_update &&
+-            !self.is_pending_open && !self.is_release_blocked && self.reset_at.is_none()
++            !self.is_pending_open && self.reset_at.is_none()
+     }
+ 
+     /// Returns true when the consumer of the stream has dropped all handles
+@@ -602,23 +596,3 @@ impl ContentLength {
+         matches!(*self, Self::Head)
+     }
+ }
+-
+-#[derive(Debug)]
+-pub(super) struct NextRelease;
+-impl store::Next for NextRelease {
+-    fn next(stream: &Stream) -> Option<store::Key> {
+-        stream.next_release
+-    }
+-    fn set_next(stream: &mut Stream, key: Option<store::Key>) {
+-        stream.next_release = key;
+-    }
+-    fn take_next(stream: &mut Stream) -> Option<store::Key> {
+-        stream.next_release.take()
+-    }
+-    fn is_queued(stream: &Stream) -> bool {
+-        stream.is_release_blocked
+-    }
+-    fn set_queued(stream: &mut Stream, val: bool) {
+-        stream.is_release_blocked = val;
+-    }
+-}
+diff --git a/src/proto/streams/streams.rs b/src/proto/streams/streams.rs
+index 3bb89ac..ea81ee0 100644
+--- a/src/proto/streams/streams.rs
++++ b/src/proto/streams/streams.rs
+@@ -77,7 +77,6 @@ pub(crate) struct OpaqueStreamRef {
+ /// TODO: better name
+ #[derive(Debug)]
+ struct Inner {
+-    observer: Option<Arc<dyn crate::serialization::Observer>>,
+     /// Tracks send & recv stream concurrency.
+     counts: Counts,
+ 
+@@ -129,13 +128,6 @@ where
+         }
+     }
+ 
+-    pub(crate) fn set_observer(
+-        &mut self,
+-        observer: Option<Arc<dyn crate::serialization::Observer>>,
+-    ) {
+-        self.inner.lock().unwrap().observer = observer;
+-    }
+-
+     pub fn set_target_connection_window_size(&mut self, size: WindowSize) -> Result<(), Reason> {
+         let mut me = self.inner.lock().unwrap();
+         let me = &mut *me;
+@@ -208,7 +200,7 @@ where
+ 
+             let status = {
+                 let mut me = self.inner.lock().unwrap();
+-                let status = me.buffer_pending(&self.send_buffer, dst, cx)?;
++                let status = me.buffer_pending(&self.send_buffer, dst)?;
+ 
+                 // Register the task while holding the same lock used to
+                 // observe that all pending frames have been buffered. A
+@@ -463,7 +455,6 @@ impl<B> DynStreams<'_, B> {
+ impl Inner {
+     fn new(peer: peer::Dyn, config: Config) -> Arc<Mutex<Self>> {
+         Arc::new(Mutex::new(Inner {
+-            observer: None,
+             counts: Counts::new(peer, &config),
+             actions: Actions {
+                 recv: Recv::new(peer, &config),
+@@ -695,10 +686,6 @@ impl Inner {
+             return Err(Error::library_go_away(Reason::PROTOCOL_ERROR));
+         }
+ 
+-        if let Some(observer) = &self.observer {
+-            observer.reset(u32::from(id)).map_err(Error::from)?;
+-        }
+-
+         // The GOAWAY process has begun. All streams with a greater ID than
+         // specified as part of GOAWAY should be ignored.
+         if id > self.actions.recv.max_stream_id() {
+@@ -793,9 +780,6 @@ impl Inner {
+     }
+ 
+     fn handle_error<B>(&mut self, send_buffer: &SendBuffer<B>, err: proto::Error) -> StreamId {
+-        if let Some(observer) = &self.observer {
+-            let _ = observer.connection_error();
+-        }
+         let actions = &mut self.actions;
+         let counts = &mut self.counts;
+         let mut send_buffer = send_buffer.inner.lock().unwrap();
+@@ -990,7 +974,6 @@ impl Inner {
+         &mut self,
+         send_buffer: &SendBuffer<B>,
+         dst: &mut Codec<T, Prioritized<B>>,
+-        cx: &mut Context<'_>,
+     ) -> io::Result<BufferStatus>
+     where
+         T: AsyncWrite + Unpin,
+@@ -1013,13 +996,11 @@ impl Inner {
+         }
+ 
+         // Send any other pending frames
+-        if self.actions.send.buffer_pending(
+-            send_buffer,
+-            &mut self.store,
+-            &mut self.counts,
+-            dst,
+-            cx,
+-        )? == BufferStatus::CodecFull
++        if self
++            .actions
++            .send
++            .buffer_pending(send_buffer, &mut self.store, &mut self.counts, dst)?
++            == BufferStatus::CodecFull
+         {
+             return Ok(BufferStatus::CodecFull);
+         }
+@@ -1209,10 +1190,6 @@ where
+ // ===== impl StreamRef =====
+ 
+ impl<B> StreamRef<B> {
+-    pub fn bind_response_identity(&mut self, host: u64) -> Result<(), UserError> {
+-        self.opaque.bind_response_identity(host)
+-    }
+-
+     pub fn send_data(&mut self, data: B, end_stream: bool) -> Result<(), UserError>
+     where
+         B: Buf,
+@@ -1486,30 +1463,6 @@ impl<B> Clone for StreamRef<B> {
+ // ===== impl OpaqueStreamRef =====
+ 
+ impl OpaqueStreamRef {
+-    pub fn bind_response_identity(&mut self, host: u64) -> Result<(), UserError> {
+-        let mut inner = self.inner.lock().unwrap();
+-        let observer = match &inner.observer {
+-            Some(observer) => observer.clone(),
+-            None => return Ok(()),
+-        };
+-        let mut stream = inner.store.resolve(self.key);
+-        if let Some(source) = &stream.response_source {
+-            return if source.identity() == host {
+-                Ok(())
+-            } else {
+-                Err(UserError::Serialization)
+-            };
+-        }
+-        if host == 0 || stream.state.is_send_closed() {
+-            return Err(UserError::Serialization);
+-        }
+-        let state = observer
+-            .bind(u32::from(stream.id), host)
+-            .map_err(|_| UserError::Serialization)?;
+-        stream.response_source = Some(crate::serialization::Source::new(state, observer));
+-        Ok(())
+-    }
+-
+     fn new(inner: Arc<Mutex<Inner>>, stream: &mut store::Ptr) -> OpaqueStreamRef {
+         stream.ref_inc();
+         OpaqueStreamRef {
+@@ -1758,15 +1711,6 @@ fn maybe_cancel(stream: &mut store::Ptr, actions: &mut Actions, counts: &mut Cou
+             Reason::CANCEL
+         };
+ 
+-        if !(counts.peer().is_server()
+-            && stream.state.is_send_closed()
+-            && stream.state.is_recv_streaming())
+-        {
+-            if let Some(source) = &stream.response_source {
+-                source.abort();
+-            }
+-        }
+-
+         actions
+             .send
+             .schedule_implicit_reset(stream, reason, counts, &mut actions.task);
+diff --git a/src/server.rs b/src/server.rs
+index 1245474..8c7b29e 100644
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -236,6 +236,7 @@ pub struct Connection<T, B: Buf> {
+ pub struct Builder {
+     /// The label sink, when the connection labels its output.
+     labels: Option<std::sync::Arc<dyn crate::serialization::Labels>>,
++
+     /// Time to keep locally reset streams around before reaping.
+     reset_stream_duration: Duration,
+ 
+@@ -671,13 +672,13 @@ impl Builder {
+     /// ```
+     pub fn new() -> Builder {
+         Builder {
++            labels: None,
+             reset_stream_duration: Duration::from_secs(proto::DEFAULT_RESET_STREAM_SECS),
+             reset_stream_max: proto::DEFAULT_RESET_STREAM_MAX,
+             pending_accept_reset_stream_max: proto::DEFAULT_REMOTE_RESET_STREAM_MAX,
+             settings: Settings::default(),
+             initial_target_connection_window_size: None,
+             max_send_buffer_size: proto::DEFAULT_MAX_SEND_BUFFER_SIZE,
+-            labels: None,
+             local_max_error_reset_streams: Some(proto::DEFAULT_LOCAL_RESET_COUNT_MAX),
+             data_frame_budget: proto::DataFrameBudget::Auto,
+         }
+@@ -1160,18 +1161,6 @@ impl Default for Builder {
+ // ===== impl SendResponse =====
+ 
+ impl<B: Buf> SendResponse<B> {
+-    /// Get an admission-time binder for the actual responder stream.
+-    pub fn response_identity_binder(&self) -> ResponseIdentityBinder {
+-        ResponseIdentityBinder {
+-            inner: self.inner.clone_to_opaque(),
+-        }
+-    }
+-
+-    /// Bind this concrete wire responder before sending its final response.
+-    pub fn bind_response_identity(&mut self, host: u64) -> Result<(), crate::Error> {
+-        self.inner.bind_response_identity(host).map_err(Into::into)
+-    }
+-
+     /// Send an interim informational response (1xx status codes)
+     ///
+     /// This method can be called multiple times before calling `send_response()`
+@@ -1815,16 +1804,3 @@ where
+         }
+     }
+ }
+-
+-/// Admission-time identity binder for this exact HTTP/2 responder.
+-/// Clones retain the ordinary application reference, never a serializer source.
+-#[derive(Clone, Debug)]
+-pub struct ResponseIdentityBinder {
+-    inner: proto::OpaqueStreamRef,
+-}
+-impl ResponseIdentityBinder {
+-    /// Bind the admitted application identity before publishing the request.
+-    pub fn bind(&mut self, host: u64) -> Result<(), crate::Error> {
+-        self.inner.bind_response_identity(host).map_err(Into::into)
+-    }
+-}
+diff --git a/tests/h2-tests/tests/server.rs b/tests/h2-tests/tests/server.rs
+index d19cb8d..0457a45 100644
+--- a/tests/h2-tests/tests/server.rs
++++ b/tests/h2-tests/tests/server.rs
+@@ -1936,151 +1936,3 @@ async fn remote_reset_does_not_panic_connection_driver() {
+         .expect("server task timed out")
+         .expect("server task panicked");
+ }
+-
+-#[tokio::test]
+-async fn terminal_release_preserves_no_error_cleanup_and_sibling_progress() {
+-    use h2::serialization::{Event, Observer, ResponseState};
+-    use std::{
+-        io,
+-        sync::{Arc, Mutex},
+-        task::{Context, Poll, Waker},
+-    };
+-    #[derive(Debug, Default)]
+-    struct Observed {
+-        events: Mutex<Vec<Event>>,
+-        bindings: Mutex<Vec<(u32, Arc<ResponseState>)>>,
+-        release: Mutex<(bool, Option<Waker>)>,
+-    }
+-    impl Observer for Observed {
+-        fn record(&self, events: &[Event]) -> io::Result<()> {
+-            self.events.lock().unwrap().extend_from_slice(events);
+-            Ok(())
+-        }
+-        fn bind(&self, wire: u32, host: u64) -> io::Result<Arc<ResponseState>> {
+-            let state = Arc::new(ResponseState::new(host));
+-            self.bindings.lock().unwrap().push((wire, state.clone()));
+-            Ok(state)
+-        }
+-        fn reset(&self, wire: u32) -> io::Result<()> {
+-            let state = self
+-                .bindings
+-                .lock()
+-                .unwrap()
+-                .iter()
+-                .find(|(id, _)| *id == wire)
+-                .map(|(_, state)| state.clone());
+-            if let Some(state) = state {
+-                state.abort(self)?;
+-            }
+-            Ok(())
+-        }
+-        fn connection_error(&self) -> io::Result<()> {
+-            Ok(())
+-        }
+-        fn poll_release(&self, host: u64, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+-            let mut release = self.release.lock().unwrap();
+-            if host == 99 || release.0 {
+-                return Poll::Ready(Ok(()));
+-            }
+-            release.1 = Some(cx.waker().clone());
+-            Poll::Pending
+-        }
+-    }
+-    for peer_reset in [false, true] {
+-        let observed = Arc::new(Observed::default());
+-        let (io, mut client) = mock::new();
+-        let client_observer = observed.clone();
+-        let client = async move {
+-            client.assert_server_handshake().await;
+-            client
+-                .send_frame(frames::headers(1).request("POST", "https://example.com/held"))
+-                .await;
+-            client
+-                .send_frame(
+-                    frames::headers(3)
+-                        .request("GET", "https://example.com/sibling")
+-                        .eos(),
+-                )
+-                .await;
+-            client.recv_frame(frames::headers(1).response(200)).await;
+-            client
+-                .recv_frame(frames::headers(3).response(200).eos())
+-                .await;
+-            client.send_frame(frames::ping([9; 8])).await;
+-            client.recv_frame(frames::ping([9; 8]).pong()).await;
+-            assert!(!client_observer
+-                .events
+-                .lock()
+-                .unwrap()
+-                .iter()
+-                .any(|e| matches!(e, Event::Abort { stream: 47 } | Event::End { stream: 47 })));
+-            if peer_reset {
+-                // Same reason, genuinely different source: this must abort.
+-                client
+-                    .send_frame(frames::reset(1).reason(Reason::NO_ERROR))
+-                    .await;
+-                client.send_frame(frames::ping([10; 8])).await;
+-                client.recv_frame(frames::ping([10; 8]).pong()).await;
+-            } else {
+-                let wake = {
+-                    let mut release = client_observer.release.lock().unwrap();
+-                    release.0 = true;
+-                    release.1.take()
+-                };
+-                if let Some(wake) = wake {
+-                    wake.wake();
+-                }
+-                client.recv_frame(frames::data(1, &b"abc"[..]).eos()).await;
+-                client
+-                    .recv_frame(frames::reset(1).reason(Reason::NO_ERROR))
+-                    .await;
+-            }
+-        };
+-        let server_observer = observed.clone();
+-        let server = async move {
+-            let mut builder = server::Builder::new();
+-            builder.serialization_observer(server_observer);
+-            let mut srv = builder.handshake::<_, Bytes>(io).await.unwrap();
+-            {
+-                let (request, mut response) = srv.next().await.unwrap().unwrap();
+-                response.bind_response_identity(47).unwrap();
+-                let mut body = response
+-                    .send_response(http::Response::new(()), false)
+-                    .unwrap();
+-                body.send_data(Bytes::from_static(b"abc"), true).unwrap();
+-                drop(request); // local normal request-half NO_ERROR cleanup
+-            }
+-            {
+-                let (_request, mut response) = srv.next().await.unwrap().unwrap();
+-                response.bind_response_identity(99).unwrap();
+-                response
+-                    .send_response(http::Response::new(()), true)
+-                    .unwrap();
+-            }
+-            assert!(srv.next().await.is_none());
+-        };
+-        join(client, server).await;
+-        let events = observed.events.lock().unwrap();
+-        assert_eq!(
+-            events
+-                .iter()
+-                .filter(|e| matches!(e, Event::End { stream: 47 }))
+-                .count(),
+-            usize::from(!peer_reset)
+-        );
+-        assert_eq!(
+-            events
+-                .iter()
+-                .filter(|e| matches!(e, Event::Abort { stream: 47 }))
+-                .count(),
+-            usize::from(peer_reset)
+-        );
+-        assert_eq!(
+-            events
+-                .iter()
+-                .filter(|e| matches!(e, Event::Quiescent { stream: 47 }))
+-                .count(),
+-            1
+-        );
+-    }
+-}
+-- 
+2.54.0 (Apple Git-157)
+
+
+From e5609a5e5dff1cccf43ff0e11c7cd758884dbe83 Mon Sep 17 00:00:00 2001
+From: Matthew Jackson <1085847+MattJackson@users.noreply.github.com>
+Date: Wed, 18 Nov 2026 22:49:25 -0800
+Subject: [PATCH 6/6] Label the client preface: it is written outside the frame
+ encoder
+
+---
+ src/client.rs | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/src/client.rs b/src/client.rs
+index 53f639d..8ee1867 100644
+--- a/src/client.rs
++++ b/src/client.rs
+@@ -1353,6 +1353,11 @@ where
+         mut io: T,
+         builder: Builder,
+     ) -> Result<(SendRequest<B>, Connection<T, B>), crate::Error> {
++        // The preface is written straight to the connection, not through the frame encoder: it is
++        // labelled here, as the connection's own, before the first of its bytes is written.
++        if let Some(labels) = &builder.labels {
++            labels.span(0, false, 24);
++        }
+         bind_connection(&mut io).await?;
+ 
+         // Create the codec
+-- 
+2.54.0 (Apple Git-157)
+
