@@ -660,9 +660,7 @@ impl State {
         stream: u64,
         refusal: bool,
     ) -> Option<http::Response<OutBody>> {
-        let Some(s) = self.streams.get_mut(&stream) else {
-            return None;
-        };
+        let s = self.streams.get_mut(&stream)?;
         s.wire.engine_ended = true;
         s.wire.refusal |= refusal;
         let held = s.held.take();
@@ -1311,7 +1309,7 @@ pub(crate) fn finish(
     // whose bytes are still inside the plugin, so it may follow any part.
     let left = {
         let mut leaving = Leaving {
-            st: &mut *st,
+            st: &mut st,
             translate: hub.translate.load(Ordering::Acquire),
         };
         mio.flush(out, &mut leaving)
@@ -1335,10 +1333,13 @@ pub(crate) fn finish(
     }
     // A dial whose far end takes no new stream says so once, where events may be told.
     let closed_sender = st.sender.as_ref().is_some_and(Sender::is_closed);
-    if call == Call::Ingest && (st.no_new || closed_sender) && !st.no_new_told && !st.over {
-        if records::put_no_new_streams(out).is_ok() {
-            st.no_new_told = true;
-        }
+    if call == Call::Ingest
+        && (st.no_new || closed_sender)
+        && !st.no_new_told
+        && !st.over
+        && records::put_no_new_streams(out).is_ok()
+    {
+        st.no_new_told = true;
     }
     let waiting = !st.events.is_empty();
     let over = st.over;

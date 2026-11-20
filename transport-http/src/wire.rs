@@ -193,10 +193,6 @@ pub(crate) struct RequestHead<'a> {
     pub(crate) body_len: Option<u64>,
     /// Sealed query pairs, in slot order (slots 0..): the percent-encoded name and the value's length.
     pub(crate) sealed_queries: Vec<(&'a [u8], u32)>,
-    /// How many sealed header values the head declares (slots after the queries', in line order). Each
-    /// is in `headers` as a filler of the value's length, marked sensitive: the serializer writes no byte
-    /// of it and marks its place.
-    pub(crate) sealed_pairs: u32,
     /// The `host` line, when it was kept aside (`drop_host`).
     pub(crate) host: Option<HeaderValue>,
 }
@@ -335,7 +331,6 @@ pub(crate) fn read_request_head(bytes: &[u8], drop_host: bool) -> Result<Request
         headers,
         body_len,
         sealed_queries,
-        sealed_pairs,
         host,
     })
 }

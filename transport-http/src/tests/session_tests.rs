@@ -16,7 +16,7 @@ const E_REFUSE: u32 = piece::REFUSE;
 const E_RESET: u32 = piece::RESET;
 
 /// The entries of `blobs` a lone piece carries: its bytes for HEAD, BODY and REFUSE, none for END and RESET.
-fn blobs_of<'a>(piece: u32, bytes: &'a [u8]) -> Vec<&'a [u8]> {
+fn blobs_of(piece: u32, bytes: &[u8]) -> Vec<&[u8]> {
     if piece == E_END || piece == E_RESET {
         Vec::new()
     } else {
@@ -103,8 +103,7 @@ fn emit(
         now,
         stream,
         piece,
-        arg,
-        0,
+        (arg, 0),
         &blobs_of(piece, bytes),
         &mut out,
     )
@@ -323,8 +322,7 @@ fn a_dialled_exchange_writes_the_head_and_reads_the_answer() {
         2,
         0,
         E_HEAD,
-        SH_END_STREAM,
-        0,
+        (SH_END_STREAM, 0),
         &[dial_head("/x/entries/my item1?alt=sse").as_bytes()],
         &mut out,
     )
@@ -410,7 +408,14 @@ fn a_101_on_a_later_request_is_refused() {
     );
     assert_eq!(heads(&ingest(&mut s, 4, ASKS_WS)), [(2, true)]);
     let mut out = Reply::new();
-    let answer = s.emit(5, 2, E_HEAD, 0, 0, &[status(101, &[]).as_bytes()], &mut out);
+    let answer = s.emit(
+        5,
+        2,
+        E_HEAD,
+        (0, 0),
+        &[status(101, &[]).as_bytes()],
+        &mut out,
+    );
     assert!(
         answer.is_err(),
         "a 101 on the second request was taken: {:?}",
@@ -437,7 +442,14 @@ fn a_101_on_a_pipelined_second_request_is_refused() {
     s.timer(4, &mut out).expect("timer");
     assert_eq!(heads(&read(&out)), [(2, true)]);
     let mut out = Reply::new();
-    let answer = s.emit(5, 2, E_HEAD, 0, 0, &[status(101, &[]).as_bytes()], &mut out);
+    let answer = s.emit(
+        5,
+        2,
+        E_HEAD,
+        (0, 0),
+        &[status(101, &[]).as_bytes()],
+        &mut out,
+    );
     assert!(
         answer.is_err(),
         "a 101 on the pipelined second request was taken: {:?}",
@@ -482,7 +494,7 @@ fn dialled(alpn: &str, tls: bool, arg: u32, head: &Reply) -> (ClientSession, Vec
     let mut s = ClientSession::begin(alpn, tls, Settings::default(), 1, &mut out).expect("begin");
     let mut wire = written(&read(&out));
     let mut out = Reply::new();
-    s.emit(2, 0, E_HEAD, arg, 0, &[head.as_bytes()], &mut out)
+    s.emit(2, 0, E_HEAD, (arg, 0), &[head.as_bytes()], &mut out)
         .expect("the head opens an exchange");
     wire.extend(written(&read(&out)));
     let mut out = Reply::new();
@@ -511,7 +523,7 @@ fn a_dialled_body_states_its_length_and_follows_the_head() {
     let (mut s, mut wire) = dialled("http/1.1", true, 0, &head);
     for (piece, bytes) in [(E_BODY, &b"hi"[..]), (E_END, &b""[..])] {
         let mut out = Reply::new();
-        s.emit(4, 1, piece, 0, 0, &blobs_of(piece, bytes), &mut out)
+        s.emit(4, 1, piece, (0, 0), &blobs_of(piece, bytes), &mut out)
             .expect("emit");
         wire.extend(written(&read(&out)));
     }
@@ -645,7 +657,7 @@ fn a_dialled_conn_hyper_gave_up_on_is_closed() {
 /// The idle notice: stream 0, no argument, no entry. The answer carries no record.
 fn idle(s: &mut ServerSession, now: u64) -> Answer {
     let mut out = Reply::new();
-    s.emit(now, 0, piece::IDLE, 0, 0, &[], &mut out)
+    s.emit(now, 0, piece::IDLE, (0, 0), &[], &mut out)
         .expect("a server session takes the idle notice");
     read(&out)
 }
@@ -809,18 +821,18 @@ fn the_idle_notice_is_refused_off_its_shape_and_on_a_dial() {
     served_once(&mut s);
     let mut out = Reply::new();
     let fail = s
-        .emit(5, 1, piece::IDLE, 0, 0, &[], &mut out)
+        .emit(5, 1, piece::IDLE, (0, 0), &[], &mut out)
         .expect_err("an idle notice on a stream");
     assert_eq!(fail.code(), R_INVALID);
     let fail = s
-        .emit(5, 0, piece::IDLE | piece::CLOSE, 0, 0, &[], &mut out)
+        .emit(5, 0, piece::IDLE | piece::CLOSE, (0, 0), &[], &mut out)
         .expect_err("an idle notice with another piece");
     assert_eq!(fail.code(), R_INVALID);
 
     let (mut d, _) = dialled("http/1.1", false, SH_END_STREAM, &dial_head("/"));
     let mut out = Reply::new();
     let fail = d
-        .emit(4, 0, piece::IDLE, 0, 0, &[], &mut out)
+        .emit(4, 0, piece::IDLE, (0, 0), &[], &mut out)
         .expect_err("a dial takes no idle notice");
     assert_eq!(fail.code(), R_INVALID);
 }

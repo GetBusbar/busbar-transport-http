@@ -86,9 +86,9 @@ fn call(s: &mut ServerSession, i: usize, now: u64, stream: u64, head: &[u8], a: 
     let body: [&[u8]; 1] = [b"ok"];
     match i {
         0 => s.ingest(now, GET, &mut out),
-        1 => s.emit(now + 1, stream, piece::HEAD, 0, 0, &head, &mut out),
-        2 => s.emit(now + 2, stream, piece::BODY, 0, 0, &body, &mut out),
-        _ => s.emit(now + 3, stream, piece::END, 0, 0, &[], &mut out),
+        1 => s.emit(now + 1, stream, piece::HEAD, (0, 0), &head, &mut out),
+        2 => s.emit(now + 2, stream, piece::BODY, (0, 0), &body, &mut out),
+        _ => s.emit(now + 3, stream, piece::END, (0, 0), &[], &mut out),
     }
     .expect("the call is answered");
     a.lens[i] = out.len();

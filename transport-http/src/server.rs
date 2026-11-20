@@ -507,8 +507,7 @@ impl ServerSession {
         now: u64,
         stream: u64,
         pieces: u32,
-        arg: u32,
-        credit: u64,
+        (arg, credit): (u32, u64),
         blobs: &[&[u8]],
         out: &mut impl Writer,
     ) -> Result<(), Fail> {
