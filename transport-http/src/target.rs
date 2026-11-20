@@ -1,11 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The request target as the URL parser serialises it: a space in a model name goes out as `%20`,
-//! never refused. Core hands the framer the plane's `H_PATH` (path and query as the plane stated them);
+//! The request target as the URL parser serialises it: a space in a path goes out as `%20`,
+//! never refused. Core hands the framer `H_PATH` (path and query as core stated them);
 //! this is the one place it becomes the bytes of a request line.
-
-use zeroize::Zeroize;
 
 /// Why a target cannot be written.
 pub const REFUSED: &str = "a request target holds CR, LF or NUL";
@@ -34,7 +32,8 @@ fn is_dot_dot(seg: &[u8]) -> bool {
             .any(|d| seg.eq_ignore_ascii_case(d))
 }
 
-/// `target` as written on the request line.
+/// `target` as written on the request line, built in one pass into the one buffer it returns: no copy of the
+/// stated target (a query can carry a credential) is made on the way.
 ///
 /// # Errors
 ///
@@ -52,59 +51,55 @@ pub fn encode_target(target: &[u8]) -> Result<Vec<u8>, &'static str> {
         .iter()
         .rposition(|b| *b > 0x20)
         .map_or(start, |at| at + 1);
-    let mut filtered: Vec<u8> = Vec::with_capacity(end - start);
-    filtered.extend(target[start..end].iter().copied().filter(|b| *b != b'\t'));
-    let kept = filtered
+    let kept = &target[start..end];
+    let kept = kept
         .iter()
         .position(|b| *b == b'#')
-        .map_or(&filtered[..], |at| &filtered[..at]);
+        .map_or(kept, |at| &kept[..at]);
     let (path, query) = match kept.iter().position(|b| *b == b'?') {
         Some(at) => (&kept[..at], Some(&kept[at + 1..])),
         None => (kept, None),
     };
 
-    let mut absolute: Vec<u8> = Vec::with_capacity(path.len().saturating_add(1));
-    if path.first().is_none_or(|b| *b != b'/' && *b != b'\\') {
-        absolute.push(b'/');
-    }
-    absolute.extend(path.iter().map(|&b| if b == b'\\' { b'/' } else { b }));
-    // The segments after the leading `/`, resolved as they are met: each kept one is written as
-    // `/` and its encoded bytes, and a `..` takes back the last one written (to its `/`; no
-    // encoded byte is a `/`), so no list of segments is kept.
-    let last = absolute
-        .iter()
-        .filter(|b| **b == b'/')
-        .count()
-        .saturating_sub(1);
     let mut out: Vec<u8> = Vec::with_capacity(kept.len().saturating_mul(3).saturating_add(1));
-    for (i, seg) in absolute.split(|b| *b == b'/').skip(1).enumerate() {
-        if is_dot_dot(seg) {
-            let back = out.iter().rposition(|b| *b == b'/').unwrap_or(0);
-            out.truncate(back);
-            if i == last {
-                out.push(b'/');
+    // The path without its tabs, `\` read as `/`, after the leading `/` (a relative path is given one).
+    let mut bytes = path
+        .iter()
+        .filter(|b| **b != b'\t')
+        .map(|&b| if b == b'\\' { b'/' } else { b })
+        .peekable();
+    bytes.next_if_eq(&b'/');
+    // Each segment is written as `/` and its encoded bytes, and resolved when it ends: a `.` is taken back,
+    // a `..` is taken back with the segment before it (to that one's `/`; no encoded byte is a `/`). Encoding
+    // changes neither spelling of a dot, so the written segment is the one judged.
+    loop {
+        let at = out.len();
+        out.push(b'/');
+        let last = loop {
+            match bytes.next() {
+                Some(b'/') => break false,
+                None => break true,
+                Some(b) if in_path_set(b) => hex(&mut out, b),
+                Some(b) => out.push(b),
             }
-        } else if is_dot(seg) {
-            if i == last {
-                out.push(b'/');
+        };
+        let dots = is_dot_dot(&out[at + 1..]);
+        if dots || is_dot(&out[at + 1..]) {
+            out.truncate(at);
+            if dots {
+                out.truncate(out.iter().rposition(|b| *b == b'/').unwrap_or(0));
             }
-        } else {
-            out.push(b'/');
-            for &b in seg {
-                if in_path_set(b) {
-                    hex(&mut out, b);
-                } else {
-                    out.push(b);
-                }
+            if last {
+                out.push(b'/');
             }
         }
-    }
-    if out.is_empty() {
-        out.push(b'/');
+        if last {
+            break;
+        }
     }
     if let Some(query) = query {
         out.push(b'?');
-        for &b in query {
+        for &b in query.iter().filter(|b| **b != b'\t') {
             if in_query_set(b) {
                 hex(&mut out, b);
             } else {
@@ -112,8 +107,5 @@ pub fn encode_target(target: &[u8]) -> Result<Vec<u8>, &'static str> {
             }
         }
     }
-    // The scratch copies held the stated target (a query can carry a credential): wiped before they drop.
-    filtered.zeroize();
-    absolute.zeroize();
     Ok(out)
 }

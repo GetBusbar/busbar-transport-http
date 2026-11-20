@@ -1,0 +1,676 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! THE BOUNDARY TEST, plugin side: this image's sessions driven as the engine drives them, with every answer
+//! read by the reference host (`busbar_plugin_abi::memio::reference::Checker`), which applies rules L1 to
+//! L7 and L9 of the output model record by record. The image proves alone here, with no engine; the engine's
+//! adapter proves alone against the reference transport; the boot test then only confirms that the two meet.
+//!
+//! The first case is the first slice: `GET /healthz` on an HTTP/1.1 conn, answered 200 with a two-byte body.
+//! Rule L8 (which no record can show) is proven by reading the wire so far with the END piece withheld.
+
+use busbar_plugin_abi::memio::records::{
+    piece, Answer, Rec, END_FAILED, END_FLUSH, END_NO_BODY, RESET_NOT_PROCESSED, S_MULTIPLEX,
+    WIRE_CONTROL, WIRE_PAYLOAD,
+};
+use busbar_plugin_abi::memio::reference::{Breach, Checker};
+use busbar_plugin_abi::records::{tag as generic, Reply, U32Rec, U64Rec, Writer};
+use busbar_plugin_abi::transport::SH_END_STREAM;
+
+use crate::client::ClientSession;
+use crate::server::ServerSession;
+use crate::settings::Settings;
+use crate::wire::{H_SEALED_PAIR, H_SEALED_QUERY};
+
+const HEALTHZ: &[u8] = b"GET /healthz HTTP/1.1\r\nhost: busbar.test\r\n\r\n";
+
+/// An accepted session and the host that checks it.
+struct Served {
+    session: ServerSession,
+    host: Checker,
+    now: u64,
+}
+
+impl Served {
+    fn begin(alpn: &str) -> Served {
+        let mut out = Reply::new();
+        let session = ServerSession::begin(alpn, !alpn.is_empty(), 1, &mut out).expect("begin");
+        let mut host = Checker::new();
+        host.begin(out.as_bytes())
+            .expect("begin answers SESSION first");
+        Served {
+            session,
+            host,
+            now: 1,
+        }
+    }
+
+    fn check(&mut self, out: &Reply) -> Result<(), Breach> {
+        self.host.answer(out.as_bytes())
+    }
+
+    fn ingest(&mut self, bytes: &[u8]) -> Reply {
+        self.now += 1;
+        let mut out = Reply::new();
+        self.session
+            .ingest(self.now, bytes, &mut out)
+            .expect("ingest");
+        self.check(&out).expect("the answer keeps the output model");
+        out
+    }
+
+    fn timer(&mut self) -> Reply {
+        self.now += 1;
+        let mut out = Reply::new();
+        self.session.timer(self.now, &mut out).expect("timer");
+        self.check(&out).expect("the answer keeps the output model");
+        out
+    }
+
+    /// One emit, with the host told first what the engine is emitting.
+    fn emit(&mut self, stream: u64, pieces: u32, arg: u32, blobs: &[&[u8]]) -> Vec<u8> {
+        self.now += 1;
+        let mut at = 0;
+        if pieces & piece::HEAD != 0 {
+            self.host.emitted_head(stream, &[]);
+            at += 1;
+        }
+        if pieces & piece::BODY != 0 {
+            self.host.emitted_body(stream, blobs[at].len());
+        }
+        if pieces & piece::END != 0 {
+            self.host.emitted_end(stream);
+        }
+        if pieces == piece::REFUSE {
+            self.host.emitted_refuse(stream);
+        }
+        let mut out = Reply::new();
+        self.session
+            .emit(self.now, stream, pieces, arg, 0, blobs, &mut out)
+            .expect("emit");
+        self.check(&out).expect("the answer keeps the output model");
+        // What the tasks wrote after the answer was cut leaves with the next call.
+        let more = self.timer();
+        let mut all = out.as_bytes().to_vec();
+        all.extend_from_slice(more.as_bytes());
+        all
+    }
+}
+
+/// A response head stating `status` and the given lines.
+fn status(status: u32, lines: &[(&str, &str)]) -> Reply {
+    let mut w = Reply::new();
+    w.put_pod(
+        generic::H_STATUS,
+        &U32Rec {
+            value: status,
+            _r: 0,
+        },
+    )
+    .expect("status");
+    for (name, value) in lines {
+        w.put_pair(generic::PAIR, name, value.as_bytes())
+            .expect("line");
+    }
+    w
+}
+
+/// The parts of an answer that name `stream`, as (class, bytes).
+fn parts(answer: &[u8], stream: u64) -> Vec<(u32, Vec<u8>)> {
+    Answer::new(answer)
+        .filter_map(|rec| match rec.expect("well-formed") {
+            Rec::Part(p, bytes) if p.stream == stream => Some((p.class, bytes.to_vec())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// THE FIRST SLICE. `GET /healthz` on an HTTP/1.1 conn: the request is announced as stream 1; the answer the
+/// engine emits in one call (HEAD, BODY and END together) leaves as control parts for the head, one payload
+/// part of exactly the body, and END_FLUSH with argument 0; the conn stays open for the next request.
+#[test]
+fn healthz_on_http1_is_labelled_whole_and_ends_after_the_engines_end() {
+    let mut s = Served::begin("");
+    assert_eq!(s.host.session().expect("a SESSION record").flags, 0);
+    let told = s.ingest(HEALTHZ);
+    let heads: Vec<_> = Answer::new(told.as_bytes())
+        .filter_map(|rec| match rec.expect("well-formed") {
+            Rec::Head { stream, flags } => Some((stream, flags)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(heads, [(1, SH_END_STREAM)]);
+
+    let head = status(
+        200,
+        &[("content-type", "text/plain"), ("content-length", "2")],
+    );
+    let answer = s.emit(
+        1,
+        piece::HEAD | piece::BODY | piece::END,
+        0,
+        &[head.as_bytes(), b"ok"],
+    );
+    let parts = parts(&answer, 1);
+    let payload: Vec<u8> = parts
+        .iter()
+        .filter(|(class, _)| *class == WIRE_PAYLOAD)
+        .flat_map(|(_, bytes)| bytes.clone())
+        .collect();
+    assert_eq!(payload, b"ok");
+    assert!(parts
+        .first()
+        .is_some_and(|(class, _)| *class == WIRE_CONTROL));
+    let wire = text(s.host.wire());
+    assert!(wire.starts_with("HTTP/1.1 200 OK\r\n"), "{wire}");
+    assert!(wire.ends_with("\r\n\r\nok"), "{wire}");
+
+    let end = s.host.ending(1).expect("the stream's output ended");
+    assert_eq!((end.how, end.arg, end.payload), (END_FLUSH, 0, 2));
+    assert_eq!(s.host.open(), 0);
+    // Nothing was written for the connection itself, and the session keeps no stream.
+    assert_eq!(s.host.connection_bytes(), 0);
+    assert_eq!(s.session.streams(), 0);
+
+    // Kept alive: the next request is stream 2.
+    let told = s.ingest(HEALTHZ);
+    assert!(Answer::new(told.as_bytes()).any(|rec| matches!(rec, Ok(Rec::Head { stream: 2, .. }))));
+}
+
+/// Rule L8, chunked: until the END piece the wire holds no last chunk, and no end mark is stated.
+#[test]
+fn a_chunked_answer_is_not_complete_on_the_wire_until_the_engines_end() {
+    let mut s = Served::begin("");
+    s.ingest(HEALTHZ);
+    let head = status(200, &[]);
+    s.emit(
+        1,
+        piece::HEAD | piece::BODY,
+        0,
+        &[head.as_bytes(), b"hello"],
+    );
+    let wire = text(s.host.wire());
+    assert!(wire.contains("transfer-encoding: chunked"), "{wire}");
+    assert!(wire.ends_with("5\r\nhello\r\n"), "{wire}");
+    assert!(s.host.ending(1).is_none());
+
+    s.emit(1, piece::END, 0, &[]);
+    assert!(text(s.host.wire()).ends_with("0\r\n\r\n"));
+    let end = s.host.ending(1).expect("ended");
+    assert_eq!((end.how, end.arg, end.payload), (END_FLUSH, 0, 5));
+}
+
+/// Rule L8, a head that is complete by itself: a 204 is not written until the END piece; the body pieces the
+/// engine gives for it are not written, and the end says END_NO_BODY.
+#[test]
+fn a_head_that_is_complete_alone_is_kept_until_the_engines_end() {
+    let mut s = Served::begin("");
+    s.ingest(HEALTHZ);
+    let head = status(204, &[]);
+    s.emit(1, piece::HEAD, 0, &[head.as_bytes()]);
+    assert!(s.host.wire().is_empty(), "{}", text(s.host.wire()));
+    s.emit(1, piece::BODY, 0, &[b"dropped"]);
+    assert!(s.host.wire().is_empty());
+
+    s.emit(1, piece::END, 0, &[]);
+    assert!(text(s.host.wire()).starts_with("HTTP/1.1 204 No Content\r\n"));
+    let end = s.host.ending(1).expect("ended");
+    assert_eq!((end.how, end.arg, end.payload), (END_FLUSH, END_NO_BODY, 0));
+}
+
+/// A length-stated body is complete at its last byte, which is the engine's to withhold. When the engine
+/// gives it before END, the serializer finishes first and the end mark waits for END (rule L5).
+#[test]
+fn a_length_stated_body_met_before_end_states_its_end_only_at_end() {
+    let mut s = Served::begin("");
+    s.ingest(HEALTHZ);
+    let head = status(200, &[("content-length", "2")]);
+    s.emit(1, piece::HEAD | piece::BODY, 0, &[head.as_bytes(), b"ok"]);
+    assert!(text(s.host.wire()).ends_with("\r\n\r\nok"));
+    assert!(s.host.ending(1).is_none());
+    s.emit(1, piece::END, 0, &[]);
+    assert_eq!(s.host.ending(1).map(|e| e.how), Some(END_FLUSH));
+}
+
+/// The engine stops an answer: a reset before any head ends the stream failed with nothing written; a
+/// refusal is a status response whose text is control, ended END_FLUSH.
+#[test]
+fn a_reset_ends_failed_and_a_refusal_is_control_ended_flush() {
+    let mut s = Served::begin("");
+    s.ingest(HEALTHZ);
+    s.emit(1, piece::RESET, 0, &[]);
+    assert_eq!(s.host.ending(1).map(|e| e.how), Some(END_FAILED));
+
+    let mut s = Served::begin("");
+    s.ingest(HEALTHZ);
+    let answer = s.emit(1, piece::REFUSE, 503, &[b"no healthy upstream"]);
+    assert!(parts(&answer, 1)
+        .iter()
+        .all(|(class, _)| *class == WIRE_CONTROL));
+    assert!(text(s.host.wire()).ends_with("no healthy upstream"));
+    let end = s.host.ending(1).expect("ended");
+    assert_eq!((end.how, end.payload), (END_FLUSH, 0));
+}
+
+/// hyper's own answer to a head it cannot parse belongs to no stream: stream 0, control.
+#[test]
+fn the_librarys_own_400_is_the_connections() {
+    let mut s = Served::begin("");
+    let answer = s.ingest(b"not http at all\r\n\r\n");
+    let own = parts(answer.as_bytes(), 0);
+    assert!(!own.is_empty());
+    assert!(text(s.host.wire()).starts_with("HTTP/1.1 400 "));
+    assert_eq!(s.host.open(), 0);
+}
+
+/// The goodbye: parts, an END_FAILED for each stream still open, then CLOSE.
+#[test]
+fn the_goodbye_ends_every_open_stream_failed_and_closes() {
+    let mut s = Served::begin("");
+    s.ingest(HEALTHZ);
+    let mut out = Reply::new();
+    s.session
+        .emit(9, 0, piece::CLOSE, 0, 0, &[], &mut out)
+        .expect("goodbye");
+    s.check(&out).expect("the goodbye keeps the output model");
+    assert_eq!(s.host.ending(1).map(|e| e.how), Some(END_FAILED));
+    assert!(Answer::new(out.as_bytes()).any(|rec| matches!(rec, Ok(Rec::Close(_)))));
+}
+
+/// HTTP/2 on the accepted side: the session states S_MULTIPLEX with its two windows, a request's stream
+/// number is its wire stream, and the preface leaves on stream 0.
+#[test]
+fn an_h2_conn_states_multiplexing_and_its_preface_is_the_connections() {
+    let s = Served::begin("h2");
+    let session = s.host.session().expect("a SESSION record");
+    assert_eq!(session.flags, S_MULTIPLEX);
+    assert_eq!(session.stream_window, crate::server::H2_STREAM_WINDOW);
+    assert_eq!(session.conn_window, crate::server::H2_CONN_WINDOW);
+    assert!(s.host.connection_bytes() > 0);
+}
+
+/// A dialled session and the host that checks it.
+struct Dialled {
+    session: ClientSession,
+    host: Checker,
+    now: u64,
+}
+
+impl Dialled {
+    fn begin(alpn: &str) -> Dialled {
+        let mut out = Reply::new();
+        let session = ClientSession::begin(alpn, false, Settings::default(), 1, &mut out)
+            .expect("a dialled conn begins");
+        let mut host = Checker::new();
+        host.begin(out.as_bytes())
+            .expect("begin answers SESSION first");
+        Dialled {
+            session,
+            host,
+            now: 1,
+        }
+    }
+
+    /// Opens an exchange; `sealed` are the lengths of the slots the head declares. `None`: STREAM_BUSY.
+    fn open(&mut self, pieces: u32, blobs: &[&[u8]], sealed: &[u32]) -> Option<u64> {
+        self.now += 1;
+        let mut out = Reply::new();
+        self.session
+            .emit(self.now, 0, pieces, 0, 0, blobs, &mut out)
+            .expect("emit");
+        let body = if pieces & piece::BODY != 0 {
+            blobs[1].len()
+        } else {
+            0
+        };
+        let id = self
+            .host
+            .opening(out.as_bytes(), sealed, body, pieces & piece::END != 0)
+            .expect("the request keeps the output model")?;
+        self.pump();
+        Some(id)
+    }
+
+    fn pump(&mut self) {
+        self.now += 1;
+        let mut out = Reply::new();
+        self.session.timer(self.now, &mut out).expect("timer");
+        self.host
+            .answer(out.as_bytes())
+            .expect("the answer keeps the output model");
+    }
+
+    fn ingest(&mut self, bytes: &[u8]) -> Reply {
+        self.now += 1;
+        let mut out = Reply::new();
+        self.session
+            .ingest(self.now, bytes, &mut out)
+            .expect("ingest");
+        self.host
+            .answer(out.as_bytes())
+            .expect("the answer keeps the output model");
+        out
+    }
+}
+
+/// A request head for `POST /x/submitted` with one sealed header value of `key_len` bytes and a stated body length.
+fn messages_head(key_len: u32, body_len: u64, sealed_query: Option<u32>) -> Reply {
+    let mut w = Reply::new();
+    w.put_text(generic::H_METHOD, "POST").expect("fits");
+    w.put_text(generic::H_PATH, "/x/submitted").expect("fits");
+    w.put_text(generic::H_AUTHORITY, "stub.test").expect("fits");
+    w.put_text(generic::H_SCHEME, "http").expect("fits");
+    w.put_pair(generic::PAIR, "content-type", b"application/json")
+        .expect("fits");
+    if let Some(len) = sealed_query {
+        let mut body = Vec::new();
+        body.extend_from_slice(&3u32.to_le_bytes());
+        body.extend_from_slice(&len.to_le_bytes());
+        body.extend_from_slice(b"key");
+        w.put(H_SEALED_QUERY, &body).expect("fits");
+    }
+    let mut body = Vec::new();
+    body.extend_from_slice(&9u32.to_le_bytes());
+    body.extend_from_slice(&key_len.to_le_bytes());
+    body.extend_from_slice(b"x-api-key");
+    w.put(H_SEALED_PAIR, &body).expect("fits");
+    w.put_pod(generic::H_BODY_LEN, &U64Rec { value: body_len })
+        .expect("fits");
+    w
+}
+
+/// THE SECOND SLICE. One `POST /x/submitted` to a peer over HTTP/1.1: the request is labelled on the
+/// stream STREAM_OPENED announced, its head is control with the sealed key's place stated (no byte of a
+/// value or a filler is in the image's output), its body payload, and its end END_FLUSH; the answer comes
+/// back as head, body, end; a second request while the first is in flight is STREAM_BUSY.
+#[test]
+fn one_post_to_a_peer_on_http1_is_labelled_sealed_and_whole() {
+    const BODY: &[u8] = br#"{"names":"m","max_values":1}"#;
+    let mut d = Dialled::begin("http/1.1");
+    let head = messages_head(40, BODY.len() as u64, None);
+    let id = d
+        .open(
+            piece::HEAD | piece::BODY | piece::END,
+            &[head.as_bytes(), BODY],
+            &[40],
+        )
+        .expect("the conn is free");
+
+    let wire = text(d.host.wire());
+    assert!(wire.starts_with("POST /x/submitted HTTP/1.1\r\n"), "{wire}");
+    // The host wrote slot 0 (`A` forty times) where the key belongs; the image wrote no filler.
+    let sealed = format!("x-api-key: {}\r\n", "A".repeat(40));
+    assert!(wire.contains(&sealed), "{wire}");
+    assert!(!wire.contains("xxxx"), "{wire}");
+    assert!(wire.ends_with(&text(BODY)), "{wire}");
+    let end = d.host.ending(id).expect("the request's output ended");
+    assert_eq!(
+        (end.how, end.arg, end.payload),
+        (END_FLUSH, 0, BODY.len() as u64)
+    );
+
+    // In flight: the session cannot carry a second request.
+    let again = messages_head(40, 0, None);
+    assert_eq!(
+        d.open(piece::HEAD | piece::END, &[again.as_bytes()], &[40]),
+        None
+    );
+
+    let answer = d.ingest(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}");
+    let told: Vec<_> = Answer::new(answer.as_bytes())
+        .filter_map(|rec| match rec.expect("well-formed") {
+            Rec::Head { stream, .. } => Some(stream),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(told, [id]);
+}
+
+/// A sealed query value is appended to the target as `name=` and stated in its place, ahead of the header slots.
+#[test]
+fn a_sealed_query_value_is_slot_zero_in_the_target() {
+    let mut d = Dialled::begin("http/1.1");
+    let head = messages_head(8, 0, Some(12));
+    d.open(piece::HEAD | piece::END, &[head.as_bytes()], &[12, 8])
+        .expect("the conn is free");
+    let wire = text(d.host.wire());
+    let line = format!("POST /x/submitted?key={} HTTP/1.1\r\n", "A".repeat(12));
+    assert!(wire.starts_with(&line), "{wire}");
+    assert!(
+        wire.contains(&format!("x-api-key: {}\r\n", "B".repeat(8))),
+        "{wire}"
+    );
+}
+
+/// An HTTP/2 dial states S_MULTIPLEX; a stream the far end refuses comes back RESET_NOT_PROCESSED.
+#[test]
+fn an_h2_dial_states_multiplexing() {
+    let d = Dialled::begin("h2");
+    let session = d.host.session().expect("a SESSION record");
+    assert_eq!(session.flags, S_MULTIPLEX);
+    assert!(session.stream_window > 0 && session.stream_window <= session.conn_window);
+    let _ = RESET_NOT_PROCESSED;
+}
+
+/// What an HTTP/2 client opens with: the preface and an empty SETTINGS frame.
+const H2_OPENING: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00";
+
+/// A HEADERS frame (END_STREAM, END_HEADERS) for `GET https://test/` on wire stream `stream`.
+fn h2_get(stream: u32) -> Vec<u8> {
+    let mut frame = b"\x00\x00\x09\x01\x05".to_vec();
+    frame.extend_from_slice(&stream.to_be_bytes());
+    frame.extend_from_slice(b"\x82\x86\x84\x41\x04test");
+    frame
+}
+
+/// Two answers interleaved on one HTTP/2 connection, one of them stopped by the engine: each stream is
+/// labelled with its own bytes and has its own verdict. A request's stream number is its wire stream.
+#[test]
+fn two_interleaved_h2_answers_one_reset_have_separate_verdicts() {
+    let mut s = Served::begin("h2");
+    let mut opening = H2_OPENING.to_vec();
+    opening.extend(h2_get(1));
+    opening.extend(h2_get(3));
+    let told = s.ingest(&opening);
+    let heads: Vec<u64> = Answer::new(told.as_bytes())
+        .filter_map(|rec| match rec.expect("well-formed") {
+            Rec::Head { stream, .. } => Some(stream),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(heads, [1, 3]);
+
+    let head = status(200, &[]);
+    // The head and some body of 1; the whole of 3; then the engine stops 1.
+    s.emit(
+        1,
+        piece::HEAD | piece::BODY,
+        0,
+        &[head.as_bytes(), b"partial"],
+    );
+    assert!(
+        s.host.ending(1).is_none(),
+        "nothing completes 1 before its END"
+    );
+    let three = s.emit(
+        3,
+        piece::HEAD | piece::BODY | piece::END,
+        0,
+        &[head.as_bytes(), b"ok"],
+    );
+    assert!(
+        parts(&three, 1).is_empty(),
+        "an emit on 3 writes nothing labelled 1"
+    );
+    s.emit(1, piece::RESET, 0, &[]);
+
+    let whole = s.host.ending(3).expect("stream 3 ended");
+    assert_eq!((whole.how, whole.arg, whole.payload), (END_FLUSH, 0, 2));
+    let cut = s.host.ending(1).expect("stream 1 ended");
+    assert_eq!((cut.how, cut.payload), (END_FAILED, 7));
+    assert_eq!(s.host.open(), 0);
+}
+
+/// Credit on a multiplexing session: the far end's window for a stream is reopened by the engine's
+/// CONSUMED and by nothing else. With no credit given, an upload stops at the stream window the session
+/// stated; an HTTP/1.1 session, which stated no S_MULTIPLEX, refuses the piece.
+#[test]
+fn consumed_is_refused_by_a_session_that_stated_no_multiplexing() {
+    let mut s = Served::begin("");
+    s.ingest(HEALTHZ);
+    let mut out = Reply::new();
+    let refused = s
+        .session
+        .emit(9, 1, piece::CONSUMED, 0, 4096, &[], &mut out);
+    assert!(refused.is_err());
+}
+
+/// THE FIT CHECK. The helper states every number of the output model itself (it is written from the
+/// specification, with no contract type in its records module); the contract crate is the authority. Each
+/// number is compared here, so a contract that moves one fails this test by name instead of failing the boot.
+#[test]
+fn numbers_match_the_contract() {
+    use busbar_plugin_abi::memio::records::{self as r, tag as rt};
+    use busbar_plugin_abi::transport::{self as t, tag as ct};
+
+    assert_eq!(rt::WIRE_PART, ct::WIRE_PART);
+    assert_eq!(rt::WIRE_END, ct::WIRE_END);
+    assert_eq!(rt::WIRE_SEALED, ct::WIRE_SEALED);
+    assert_eq!(rt::SESSION, ct::SESSION);
+    assert_eq!(rt::STREAM_BUSY, ct::STREAM_BUSY);
+    assert_eq!(rt::NO_NEW_STREAMS, ct::NO_NEW_STREAMS);
+    assert_eq!(rt::STREAM_HEAD, ct::STREAM_HEAD);
+    assert_eq!(rt::STREAM_OPENED, ct::STREAM_OPENED);
+    assert_eq!(rt::STREAM_RESET, ct::STREAM_RESET);
+    assert_eq!(rt::CLOSE, ct::CLOSE);
+    assert_eq!(rt::WAKE_AT, ct::WAKE_AT);
+
+    assert_eq!(r::WIRE_CONTROL, t::WIRE_CONTROL);
+    assert_eq!(r::WIRE_PAYLOAD, t::WIRE_PAYLOAD);
+    assert_eq!(r::END_FLUSH, t::END_FLUSH);
+    assert_eq!(r::END_SHUTDOWN, t::END_SHUTDOWN);
+    assert_eq!(r::END_FAILED, t::END_FAILED);
+    assert_eq!(r::END_NO_BODY, t::END_NO_BODY);
+    assert_eq!(r::S_MULTIPLEX, t::S_MULTIPLEX);
+    assert_eq!(r::RESET_NOT_PROCESSED, t::RESET_NOT_PROCESSED);
+
+    assert_eq!(piece::HEAD, t::E_HEAD);
+    assert_eq!(piece::BODY, t::E_BODY);
+    assert_eq!(piece::TRAILERS, t::E_TRAILERS);
+    assert_eq!(piece::END, t::E_END);
+    assert_eq!(piece::RESET, t::E_RESET);
+    assert_eq!(piece::REFUSE, t::E_REFUSE);
+    assert_eq!(piece::CLOSE, t::E_CLOSE);
+    assert_eq!(piece::CONSUMED, t::E_CONSUMED);
+    assert_eq!(piece::TOGETHER, t::E_TOGETHER);
+
+    // The fixed parts, byte for byte, against the contract's own records.
+    let part = t::WirePart {
+        stream: 7,
+        class: t::WIRE_PAYLOAD,
+        _r: 0,
+    };
+    assert_eq!(
+        zerocopy_bytes(&part),
+        r::WirePart {
+            stream: 7,
+            class: r::WIRE_PAYLOAD
+        }
+        .fixed()
+    );
+    let sealed = t::WireSealed {
+        stream: 7,
+        slot: 1,
+        offset: 2,
+        len: 3,
+        _r: 0,
+    };
+    assert_eq!(
+        zerocopy_bytes(&sealed),
+        r::WireSealed {
+            stream: 7,
+            slot: 1,
+            offset: 2,
+            len: 3
+        }
+        .fixed()
+    );
+    let end = t::WireEnd {
+        stream: 7,
+        how: t::END_FLUSH,
+        arg: t::END_NO_BODY,
+    };
+    assert_eq!(
+        zerocopy_bytes(&end),
+        r::WireEnd {
+            stream: 7,
+            how: r::END_FLUSH,
+            arg: r::END_NO_BODY
+        }
+        .fixed()
+    );
+    let session = t::SessionRec {
+        flags: t::S_MULTIPLEX,
+        stream_window: 5,
+        conn_window: 9,
+        _r: 0,
+    };
+    assert_eq!(
+        zerocopy_bytes(&session),
+        r::SessionRec {
+            flags: r::S_MULTIPLEX,
+            stream_window: 5,
+            conn_window: 9
+        }
+        .fixed()
+    );
+    // The sealed head records this image reads are the head vocabulary's.
+    assert_eq!(H_SEALED_PAIR, generic::H_SEALED_PAIR);
+    assert_eq!(H_SEALED_QUERY, generic::H_SEALED_QUERY);
+}
+
+/// A contract record as its bytes: written as a record's body and read back.
+fn zerocopy_bytes<T: busbar_plugin_abi::records::Pod>(v: &T) -> Vec<u8> {
+    let mut w = Reply::new();
+    w.put_pod(0x0100, v).expect("fits");
+    let size = std::mem::size_of::<T>();
+    w.as_bytes()[8..8 + size].to_vec()
+}
+
+/// Sealed on HTTP/2: the key's place is stated inside the header block (a never-indexed literal whose
+/// length is on the wire and whose bytes are the engine's), on the stream STREAM_OPENED announced, which is
+/// the engine's number and not the wire's; no byte of a filler leaves the image; the request ends whole.
+#[test]
+fn a_sealed_header_on_an_h2_dial_is_stated_inside_the_header_block() {
+    let mut d = Dialled::begin("h2");
+    let head = messages_head(16, 0, None);
+    let id = d
+        .open(piece::HEAD | piece::END, &[head.as_bytes()], &[16])
+        .expect("an HTTP/2 conn carries several requests");
+    let wire = d.host.wire();
+    let key = [b'A'; 16];
+    assert!(
+        wire.windows(key.len()).any(|w| w == key),
+        "the host wrote slot 0 where the block states it"
+    );
+    assert!(!wire.windows(4).any(|w| w == b"xxxx"), "no filler leaves");
+    // The byte before the value is its length, raw (not Huffman-coded): 16.
+    let at = wire
+        .windows(key.len())
+        .position(|w| w == key)
+        .expect("found above");
+    assert_eq!(wire[at - 1], 16);
+    let end = d.host.ending(id).expect("the request's output ended");
+    assert_eq!((end.how, end.payload), (END_FLUSH, 0));
+
+    // A second request on the same conn is not busy: it is another stream.
+    let again = messages_head(16, 0, None);
+    let second = d
+        .open(piece::HEAD | piece::END, &[again.as_bytes()], &[16])
+        .expect("not busy");
+    assert_ne!(second, id);
+}

@@ -11,8 +11,8 @@ use crate::target::{encode_target, REFUSED};
 fn a_target_is_percent_encoded_as_1_5_5_wrote_it() {
     let enc = |t: &str| String::from_utf8(encode_target(t.as_bytes()).unwrap()).unwrap();
     assert_eq!(
-        enc("/v1beta/models/my model:generateContent"),
-        "/v1beta/models/my%20model:generateContent"
+        enc("/v1beta/items/my item:act"),
+        "/v1beta/items/my%20item:act"
     );
     assert_eq!(enc("/v1/a%20b"), "/v1/a%20b");
     for bad in ["/a\rb", "/a\nb", "/a\0b"] {
@@ -28,8 +28,8 @@ fn a_target_is_percent_encoded_as_1_5_5_wrote_it() {
 #[test]
 fn the_target_encoder_matches_the_url_parser_1_5_5_used() {
     let table = [
-        "/v1/chat/completions",
-        "/v1/models/my model:generateContent",
+        "/v1/echo/all",
+        "/v1/items/my item:act",
         "/v1/a%20b",
         "/v1/a%zz",
         "/v1/x?alt=sse",

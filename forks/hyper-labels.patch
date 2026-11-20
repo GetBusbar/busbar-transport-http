@@ -1,0 +1,1720 @@
+From 2e810e57ff4c3133bd18799529b62fffb1195203 Mon Sep 17 00:00:00 2001
+From: Matthew Jackson <1085847+MattJackson@users.noreply.github.com>
+Date: Wed, 18 Nov 2026 22:17:31 -0800
+Subject: [PATCH 1/4] Labels: three infallible calls on both roles, sealed
+ marks on the client, no hold and no batch
+
+---
+ src/body/incoming.rs     |  11 +
+ src/client/conn/http1.rs |  15 ++
+ src/client/conn/http2.rs |  11 +
+ src/proto/h1/conn.rs     | 232 +++++++-------------
+ src/proto/h1/encode.rs   | 162 ++++----------
+ src/proto/h1/mod.rs      |   2 +
+ src/proto/h1/role.rs     |  58 +++++
+ src/proto/h2/client.rs   |  35 ++-
+ src/proto/h2/server.rs   |  25 +--
+ src/serialization.rs     | 446 +++++++++++++++++++++------------------
+ src/server/conn/http1.rs |  17 +-
+ src/server/conn/http2.rs |  10 +-
+ 12 files changed, 506 insertions(+), 518 deletions(-)
+
+diff --git a/src/body/incoming.rs b/src/body/incoming.rs
+index b026a24..2ba58ec 100644
+--- a/src/body/incoming.rs
++++ b/src/body/incoming.rs
+@@ -75,6 +75,17 @@ enum Kind {
+ pub(crate) use super::chan::Sender;
+ 
+ impl Incoming {
++    /// The HTTP/2 wire stream identifier of the message this body belongs to; `None` on HTTP/1.
++    /// With [`crate::serialization::Labels`] this is the name a response to this request is labelled
++    /// with.
++    pub fn wire_stream(&self) -> Option<u32> {
++        match &self.kind {
++            #[cfg(all(feature = "http2", any(feature = "client", feature = "server")))]
++            Kind::H2 { recv, .. } => Some(recv.stream_id().as_u32()),
++            _ => None,
++        }
++    }
++
+     /// Create a `Body` stream with an associated sender half.
+     ///
+     /// Useful when wanting to stream chunks from another thread.
+diff --git a/src/client/conn/http1.rs b/src/client/conn/http1.rs
+index 43c2564..e366b1b 100644
+--- a/src/client/conn/http1.rs
++++ b/src/client/conn/http1.rs
+@@ -126,6 +126,7 @@ where
+ /// are subject to change at any time.
+ #[derive(Clone, Debug)]
+ pub struct Builder {
++    labels: Option<std::sync::Arc<dyn crate::serialization::Labels>>,
+     h09_responses: bool,
+     h1_parser_config: ParserConfig,
+     h1_writev: Option<bool>,
+@@ -348,6 +349,7 @@ impl Builder {
+     pub fn new() -> Builder {
+         Builder {
+             h09_responses: false,
++            labels: None,
+             h1_writev: None,
+             h1_read_buf_exact_size: None,
+             h1_parser_config: ParserConfig::default(),
+@@ -443,6 +445,16 @@ impl Builder {
+         self
+     }
+ 
++    /// Label every byte this connection encodes (see [`crate::serialization::Labels`]). With a
++    /// sink, a request header value marked sensitive is a sealed value: its bytes are never written.
++    pub fn labels(
++        &mut self,
++        labels: std::sync::Arc<dyn crate::serialization::Labels>,
++    ) -> &mut Builder {
++        self.labels = Some(labels);
++        self
++    }
++
+     /// Set whether HTTP/1 connections should try to use vectored writes,
+     /// or always flatten into a single buffer.
+     ///
+@@ -589,6 +601,9 @@ impl Builder {
+             let (tx, rx) = dispatch::channel();
+             let mut conn = proto::Conn::new(io);
+             conn.set_h1_parser_config(opts.h1_parser_config);
++            if let Some(labels) = opts.labels {
++                conn.set_labels(labels);
++            }
+             if let Some(writev) = opts.h1_writev {
+                 if writev {
+                     conn.set_write_strategy_queue();
+diff --git a/src/client/conn/http2.rs b/src/client/conn/http2.rs
+index 4df19a1..2de22c9 100644
+--- a/src/client/conn/http2.rs
++++ b/src/client/conn/http2.rs
+@@ -369,6 +369,17 @@ where
+         self
+     }
+ 
++    /// Label every byte this connection encodes (see [`crate::serialization::Labels`]): each frame
++    /// under its wire stream identifier; [`crate::serialization::Labels::request`] tells which stream
++    /// each submitted request got. A header value marked sensitive is a sealed value.
++    pub fn labels(
++        &mut self,
++        labels: std::sync::Arc<dyn crate::serialization::Labels>,
++    ) -> &mut Self {
++        self.h2_builder.labels = Some(labels);
++        self
++    }
++
+     /// Sets whether to use an adaptive flow control.
+     ///
+     /// Enabling this will override the limits set in
+diff --git a/src/proto/h1/conn.rs b/src/proto/h1/conn.rs
+index 6a49d24..16e26b1 100644
+--- a/src/proto/h1/conn.rs
++++ b/src/proto/h1/conn.rs
+@@ -42,25 +42,31 @@ pub(crate) struct Conn<I, B, T> {
+     _marker: PhantomData<fn(T)>,
+ }
+ 
++/// The labels of this connection's output: the sink, and the message being encoded (0: none).
+ #[derive(Default)]
+ struct H1Serialization {
+-    observer: Option<std::sync::Arc<dyn crate::serialization::SerializationObserver>>,
++    labels: Option<std::sync::Arc<dyn crate::serialization::Labels>>,
+     identity: u64,
+-    poisoned: bool,
+ }
++
++impl H1Serialization {
++    /// States one encoded unit of the current message. Its end closes the message.
++    fn state(&mut self, plan: &crate::serialization::Plan) {
++        if let Some(labels) = &self.labels {
++            plan.state(labels.as_ref(), self.identity);
++        }
++        if plan.end.is_some() {
++            self.identity = 0;
++        }
++    }
++}
++
++/// A message still being encoded when its connection goes is one the encoder gave up.
+ impl Drop for H1Serialization {
+     fn drop(&mut self) {
+         if self.identity != 0 {
+-            if let Some(observer) = &self.observer {
+-                use crate::serialization::SerializedEvent;
+-                let _ = observer.record(&[
+-                    SerializedEvent::Abort {
+-                        stream: self.identity,
+-                    },
+-                    SerializedEvent::Quiescent {
+-                        stream: self.identity,
+-                    },
+-                ]);
++            if let Some(labels) = &self.labels {
++                labels.end(self.identity, crate::serialization::End::Failed(0));
+             }
+         }
+     }
+@@ -115,27 +121,9 @@ where
+         }
+     }
+ 
+-    #[cfg(feature = "server")]
+-    pub(crate) fn set_serialization_observer(
+-        &mut self,
+-        observer: std::sync::Arc<dyn crate::serialization::SerializationObserver>,
+-    ) {
+-        self.serialization.observer = Some(observer);
+-    }
+-
+-    fn record_serialization(&mut self, plan: &crate::serialization::Plan) -> bool {
+-        if self.serialization.poisoned {
+-            return false;
+-        }
+-        if let Some(observer) = &self.serialization.observer {
+-            if let Err(error) = observer.record(plan.as_slice()) {
+-                self.serialization.poisoned = true;
+-                self.state.error = Some(crate::Error::new_io(error));
+-                self.state.writing = Writing::Closed;
+-                return false;
+-            }
+-        }
+-        true
++    /// Installs the label sink: every byte this connection encodes from here on is labelled.
++    pub(crate) fn set_labels(&mut self, labels: std::sync::Arc<dyn crate::serialization::Labels>) {
++        self.serialization.labels = Some(labels);
+     }
+ 
+     #[cfg(feature = "server")]
+@@ -462,17 +450,9 @@ where
+                 if let Writing::Init = self.state.writing {
+                     trace!("automatically sending 100 Continue");
+                     let cont = b"HTTP/1.1 100 Continue\r\n\r\n";
+-                    let mut plan = crate::serialization::Plan::new();
+-                    plan.span(
+-                        0,
+-                        crate::serialization::SerializedClass::Control,
+-                        cont.len(),
+-                    );
+-                    if let Some(observer) = &self.serialization.observer {
+-                        if let Err(error) = observer.record(plan.as_slice()) {
+-                            self.serialization.poisoned = true;
+-                            return Poll::Ready(Some(Err(error)));
+-                        }
++                    // The connection's own answer: stream 0.
++                    if let Some(labels) = &self.serialization.labels {
++                        labels.span(0, false, cont.len());
+                     }
+                     self.io.headers_buf().extend_from_slice(cont);
+                 }
+@@ -694,10 +674,18 @@ where
+ 
+         self.enforce_version(&mut head);
+ 
+-        self.serialization.identity = head
+-            .extensions
+-            .get::<crate::serialization::ResponseIdentity>()
+-            .map_or(0, |identity| identity.0.get());
++        // The sink names the message about to be encoded; a sealed value is left out of the head and
++        // marked (client only: a server writes every value it is given).
++        self.serialization.identity = self
++            .serialization
++            .labels
++            .as_ref()
++            .map_or(0, |labels| labels.message());
++        let mut marks = if self.serialization.labels.is_some() && T::is_client() {
++            crate::serialization::Marks::on()
++        } else {
++            crate::serialization::Marks::default()
++        };
+         let buf = self.io.headers_buf();
+         let before = buf.len();
+ 
+@@ -711,25 +699,26 @@ where
+                 title_case_headers: self.state.title_case_headers,
+                 #[cfg(feature = "server")]
+                 date_header: self.state.date_header,
++                marks: &mut marks,
+             },
+             buf,
+         ) {
+             Ok(encoder) => {
+-                use crate::serialization::{CompletionRequirement, Plan, SerializedClass};
+-                let mut plan = Plan::new();
+-                if encoder.is_eof() {
+-                    plan.barrier(self.serialization.identity);
+-                }
+-                plan.span(
+-                    self.serialization.identity,
+-                    SerializedClass::Control,
+-                    buf.len() - before,
+-                );
+-                if encoder.is_eof() {
+-                    plan.end(self.serialization.identity, CompletionRequirement::Flush);
+-                }
+-                if !self.record_serialization(&plan) {
+-                    return None;
++                if let Some(labels) = &self.serialization.labels {
++                    crate::serialization::state_head(
++                        labels.as_ref(),
++                        self.serialization.identity,
++                        before,
++                        buf.len(),
++                        &marks,
++                    );
++                    // A head that is the whole message (no body follows) ends it.
++                    if encoder.is_eof() {
++                        labels.end(
++                            self.serialization.identity,
++                            crate::serialization::End::Flush,
++                        );
++                    }
+                 }
+                 if encoder.is_eof() {
+                     self.serialization.identity = 0;
+@@ -823,35 +812,12 @@ where
+         let state = match &mut self.state.writing {
+             Writing::Body(encoder) => {
+                 let encoded = encoder.encode(chunk);
+-                let terminal = encoder.is_eof();
+-                let mut plan = crate::serialization::Plan::new();
+-                if terminal {
+-                    plan.barrier(self.serialization.identity);
+-                }
+-                for event in encoded
+-                    .serialization(self.serialization.identity)
+-                    .as_slice()
+-                {
+-                    plan.push(*event);
+-                }
+-                if terminal {
+-                    plan.end(
+-                        self.serialization.identity,
+-                        crate::serialization::CompletionRequirement::Flush,
+-                    );
+-                }
+-                // End is observed synchronously before Dispatcher disposes Body.
+-                if let Some(observer) = &self.serialization.observer {
+-                    if let Err(error) = observer.record(plan.as_slice()) {
+-                        self.serialization.poisoned = true;
+-                        self.state.error = Some(crate::Error::new_io(error));
+-                        self.state.writing = Writing::Closed;
+-                        return;
+-                    }
+-                }
+-                if terminal {
+-                    self.serialization.identity = 0;
++                // A length-stated body is complete at its last byte: that write ends the message.
++                let mut plan = encoded.serialization();
++                if encoder.is_eof() {
++                    plan.end = Some(crate::serialization::End::Flush);
+                 }
++                self.serialization.state(&plan);
+                 self.io.buffer(encoded);
+ 
+                 if !encoder.is_eof() {
+@@ -882,27 +848,9 @@ where
+                 if let Some(enc_buf) =
+                     encoder.encode_trailers(trailers, self.state.title_case_headers)
+                 {
+-                    let mut plan = crate::serialization::Plan::new();
+-                    plan.barrier(self.serialization.identity);
+-                    for event in enc_buf
+-                        .serialization(self.serialization.identity)
+-                        .as_slice()
+-                    {
+-                        plan.push(*event);
+-                    }
+-                    plan.end(
+-                        self.serialization.identity,
+-                        crate::serialization::CompletionRequirement::Flush,
+-                    );
+-                    if let Some(observer) = &self.serialization.observer {
+-                        if let Err(error) = observer.record(plan.as_slice()) {
+-                            self.serialization.poisoned = true;
+-                            self.state.error = Some(crate::Error::new_io(error));
+-                            self.state.writing = Writing::Closed;
+-                            return;
+-                        }
+-                    }
+-                    self.serialization.identity = 0;
++                    let mut plan = enc_buf.serialization();
++                    plan.end = Some(crate::serialization::End::Flush);
++                    self.serialization.state(&plan);
+                     self.io.buffer(enc_buf);
+ 
+                     self.state.writing = if encoder.is_last() || encoder.is_close_delimited() {
+@@ -924,21 +872,8 @@ where
+         let state =
+             match &mut self.state.writing {
+                 Writing::Body(encoder) => {
+-                    let plan = encoder
+-                        .serialization_and_end(self.serialization.identity, chunk.remaining());
+-                    if let Some(observer) = &self.serialization.observer {
+-                        if let Err(error) = observer.record(plan.as_slice()) {
+-                            self.serialization.poisoned = true;
+-                            self.state.error = Some(crate::Error::new_io(error));
+-                            self.state.writing = Writing::Closed;
+-                            return;
+-                        }
+-                    }
+-                    if plan.as_slice().iter().any(|event| {
+-                        matches!(event, crate::serialization::SerializedEvent::End { .. })
+-                    }) {
+-                        self.serialization.identity = 0;
+-                    }
++                    let plan = encoder.serialization_and_end(chunk.remaining());
++                    self.serialization.state(&plan);
+                     let can_keep_alive = encoder.encode_and_end(chunk, self.io.write_buf());
+ 
+                     if can_keep_alive {
+@@ -965,26 +900,15 @@ where
+         match encoder.end() {
+             Ok(end) => {
+                 let mut plan = crate::serialization::Plan::new();
+-                plan.barrier(self.serialization.identity);
+                 if let Some(ref end) = end {
+-                    for event in end.serialization(self.serialization.identity).as_slice() {
+-                        plan.push(*event);
+-                    }
++                    plan.append(&end.serialization());
+                 }
+-                let requirement = if encoder.is_close_delimited() {
+-                    crate::serialization::CompletionRequirement::Shutdown
++                plan.end = Some(if encoder.is_close_delimited() {
++                    crate::serialization::End::Shutdown
+                 } else {
+-                    crate::serialization::CompletionRequirement::Flush
+-                };
+-                plan.end(self.serialization.identity, requirement);
+-                if let Some(observer) = &self.serialization.observer {
+-                    if let Err(error) = observer.record(plan.as_slice()) {
+-                        self.serialization.poisoned = true;
+-                        self.state.writing = Writing::Closed;
+-                        return Err(crate::Error::new_io(error));
+-                    }
+-                }
+-                self.serialization.identity = 0;
++                    crate::serialization::End::Flush
++                });
++                self.serialization.state(&plan);
+ 
+                 if let Some(end) = end {
+                     self.io.buffer(end);
+@@ -999,6 +923,14 @@ where
+                 Ok(())
+             }
+             Err(not_eof) => {
++                // The body ended short of its stated length: the message is given up.
++                if let Some(labels) = &self.serialization.labels {
++                    labels.end(
++                        self.serialization.identity,
++                        crate::serialization::End::Failed(0),
++                    );
++                }
++                self.serialization.identity = 0;
+                 self.state.writing = Writing::Closed;
+                 Err(crate::Error::new_body_write_aborted().with(not_eof))
+             }
+@@ -1030,12 +962,6 @@ where
+     }
+ 
+     pub(crate) fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+-        if self.serialization.poisoned {
+-            return Poll::Ready(Err(io::Error::new(
+-                io::ErrorKind::Other,
+-                "serialization observer failed",
+-            )));
+-        }
+         ready!(Pin::new(&mut self.io).poll_flush(cx))?;
+ 
+         self.try_keep_alive(cx);
+@@ -1044,12 +970,6 @@ where
+     }
+ 
+     pub(crate) fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+-        if self.serialization.poisoned {
+-            return Poll::Ready(Err(io::Error::new(
+-                io::ErrorKind::Other,
+-                "serialization observer failed",
+-            )));
+-        }
+         match ready!(self.io.poll_shutdown(cx)) {
+             Ok(()) => {
+                 trace!("shut down IO complete");
+diff --git a/src/proto/h1/encode.rs b/src/proto/h1/encode.rs
+index 9b8e767..dd31a75 100644
+--- a/src/proto/h1/encode.rs
++++ b/src/proto/h1/encode.rs
+@@ -221,37 +221,28 @@ impl Encoder {
+         }
+     }
+ 
+-    pub(crate) fn serialization_and_end(
+-        &self,
+-        stream: u64,
+-        len: usize,
+-    ) -> crate::serialization::Plan {
+-        use crate::serialization::{CompletionRequirement, Plan, SerializedClass::*};
++    /// The runs `encode_and_end` writes for a last chunk of `len` bytes, and the message's end.
++    pub(crate) fn serialization_and_end(&self, len: usize) -> crate::serialization::Plan {
++        use crate::serialization::{End, Plan};
+         let mut plan = Plan::new();
+         match self.kind {
+             Kind::Chunked(_) => {
+-                plan.span(stream, Control, ChunkSize::new(len).remaining());
+-                plan.span(stream, Payload, len);
+-                plan.span(stream, Control, 2);
+-                plan.barrier(stream);
+-                plan.span(stream, Control, 5);
+-                plan.end(stream, CompletionRequirement::Flush);
++                plan.control(ChunkSize::new(len).remaining());
++                plan.payload(len);
++                // The chunk's line end and the last chunk (`0\r\n\r\n`).
++                plan.control(2 + 5);
++                plan.end = Some(End::Flush);
+             }
+             Kind::Length(remaining) => {
+-                let terminal = len as u64 >= remaining;
+-                if terminal {
+-                    plan.barrier(stream);
+-                }
+-                plan.span(stream, Payload, (len as u64).min(remaining) as usize);
+-                if terminal {
+-                    plan.end(stream, CompletionRequirement::Flush);
++                plan.payload((len as u64).min(remaining) as usize);
++                if len as u64 >= remaining {
++                    plan.end = Some(End::Flush);
+                 }
+             }
+             #[cfg(feature = "server")]
+             Kind::CloseDelimited => {
+-                plan.span(stream, Payload, len);
+-                plan.barrier(stream);
+-                plan.end(stream, CompletionRequirement::Shutdown);
++                plan.payload(len);
++                plan.end = Some(End::Shutdown);
+             }
+         }
+         plan
+@@ -322,21 +313,22 @@ fn is_valid_trailer_field(name: &HeaderName) -> bool {
+ }
+ 
+ impl<B: Buf> EncodedBuf<B> {
+-    pub(crate) fn serialization(&self, stream: u64) -> crate::serialization::Plan {
+-        use crate::serialization::{Plan, SerializedClass::*};
++    /// The runs of this encoded unit.
++    pub(crate) fn serialization(&self) -> crate::serialization::Plan {
++        use crate::serialization::Plan;
+         let mut plan = Plan::new();
+         match &self.kind {
+-            BufKind::Exact(b) => plan.span(stream, Payload, b.remaining()),
+-            BufKind::Limited(b) => plan.span(stream, Payload, b.remaining()),
++            BufKind::Exact(b) => plan.payload(b.remaining()),
++            BufKind::Limited(b) => plan.payload(b.remaining()),
+             BufKind::Chunked(b) => {
+                 let (head_body, tail) = (b.first_ref(), b.last_ref());
+                 let (head, body) = (head_body.first_ref(), head_body.last_ref());
+-                plan.span(stream, Control, head.remaining());
+-                plan.span(stream, Payload, body.remaining());
+-                plan.span(stream, Control, tail.remaining());
++                plan.control(head.remaining());
++                plan.payload(body.remaining());
++                plan.control(tail.remaining());
+             }
+             BufKind::ChunkedEnd(_) | BufKind::Trailers(_) => {
+-                plan.span(stream, Control, self.remaining());
++                plan.control(self.remaining());
+             }
+         }
+         plan
+@@ -763,111 +755,43 @@ mod tests {
+ #[cfg(test)]
+ mod serialization_tests {
+     use super::*;
+-    use crate::serialization::{SerializedClass, SerializedEvent};
++    use crate::serialization::{End, Run};
+ 
+-    fn spans<B: Buf>(buf: &EncodedBuf<B>) -> Vec<SerializedEvent> {
+-        buf.serialization(17).as_slice().to_vec()
++    fn run(payload: bool, len: usize) -> Run {
++        Run { payload, len }
+     }
+ 
+     #[test]
+-    fn serialization_uses_encoded_limit_and_chunk_boundaries() {
++    fn a_length_body_is_payload_up_to_its_limit_and_a_chunk_is_framed_by_control() {
+         let mut exact = Encoder::length(3);
+         let buf = exact.encode(&b"abcdef"[..]);
+-        assert_eq!(
+-            spans(&buf),
+-            vec![SerializedEvent::Span {
+-                stream: 17,
+-                class: SerializedClass::Payload,
+-                len: 3,
+-            }]
+-        );
+-        assert_eq!(buf.remaining(), 3);
++        assert_eq!(buf.serialization().as_slice(), [run(true, 3)]);
++
+         let mut chunked = Encoder::chunked();
+         let buf = chunked.encode(&b"abc"[..]);
+         assert_eq!(
+-            spans(&buf),
+-            vec![
+-                SerializedEvent::Span {
+-                    stream: 17,
+-                    class: SerializedClass::Control,
+-                    len: 3
+-                },
+-                SerializedEvent::Span {
+-                    stream: 17,
+-                    class: SerializedClass::Payload,
+-                    len: 3
+-                },
+-                SerializedEvent::Span {
+-                    stream: 17,
+-                    class: SerializedClass::Control,
+-                    len: 2
+-                },
+-            ]
++            buf.serialization().as_slice(),
++            [run(false, 3), run(true, 3), run(false, 2)]
+         );
+         let end = chunked.end::<&[u8]>().unwrap().unwrap();
+-        assert_eq!(
+-            spans(&end),
+-            vec![SerializedEvent::Span {
+-                stream: 17,
+-                class: SerializedClass::Control,
+-                len: 5,
+-            }]
+-        );
++        assert_eq!(end.serialization().as_slice(), [run(false, 5)]);
+     }
+ 
+     #[test]
+-    fn serialization_fast_end_gates_only_terminal_chunk_and_never_underflow() {
+-        use crate::serialization::{CompletionRequirement, SerializedEvent::*};
+-        let plan = Encoder::chunked().serialization_and_end(17, 3);
++    fn the_fast_end_states_the_end_only_when_the_message_is_complete() {
++        let plan = Encoder::chunked().serialization_and_end(3);
+         assert_eq!(
+             plan.as_slice(),
+-            &[
+-                Span {
+-                    stream: 17,
+-                    class: SerializedClass::Control,
+-                    len: 3
+-                },
+-                Span {
+-                    stream: 17,
+-                    class: SerializedClass::Payload,
+-                    len: 3
+-                },
+-                Span {
+-                    stream: 17,
+-                    class: SerializedClass::Control,
+-                    len: 2
+-                },
+-                ReleaseBarrier { stream: 17 },
+-                Span {
+-                    stream: 17,
+-                    class: SerializedClass::Control,
+-                    len: 5
+-                },
+-                End {
+-                    stream: 17,
+-                    requirement: CompletionRequirement::Flush
+-                },
+-                Quiescent { stream: 17 },
+-            ]
+-        );
+-        let underflow = Encoder::length(4).serialization_and_end(17, 3);
+-        assert_eq!(
+-            underflow.as_slice(),
+-            &[Span {
+-                stream: 17,
+-                class: SerializedClass::Payload,
+-                len: 3
+-            },]
+-        );
+-        let limited = Encoder::length(3).serialization_and_end(17, 5);
+-        assert_eq!(limited.as_slice()[0], ReleaseBarrier { stream: 17 });
+-        assert_eq!(
+-            limited.as_slice()[1],
+-            Span {
+-                stream: 17,
+-                class: SerializedClass::Payload,
+-                len: 3
+-            }
++            [run(false, 3), run(true, 3), run(false, 7)]
+         );
++        assert_eq!(plan.end, Some(End::Flush));
++
++        let short = Encoder::length(4).serialization_and_end(3);
++        assert_eq!(short.as_slice(), [run(true, 3)]);
++        assert_eq!(short.end, None);
++
++        let over = Encoder::length(3).serialization_and_end(5);
++        assert_eq!(over.as_slice(), [run(true, 3)]);
++        assert_eq!(over.end, Some(End::Flush));
+     }
+ }
+diff --git a/src/proto/h1/mod.rs b/src/proto/h1/mod.rs
+index 344d5a8..fbed938 100644
+--- a/src/proto/h1/mod.rs
++++ b/src/proto/h1/mod.rs
+@@ -92,6 +92,8 @@ pub(crate) struct Encode<'encode, T> {
+     title_case_headers: bool,
+     #[cfg(feature = "server")]
+     date_header: bool,
++    /// Where sealed values were left out of the encoded head (a client with a label sink; else off).
++    marks: &'encode mut crate::serialization::Marks,
+ }
+ 
+ /// Extra flags that a request "wants", like expect-continue or upgrades.
+diff --git a/src/proto/h1/role.rs b/src/proto/h1/role.rs
+index fce1df7..17dbdf6 100644
+--- a/src/proto/h1/role.rs
++++ b/src/proto/h1/role.rs
+@@ -1229,7 +1229,30 @@ impl Http1Transaction for Client {
+         extend(dst, msg.head.subject.0.as_str().as_bytes());
+         extend(dst, b" ");
+         //TODO: add API to http::Uri to encode without std::fmt
++        let target_at = dst.len();
+         let _ = write!(FastWrite(dst), "{} ", msg.head.subject.1);
++        // Sealed places in the target: the filler is taken out again and its place marked. The spans
++        // are offsets into the target as supplied, ascending.
++        if msg.marks.on {
++            if let Some(sealed) = msg
++                .head
++                .extensions
++                .get::<crate::serialization::SealedTarget>()
++            {
++                let mut removed = 0usize;
++                for span in &sealed.0 {
++                    let (offset, len) = (span.offset as usize, span.len as usize);
++                    let at = target_at + offset - removed;
++                    // A span outside the written target is the caller's error: nothing is sealed there.
++                    if offset < removed || at + len + 1 > dst.len() {
++                        return Err(crate::Error::new_user_unsupported_request_method());
++                    }
++                    dst.drain(at..at + len);
++                    msg.marks.push(at, len);
++                    removed += len;
++                }
++            }
++        }
+ 
+         match msg.head.version {
+             Version::HTTP_10 => extend(dst, b"HTTP/1.0"),
+@@ -1250,6 +1273,8 @@ impl Http1Transaction for Client {
+                 dst,
+                 msg.title_case_headers,
+             );
++        } else if msg.marks.on {
++            write_headers_sealing(&msg.head.headers, dst, msg.marks, msg.title_case_headers);
+         } else if msg.title_case_headers {
+             write_headers_title_case(&msg.head.headers, dst);
+         } else {
+@@ -1635,6 +1660,31 @@ pub(crate) fn write_headers(headers: &HeaderMap, dst: &mut Vec<u8>) {
+     }
+ }
+ 
++/// As `write_headers`, for a connection with a label sink: a value marked sensitive is a sealed value.
++/// Its name and separator are written, its bytes are not, and its place is marked.
++#[cfg(feature = "client")]
++fn write_headers_sealing(
++    headers: &HeaderMap,
++    dst: &mut Vec<u8>,
++    marks: &mut crate::serialization::Marks,
++    title_case_headers: bool,
++) {
++    for (name, value) in headers {
++        if title_case_headers {
++            title_case(dst, name.as_str().as_bytes());
++        } else {
++            extend(dst, name.as_str().as_bytes());
++        }
++        extend(dst, b": ");
++        if value.is_sensitive() {
++            marks.push(dst.len(), value.len());
++        } else {
++            extend(dst, value.as_bytes());
++        }
++        extend(dst, b"\r\n");
++    }
++}
++
+ #[cold]
+ #[cfg(feature = "client")]
+ fn write_headers_original_case(
+@@ -2876,6 +2926,7 @@ mod tests {
+                 title_case_headers: true,
+                 #[cfg(feature = "server")]
+                 date_header: true,
++                marks: &mut crate::serialization::Marks::default(),
+             },
+             &mut vec,
+         )
+@@ -2910,6 +2961,7 @@ mod tests {
+                 title_case_headers: false,
+                 #[cfg(feature = "server")]
+                 date_header: true,
++                marks: &mut crate::serialization::Marks::default(),
+             },
+             &mut vec,
+         )
+@@ -2947,6 +2999,7 @@ mod tests {
+                 title_case_headers: true,
+                 #[cfg(feature = "server")]
+                 date_header: true,
++                marks: &mut crate::serialization::Marks::default(),
+             },
+             &mut vec,
+         )
+@@ -2973,6 +3026,7 @@ mod tests {
+                 req_method: &mut Some(Method::CONNECT),
+                 title_case_headers: false,
+                 date_header: true,
++                marks: &mut crate::serialization::Marks::default(),
+             },
+             &mut vec,
+         )
+@@ -3004,6 +3058,7 @@ mod tests {
+                 req_method: &mut None,
+                 title_case_headers: true,
+                 date_header: true,
++                marks: &mut crate::serialization::Marks::default(),
+             },
+             &mut vec,
+         )
+@@ -3040,6 +3095,7 @@ mod tests {
+                 req_method: &mut None,
+                 title_case_headers: false,
+                 date_header: true,
++                marks: &mut crate::serialization::Marks::default(),
+             },
+             &mut vec,
+         )
+@@ -3076,6 +3132,7 @@ mod tests {
+                 req_method: &mut None,
+                 title_case_headers: true,
+                 date_header: true,
++                marks: &mut crate::serialization::Marks::default(),
+             },
+             &mut vec,
+         )
+@@ -3113,6 +3170,7 @@ mod tests {
+                 req_method: &mut None,
+                 title_case_headers: true,
+                 date_header: false,
++                marks: &mut crate::serialization::Marks::default(),
+             },
+             &mut vec,
+         )
+diff --git a/src/proto/h2/client.rs b/src/proto/h2/client.rs
+index eb768ba..2647d73 100644
+--- a/src/proto/h2/client.rs
++++ b/src/proto/h2/client.rs
+@@ -62,6 +62,7 @@ const DEFAULT_INITIAL_MAX_SEND_STREAMS: usize = 100;
+ 
+ #[derive(Clone, Debug)]
+ pub(crate) struct Config {
++    pub(crate) labels: Option<std::sync::Arc<dyn crate::serialization::Labels>>,
+     pub(crate) adaptive_window: bool,
+     pub(crate) initial_conn_window_size: u32,
+     pub(crate) initial_stream_window_size: u32,
+@@ -83,6 +84,7 @@ pub(crate) struct Config {
+ impl Default for Config {
+     fn default() -> Config {
+         Config {
++            labels: None,
+             adaptive_window: false,
+             initial_conn_window_size: DEFAULT_CONN_WINDOW,
+             initial_stream_window_size: DEFAULT_STREAM_WINDOW,
+@@ -105,6 +107,11 @@ impl Default for Config {
+ 
+ fn new_builder(config: &Config) -> Builder {
+     let mut builder = Builder::default();
++    if let Some(labels) = &config.labels {
++        builder.labels(std::sync::Arc::new(crate::serialization::H2Labels(
++            labels.clone(),
++        )));
++    }
+     builder
+         .initial_max_send_streams(config.initial_max_send_streams)
+         .initial_window_size(config.initial_stream_window_size)
+@@ -195,6 +202,7 @@ where
+ 
+     Ok(ClientTask {
+         ping,
++        labels: config.labels.clone(),
+         conn_drop_ref,
+         conn_eof,
+         executor: exec,
+@@ -427,6 +435,8 @@ where
+     B: Body,
+     E: Unpin,
+ {
++    /// The label sink: told which wire stream each submitted request got (or that it got none).
++    labels: Option<std::sync::Arc<dyn crate::serialization::Labels>>,
+     ping: ping::Recorder,
+     conn_drop_ref: ConnDropRef,
+     conn_eof: ConnEof,
+@@ -702,6 +712,9 @@ where
+                     // check that future hasn't been canceled already
+                     if cb.is_canceled() {
+                         trace!("request callback is canceled");
++                        if let Some(labels) = &self.labels {
++                            labels.request(None);
++                        }
+                         continue;
+                     }
+                     let (head, body) = req.into_parts();
+@@ -721,6 +734,9 @@ where
+                             .map_or(false, |len| len != 0)
+                     {
+                         debug!("h2 connect request with non-zero body not supported");
++                        if let Some(labels) = &self.labels {
++                            labels.request(None);
++                        }
+                         cb.send(Err(TrySendError {
+                             error: crate::Error::new_user_invalid_connect(),
+                             message: None,
+@@ -731,11 +747,28 @@ where
+                     if let Some(protocol) = req.extensions_mut().remove::<Protocol>() {
+                         req.extensions_mut().insert(protocol.into_inner());
+                     }
++                    // Sealed places in the target travel to the header encoder as h2's own type.
++                    if let Some(sealed) = req
++                        .extensions_mut()
++                        .remove::<crate::serialization::SealedTarget>()
++                    {
++                        req.extensions_mut().insert(h2::serialization::SealedPath(
++                            sealed.0.iter().map(|s| (s.offset, s.len)).collect(),
++                        ));
++                    }
+ 
+                     let (fut, body_tx) = match self.h2_tx.send_request(req, !is_connect && eos) {
+-                        Ok(ok) => ok,
++                        Ok(ok) => {
++                            if let Some(labels) = &self.labels {
++                                labels.request(Some(ok.0.stream_id().as_u32()));
++                            }
++                            ok
++                        }
+                         Err(err) => {
+                             debug!("client send request error: {}", err);
++                            if let Some(labels) = &self.labels {
++                                labels.request(None);
++                            }
+                             cb.send(Err(TrySendError {
+                                 error: crate::Error::new_h2(err),
+                                 message: None,
+diff --git a/src/proto/h2/server.rs b/src/proto/h2/server.rs
+index 38acd25..a4054c1 100644
+--- a/src/proto/h2/server.rs
++++ b/src/proto/h2/server.rs
+@@ -42,7 +42,7 @@ const DEFAULT_MAX_LOCAL_ERROR_RESET_STREAMS: usize = 1024;
+ 
+ #[derive(Clone, Debug)]
+ pub(crate) struct Config {
+-    pub(crate) observer: Option<std::sync::Arc<dyn crate::serialization::SerializationObserver>>,
++    pub(crate) labels: Option<std::sync::Arc<dyn crate::serialization::Labels>>,
+     pub(crate) adaptive_window: bool,
+     pub(crate) initial_conn_window_size: u32,
+     pub(crate) initial_stream_window_size: u32,
+@@ -62,7 +62,7 @@ pub(crate) struct Config {
+ impl Default for Config {
+     fn default() -> Config {
+         Config {
+-            observer: None,
++            labels: None,
+             adaptive_window: false,
+             initial_conn_window_size: DEFAULT_CONN_WINDOW,
+             initial_stream_window_size: DEFAULT_STREAM_WINDOW,
+@@ -135,10 +135,10 @@ where
+         timer: Time,
+     ) -> Server<T, S, B, E> {
+         let mut builder = h2::server::Builder::default();
+-        if let Some(observer) = &config.observer {
+-            builder.serialization_observer(std::sync::Arc::new(
+-                crate::serialization::H2Observer::new(observer.clone()),
+-            ));
++        if let Some(labels) = &config.labels {
++            builder.labels(std::sync::Arc::new(crate::serialization::H2Labels(
++                labels.clone(),
++            )));
+         }
+         builder
+             .initial_window_size(config.initial_stream_window_size)
+@@ -312,10 +312,6 @@ where
+                             req.extensions_mut().insert(Protocol::from_inner(protocol));
+                         }
+ 
+-                        req.extensions_mut()
+-                            .insert(crate::serialization::ResponseBinder(
+-                                respond.response_identity_binder(),
+-                            ));
+                         let fut = H2Stream::new(
+                             service.call(req),
+                             connect_parts,
+@@ -478,15 +474,6 @@ where
+                         }
+                     };
+ 
+-                    if let Some(identity) = res
+-                        .extensions()
+-                        .get::<crate::serialization::ResponseIdentity>()
+-                    {
+-                        if let Err(error) = me.reply.bind_response_identity(identity.0.get()) {
+-                            me.reply.send_reset(Reason::INTERNAL_ERROR);
+-                            return Poll::Ready(Err(crate::Error::new_h2(error)));
+-                        }
+-                    }
+                     let (head, body) = res.into_parts();
+ 
+                     let mut res = ::http::Response::from_parts(head, ());
+diff --git a/src/serialization.rs b/src/serialization.rs
+index f49679e..c7a09fc 100644
+--- a/src/serialization.rs
++++ b/src/serialization.rs
+@@ -1,259 +1,287 @@
+-//! Optional exact outgoing serialization observations.
++//! Optional labels for outgoing bytes.
+ //!
+-//! These facts describe encoded bytes, never socket progress. An observer must
+-//! accept a whole batch atomically or return an error. A consumer implementing
+-//! release barriers must retain the ordered terminal suffix until authorization.
++//! A connection built with a [`Labels`] sink reports, in the order it encodes, which message each run of
++//! encoded bytes belongs to, whether the run is body or control, where a sealed value goes, and when a
++//! message's last unit is encoded. The labels describe encoded bytes, never socket progress. Every call is
++//! infallible and synchronous; nothing is batched, held or counted on the sink's behalf.
++//!
++//! Both roles label: a server its responses, a client its requests.
+ 
+-use std::{fmt, io, num::NonZeroU64};
++use std::fmt;
+ 
+-/// Application identity carried on a response, independent of HTTP/2 wire IDs.
++/// How the encoder finished a message.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+-pub struct ResponseIdentity(pub NonZeroU64);
++pub enum End {
++    /// The last unit is encoded: the message is complete once flushed.
++    Flush,
++    /// The message is complete only when the connection is shut down (a close-delimited HTTP/1 body).
++    Shutdown,
++    /// The message was given up; the code is the protocol's (an HTTP/2 reason), 0 when there is none.
++    Failed(u32),
++}
+ 
+-/// Classification of actual encoded bytes.
+-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+-pub enum SerializedClass {
+-    /// Protocol head, framing or connection control.
+-    Control,
+-    /// Actual response body bytes, excluding protocol framing.
+-    Payload,
++/// A connection's label sink.
++///
++/// `stream` names the message. On HTTP/1 it is what [`Labels::message`] returned for the message being
++/// encoded. On HTTP/2 it is the wire stream identifier. 0 is the connection itself.
++pub trait Labels: Send + Sync + fmt::Debug {
++    /// HTTP/1 only. The name of the message whose head is about to be encoded: a response on a server, a
++    /// request on a client. Called once per message, in wire order. 0: the message is the connection's own
++    /// (never happens for a message the application supplied).
++    fn message(&self) -> u64;
++    /// HTTP/2 client only. The request submitted next, in the order requests were handed to the
++    /// connection, was given wire stream `wire`; or (`None`) was dropped before a stream was opened for
++    /// it. Exactly one call per submitted request.
++    fn request(&self, wire: Option<u32>) {
++        let _ = wire;
++    }
++    /// `len` bytes (never 0) were encoded for `stream`. `payload`: they are bytes of the message body, one
++    /// for one; else head, trailers, framing or connection control.
++    fn span(&self, stream: u64, payload: bool, len: usize);
++    /// The bytes `offset..offset + len` of sealed value `slot` of `stream` belong here. The encoder wrote
++    /// nothing for them: whoever owns the connection supplies them.
++    fn sealed(&self, stream: u64, slot: u32, offset: u32, len: u32);
++    /// Nothing more will be encoded for `stream`.
++    fn end(&self, stream: u64, how: End);
+ }
+ 
+-/// Carrier operation required after the attributed byte prefix.
++/// Request extension (client): the places in the request target where a sealed value goes.
++///
++/// The target the application supplies holds a filler of `len` bytes at each `offset` (offsets into the
++/// path-and-query as supplied, ascending, not overlapping). The encoder writes no byte of a filler and
++/// states [`Labels::sealed`] in its place. The spans are slots 0, 1, 2, ... in order.
++///
++/// A request header value marked sensitive (`HeaderValue::set_sensitive`) on a connection with a label
++/// sink is a sealed value too: its bytes are a filler of the value's length, never written. Header slots
++/// are numbered in encoding order, continuing after the target's.
++#[derive(Clone, Debug, Default)]
++pub struct SealedTarget(pub Vec<SealedSpan>);
++
++/// One sealed place in a request target.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+-pub enum CompletionRequirement {
+-    /// Flush the attributed prefix.
+-    Flush,
+-    /// Flush and shut down the real carrier (close-delimited HTTP/1).
+-    Shutdown,
++pub struct SealedSpan {
++    /// Offset of the filler in the supplied path-and-query.
++    pub offset: u32,
++    /// Length of the filler: the length of the sealed value.
++    pub len: u32,
+ }
+ 
+-/// An ordered serializer fact; lifecycle facts consume no bytes.
++/// One sealed place in an encoded HTTP/1 head.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+-pub enum SerializedEvent {
+-    /// A nonempty encoded byte interval. Zero identity means connection control.
+-    Span {
+-        /// Application response identity.
+-        stream: u64,
+-        /// Actual byte class.
+-        class: SerializedClass,
+-        /// Number of encoded bytes.
+-        len: u64,
+-    },
+-    /// Authorization must precede emission of the following terminal unit.
+-    ReleaseBarrier {
+-        /// Application response identity.
+-        stream: u64,
+-    },
+-    /// Successful serialization ended, independently of delivery and input EOF.
+-    End {
+-        /// Application response identity.
+-        stream: u64,
+-        /// Required real carrier completion operation.
+-        requirement: CompletionRequirement,
+-    },
+-    /// The protocol failed this response; never a successful end.
+-    Abort {
+-        /// Application response identity.
+-        stream: u64,
+-    },
+-    /// No serializer producer can create more bytes for this response.
+-    Quiescent {
+-        /// Application response identity.
+-        stream: u64,
+-    },
++pub(crate) struct Mark {
++    /// Index in the head buffer (after earlier fillers were left out) where the value belongs.
++    pub(crate) at: usize,
++    pub(crate) slot: u32,
++    pub(crate) len: u32,
+ }
+ 
+-/// Connection-scoped, bounded sink for exact serialization facts.
+-pub trait SerializationObserver: Send + Sync + fmt::Debug {
+-    /// Atomically reserve and append all facts, or fail without accepting any.
+-    /// Errors poison serialization before the failed batch reaches IO.
+-    fn record(&self, events: &[SerializedEvent]) -> io::Result<()>;
+-    /// Maximum number of admitted live responses, including unsettled endings.
+-    fn response_capacity(&self) -> usize;
+-    /// Whether the admitted response still owns its lifecycle slot.
+-    fn is_live(&self, stream: u64) -> bool;
+-    /// Poll audited terminal authorization, retaining at most one waker.
+-    fn poll_release(
+-        &self,
+-        stream: u64,
+-        cx: &mut std::task::Context<'_>,
+-    ) -> std::task::Poll<io::Result<()>>;
++/// The sealed places of the head being encoded. Empty, and without memory, unless the head has one.
++#[derive(Debug, Default)]
++pub(crate) struct Marks {
++    pub(crate) on: bool,
++    pub(crate) list: Vec<Mark>,
++    next_slot: u32,
+ }
+ 
++impl Marks {
++    /// For a connection with a sink: sensitive values are sealed.
++    pub(crate) fn on() -> Self {
++        Marks {
++            on: true,
++            list: Vec::new(),
++            next_slot: 0,
++        }
++    }
++    /// A sealed value of `len` bytes belongs at `at`.
++    pub(crate) fn push(&mut self, at: usize, len: usize) {
++        if len == 0 {
++            return;
++        }
++        self.list.push(Mark {
++            at,
++            slot: self.next_slot,
++            len: len as u32,
++        });
++        self.next_slot += 1;
++    }
++}
++
++/// States the labels of one encoded head: the bytes `start..head_len` of the head buffer, with `marks`
++/// (indexes into that buffer).
++pub(crate) fn state_head(
++    labels: &dyn Labels,
++    stream: u64,
++    start: usize,
++    head_len: usize,
++    marks: &Marks,
++) {
++    let mut at = start;
++    for mark in &marks.list {
++        if mark.at > at {
++            labels.span(stream, false, mark.at - at);
++        }
++        labels.sealed(stream, mark.slot, 0, mark.len);
++        at = mark.at;
++    }
++    if head_len > at {
++        labels.span(stream, false, head_len - at);
++    }
++}
++
++/// A run of encoded bytes of one class, as the HTTP/1 body encoder reports it.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) struct Run {
++    pub(crate) payload: bool,
++    pub(crate) len: usize,
++}
++
++/// The runs of one encoded body unit (a chunk is size line, data, line end; the last chunk adds the end
++/// marker) and whether the unit ends the message. At most five runs.
+ #[derive(Debug)]
+ pub(crate) struct Plan {
+-    events: [SerializedEvent; 8],
++    runs: [Run; 5],
+     len: usize,
++    pub(crate) end: Option<End>,
+ }
+ 
+ impl Plan {
+     pub(crate) fn new() -> Self {
+         Self {
+-            events: [SerializedEvent::Quiescent { stream: 0 }; 8],
++            runs: [Run {
++                payload: false,
++                len: 0,
++            }; 5],
+             len: 0,
++            end: None,
+         }
+     }
+-    pub(crate) fn push(&mut self, event: SerializedEvent) {
+-        self.events[self.len] = event;
+-        self.len += 1;
++    pub(crate) fn control(&mut self, len: usize) {
++        self.push(false, len);
+     }
+-    pub(crate) fn span(&mut self, stream: u64, class: SerializedClass, len: usize) {
+-        if len != 0 {
+-            self.push(SerializedEvent::Span {
+-                stream,
+-                class,
+-                len: len as u64,
+-            });
+-        }
++    pub(crate) fn payload(&mut self, len: usize) {
++        self.push(true, len);
+     }
+-    pub(crate) fn barrier(&mut self, stream: u64) {
+-        if stream != 0 {
+-            self.push(SerializedEvent::ReleaseBarrier { stream });
++    fn push(&mut self, payload: bool, len: usize) {
++        if len == 0 {
++            return;
++        }
++        if self.len > 0 && self.runs[self.len - 1].payload == payload {
++            self.runs[self.len - 1].len += len;
++            return;
+         }
++        self.runs[self.len] = Run { payload, len };
++        self.len += 1;
+     }
+-    pub(crate) fn end(&mut self, stream: u64, requirement: CompletionRequirement) {
+-        if stream != 0 {
+-            self.push(SerializedEvent::End {
+-                stream,
+-                requirement,
+-            });
+-            self.push(SerializedEvent::Quiescent { stream });
++    /// The runs of `other` after this plan's.
++    pub(crate) fn append(&mut self, other: &Plan) {
++        for run in other.as_slice() {
++            self.push(run.payload, run.len);
+         }
++        if other.end.is_some() {
++            self.end = other.end;
++        }
++    }
++    pub(crate) fn as_slice(&self) -> &[Run] {
++        &self.runs[..self.len]
+     }
+-    pub(crate) fn as_slice(&self) -> &[SerializedEvent] {
+-        &self.events[..self.len]
++    /// States the plan for `stream`.
++    pub(crate) fn state(&self, labels: &dyn Labels, stream: u64) {
++        for run in self.as_slice() {
++            labels.span(stream, run.payload, run.len);
++        }
++        if let Some(how) = self.end {
++            labels.end(stream, how);
++        }
+     }
+ }
+ 
++/// The HTTP/2 side: h2 labels each frame with its wire stream; this passes them on.
+ #[cfg(feature = "http2")]
+ #[derive(Debug)]
+-pub(crate) struct H2Observer {
+-    observer: std::sync::Arc<dyn SerializationObserver>,
+-    bindings: std::sync::Mutex<Vec<(u32, std::sync::Arc<h2::serialization::ResponseState>)>>,
+-    limit: usize,
+-}
++pub(crate) struct H2Labels(pub(crate) std::sync::Arc<dyn Labels>);
++
+ #[cfg(feature = "http2")]
+-impl H2Observer {
+-    pub(crate) fn new(observer: std::sync::Arc<dyn SerializationObserver>) -> Self {
+-        let limit = observer.response_capacity();
+-        Self {
+-            observer,
+-            bindings: std::sync::Mutex::new(Vec::with_capacity(limit)),
+-            limit,
+-        }
++impl h2::serialization::Labels for H2Labels {
++    fn span(&self, wire: u32, payload: bool, len: usize) {
++        self.0.span(u64::from(wire), payload, len);
++    }
++    fn sealed(&self, wire: u32, slot: u32, offset: u32, len: u32) {
++        self.0.sealed(u64::from(wire), slot, offset, len);
++    }
++    fn end(&self, wire: u32, failed: Option<u32>) {
++        let how = match failed {
++            None => End::Flush,
++            Some(code) => End::Failed(code),
++        };
++        self.0.end(u64::from(wire), how);
+     }
+ }
+-#[cfg(feature = "http2")]
+-impl h2::serialization::Observer for H2Observer {
+-    fn record(&self, events: &[h2::serialization::Event]) -> io::Result<()> {
+-        use h2::serialization::Event;
+-        let mut plan = Plan::new();
+-        if events.len() > 8 {
+-            return Err(io::Error::new(
+-                io::ErrorKind::InvalidData,
+-                "serialization batch too large",
+-            ));
+-        }
+-        for event in events {
+-            plan.push(match *event {
+-                Event::Span {
+-                    stream,
+-                    payload,
+-                    len,
+-                } => SerializedEvent::Span {
+-                    stream,
+-                    class: if payload {
+-                        SerializedClass::Payload
+-                    } else {
+-                        SerializedClass::Control
+-                    },
+-                    len,
+-                },
+-                Event::ReleaseBarrier { stream } => SerializedEvent::ReleaseBarrier { stream },
+-                Event::End { stream } => SerializedEvent::End {
+-                    stream,
+-                    requirement: CompletionRequirement::Flush,
+-                },
+-                Event::Abort { stream } => SerializedEvent::Abort { stream },
+-                Event::Quiescent { stream } => SerializedEvent::Quiescent { stream },
+-            });
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::sync::Mutex;
++
++    #[derive(Debug, Default)]
++    struct Seen(Mutex<Vec<String>>);
++    impl Labels for Seen {
++        fn message(&self) -> u64 {
++            7
+         }
+-        self.observer.record(plan.as_slice())
+-    }
+-    fn bind(
+-        &self,
+-        wire: u32,
+-        host: u64,
+-    ) -> io::Result<std::sync::Arc<h2::serialization::ResponseState>> {
+-        let mut bindings = self
+-            .bindings
+-            .lock()
+-            .map_err(|_| io::Error::new(io::ErrorKind::Other, "binding lock poisoned"))?;
+-        bindings.retain(|(_, state)| self.observer.is_live(state.identity()));
+-        if !self.observer.is_live(host)
+-            || bindings.len() >= self.limit
+-            || bindings
+-                .iter()
+-                .any(|(id, state)| *id == wire || state.identity() == host)
+-        {
+-            return Err(io::Error::new(
+-                io::ErrorKind::InvalidData,
+-                "invalid response binding",
+-            ));
++        fn span(&self, stream: u64, payload: bool, len: usize) {
++            self.0
++                .lock()
++                .unwrap()
++                .push(format!("span {stream} {payload} {len}"));
+         }
+-        let state = std::sync::Arc::new(h2::serialization::ResponseState::new(host));
+-        bindings.push((wire, state.clone()));
+-        Ok(state)
+-    }
+-    fn reset(&self, wire: u32) -> io::Result<()> {
+-        let state = {
+-            let bindings = self
+-                .bindings
++        fn sealed(&self, stream: u64, slot: u32, offset: u32, len: u32) {
++            self.0
+                 .lock()
+-                .map_err(|_| io::Error::new(io::ErrorKind::Other, "binding lock poisoned"))?;
+-            bindings
+-                .iter()
+-                .find(|(id, state)| *id == wire && self.observer.is_live(state.identity()))
+-                .map(|(_, state)| state.clone())
+-        };
+-        if let Some(state) = state {
+-            state.abort(self)?;
++                .unwrap()
++                .push(format!("sealed {stream} {slot} {offset} {len}"));
+         }
+-        Ok(())
+-    }
+-    fn connection_error(&self) -> io::Result<()> {
+-        let bindings = self
+-            .bindings
+-            .lock()
+-            .map_err(|_| io::Error::new(io::ErrorKind::Other, "binding lock poisoned"))?;
+-        for (_, state) in bindings
+-            .iter()
+-            .filter(|(_, state)| self.observer.is_live(state.identity()))
+-        {
+-            state.abort(self)?;
++        fn end(&self, stream: u64, how: End) {
++            self.0.lock().unwrap().push(format!("end {stream} {how:?}"));
+         }
+-        Ok(())
+     }
+-    fn poll_release(
+-        &self,
+-        host: u64,
+-        cx: &mut std::task::Context<'_>,
+-    ) -> std::task::Poll<io::Result<()>> {
+-        self.observer.poll_release(host, cx)
++
++    #[test]
++    fn a_head_with_two_sealed_values_is_control_runs_around_the_marks() {
++        let seen = Seen::default();
++        let mut marks = Marks::on();
++        marks.push(10, 4);
++        marks.push(30, 9);
++        state_head(&seen, 7, 0, 34, &marks);
++        assert_eq!(
++            *seen.0.lock().unwrap(),
++            [
++                "span 7 false 10",
++                "sealed 7 0 0 4",
++                "span 7 false 20",
++                "sealed 7 1 0 9",
++                "span 7 false 4"
++            ]
++        );
+     }
+-}
+ 
+-/// Admission-time binder to an actual HTTP/2 responder; request extension.
+-#[cfg(feature = "http2")]
+-#[derive(Clone, Debug)]
+-pub struct ResponseBinder(pub(crate) h2::server::ResponseIdentityBinder);
+-#[cfg(feature = "http2")]
+-impl ResponseBinder {
+-    /// Bind the application identity before publishing an admitted request.
+-    pub fn bind(&mut self, identity: ResponseIdentity) -> io::Result<()> {
+-        self.0
+-            .bind(identity.0.get())
+-            .map_err(|error| io::Error::new(io::ErrorKind::Other, error))
++    #[test]
++    fn a_plan_joins_runs_of_one_class_and_states_its_end_last() {
++        let seen = Seen::default();
++        let mut plan = Plan::new();
++        plan.control(3);
++        plan.payload(5);
++        plan.control(2);
++        plan.control(5);
++        plan.end = Some(End::Flush);
++        plan.state(&seen, 7);
++        assert_eq!(
++            *seen.0.lock().unwrap(),
++            [
++                "span 7 false 3",
++                "span 7 true 5",
++                "span 7 false 7",
++                "end 7 Flush"
++            ]
++        );
+     }
+ }
+diff --git a/src/server/conn/http1.rs b/src/server/conn/http1.rs
+index 950c262..63ff687 100644
+--- a/src/server/conn/http1.rs
++++ b/src/server/conn/http1.rs
+@@ -70,7 +70,7 @@ pin_project_lite::pin_project! {
+ /// to bind the built connection to a service.
+ #[derive(Clone, Debug)]
+ pub struct Builder {
+-    observer: Option<std::sync::Arc<dyn crate::serialization::SerializationObserver>>,
++    labels: Option<std::sync::Arc<dyn crate::serialization::Labels>>,
+     h1_parser_config: ParserConfig,
+     timer: Time,
+     h1_half_close: bool,
+@@ -240,20 +240,19 @@ where
+ // ===== impl Builder =====
+ 
+ impl Builder {
+-    /// Observe exact outgoing serialization. The sink must gate terminal bytes
+-    /// at ReleaseBarrier and report IO progress separately.
+-    pub fn serialization_observer(
++    /// Label every byte this connection encodes (see [`crate::serialization::Labels`]).
++    pub fn labels(
+         &mut self,
+-        observer: std::sync::Arc<dyn crate::serialization::SerializationObserver>,
++        labels: std::sync::Arc<dyn crate::serialization::Labels>,
+     ) -> &mut Self {
+-        self.observer = Some(observer);
++        self.labels = Some(labels);
+         self
+     }
+ 
+     /// Create a new connection builder.
+     pub fn new() -> Self {
+         Self {
+-            observer: None,
++            labels: None,
+             h1_parser_config: ParserConfig::default(),
+             timer: Time::Empty,
+             h1_half_close: false,
+@@ -488,8 +487,8 @@ impl Builder {
+         I: Read + Write + Unpin,
+     {
+         let mut conn = proto::Conn::new(io);
+-        if let Some(observer) = &self.observer {
+-            conn.set_serialization_observer(observer.clone());
++        if let Some(labels) = &self.labels {
++            conn.set_labels(labels.clone());
+         }
+         conn.set_h1_parser_config(self.h1_parser_config.clone());
+         conn.set_timer(self.timer.clone());
+diff --git a/src/server/conn/http2.rs b/src/server/conn/http2.rs
+index c0a49de..d2a3188 100644
+--- a/src/server/conn/http2.rs
++++ b/src/server/conn/http2.rs
+@@ -106,13 +106,13 @@ where
+ // ===== impl Builder =====
+ 
+ impl<E> Builder<E> {
+-    /// Observe exact outgoing serialization and gate terminal frames before
+-    /// connection flow debit and HPACK mutation.
+-    pub fn serialization_observer(
++    /// Label every byte this connection encodes (see [`crate::serialization::Labels`]): each frame
++    /// under its wire stream identifier, which [`crate::body::Incoming::wire_stream`] gives for a request.
++    pub fn labels(
+         &mut self,
+-        observer: std::sync::Arc<dyn crate::serialization::SerializationObserver>,
++        labels: std::sync::Arc<dyn crate::serialization::Labels>,
+     ) -> &mut Self {
+-        self.h2_builder.observer = Some(observer);
++        self.h2_builder.labels = Some(labels);
+         self
+     }
+ 
+-- 
+2.54.0 (Apple Git-157)
+
+
+From 155f106ad1e6c464f82db11c7ad8b7637ba9c1d9 Mon Sep 17 00:00:00 2001
+From: Matthew Jackson <1085847+MattJackson@users.noreply.github.com>
+Date: Wed, 18 Nov 2026 22:27:46 -0800
+Subject: [PATCH 2/4] Incoming: wire stream number and manual receive-window
+ release
+
+---
+ src/body/incoming.rs | 31 ++++++++++++++++++++++++++++++-
+ 1 file changed, 30 insertions(+), 1 deletion(-)
+
+diff --git a/src/body/incoming.rs b/src/body/incoming.rs
+index 2ba58ec..bdd44ea 100644
+--- a/src/body/incoming.rs
++++ b/src/body/incoming.rs
+@@ -53,6 +53,8 @@ enum Kind {
+         data_done: bool,
+         ping: ping::Recorder,
+         recv: h2::RecvStream,
++        /// The receive window is reopened only by `Incoming::release_capacity`, never by reading.
++        manual: bool,
+     },
+     #[cfg(feature = "ffi")]
+     Ffi(crate::ffi::UserBody),
+@@ -75,6 +77,29 @@ enum Kind {
+ pub(crate) use super::chan::Sender;
+ 
+ impl Incoming {
++    /// HTTP/2: stop reopening the receive window as the body is read. From here on the far end may
++    /// send only what [`Incoming::release_capacity`] gives back, so whoever reads this body bounds what
++    /// it can be made to hold by the stream's window. No effect on HTTP/1.
++    pub fn manual_flow_control(&mut self) {
++        match &mut self.kind {
++            #[cfg(all(feature = "http2", any(feature = "client", feature = "server")))]
++            Kind::H2 { manual, .. } => *manual = true,
++            _ => {}
++        }
++    }
++
++    /// HTTP/2, after [`Incoming::manual_flow_control`]: reopen the receive window by `len` bytes that
++    /// were read from this body. More than was read is ignored by the stream. No effect on HTTP/1.
++    pub fn release_capacity(&mut self, len: usize) {
++        match &mut self.kind {
++            #[cfg(all(feature = "http2", any(feature = "client", feature = "server")))]
++            Kind::H2 { recv, .. } => {
++                let _ = recv.flow_control().release_capacity(len);
++            }
++            _ => {}
++        }
++    }
++
+     /// The HTTP/2 wire stream identifier of the message this body belongs to; `None` on HTTP/1.
+     /// With [`crate::serialization::Labels`] this is the name a response to this request is labelled
+     /// with.
+@@ -135,6 +160,7 @@ impl Incoming {
+             ping,
+             content_length,
+             recv,
++            manual: false,
+         })
+     }
+ 
+@@ -192,11 +218,14 @@ impl Body for Incoming {
+                 ping,
+                 recv: h2,
+                 content_length: len,
++                manual,
+             } => {
+                 if !*data_done {
+                     match ready!(h2.poll_data(cx)) {
+                         Some(Ok(bytes)) => {
+-                            let _ = h2.flow_control().release_capacity(bytes.len());
++                            if !*manual {
++                                let _ = h2.flow_control().release_capacity(bytes.len());
++                            }
+                             len.sub_if(bytes.len() as u64);
+                             ping.record_data(bytes.len());
+                             return Poll::Ready(Some(Ok(Frame::data(bytes))));
+-- 
+2.54.0 (Apple Git-157)
+
+
+From 36afc8102ae8d6e5e3bd339869e194d82f9c944c Mon Sep 17 00:00:00 2001
+From: Matthew Jackson <1085847+MattJackson@users.noreply.github.com>
+Date: Wed, 18 Nov 2026 22:46:12 -0800
+Subject: [PATCH 3/4] A sealed span outside the target seals nothing further
+
+---
+ src/proto/h1/role.rs | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/src/proto/h1/role.rs b/src/proto/h1/role.rs
+index 17dbdf6..4c54603 100644
+--- a/src/proto/h1/role.rs
++++ b/src/proto/h1/role.rs
+@@ -1243,9 +1243,11 @@ impl Http1Transaction for Client {
+                 for span in &sealed.0 {
+                     let (offset, len) = (span.offset as usize, span.len as usize);
+                     let at = target_at + offset - removed;
+-                    // A span outside the written target is the caller's error: nothing is sealed there.
++                    // A span outside the written target is the caller's error. Nothing more is sealed:
++                    // what is left written is filler, which says nothing, and whoever owns the
++                    // connection sees a slot that was never placed.
+                     if offset < removed || at + len + 1 > dst.len() {
+-                        return Err(crate::Error::new_user_unsupported_request_method());
++                        break;
+                     }
+                     dst.drain(at..at + len);
+                     msg.marks.push(at, len);
+-- 
+2.54.0 (Apple Git-157)
+
+
+From ebd3f6cff06032f9bcf531a5144309d8906e438b Mon Sep 17 00:00:00 2001
+From: Matthew Jackson <1085847+MattJackson@users.noreply.github.com>
+Date: Wed, 18 Nov 2026 23:00:07 -0800
+Subject: [PATCH 4/4] Every Encode carries its marks
+
+---
+ src/proto/h1/role.rs | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/src/proto/h1/role.rs b/src/proto/h1/role.rs
+index 4c54603..35780f2 100644
+--- a/src/proto/h1/role.rs
++++ b/src/proto/h1/role.rs
+@@ -2831,6 +2831,7 @@ mod tests {
+                             title_case_headers: false,
+                             #[cfg(feature = "server")]
+                             date_header: true,
++                            marks: &mut crate::serialization::Marks::default(),
+                         },
+                         &mut vec,
+                     )
+@@ -2887,6 +2888,7 @@ mod tests {
+                     title_case_headers: false,
+                     #[cfg(feature = "server")]
+                     date_header: true,
++                    marks: &mut crate::serialization::Marks::default(),
+                 },
+                 &mut vec,
+             )
+@@ -3637,6 +3639,7 @@ mod tests {
+                     req_method: &mut Some(Method::GET),
+                     title_case_headers: false,
+                     date_header: true,
++                    marks: &mut crate::serialization::Marks::default(),
+                 },
+                 &mut vec,
+             )
+@@ -3666,6 +3669,7 @@ mod tests {
+                     req_method: &mut Some(Method::GET),
+                     title_case_headers: false,
+                     date_header: true,
++                    marks: &mut crate::serialization::Marks::default(),
+                 },
+                 &mut vec,
+             )
+-- 
+2.54.0 (Apple Git-157)
+

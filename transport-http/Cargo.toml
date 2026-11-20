@@ -19,7 +19,11 @@ crate-type = ["rlib"]
 # socket, dials nothing and does no TLS (core owns every conn and its security), and it states no endpoint.
 # JSON is sonic-rs (SERDE-JSON-EXIT).
 [dependencies]
+# Feature `memio`: the SDK's hyper helper (the in-plugin executor and byte pipes, the label sink, the records
+# of the output model); the plugin's busbar closure stays busbar-plugin-abi and nothing else.
 busbar-plugin-abi = { workspace = true, features = ["memio"] }
+# Reads an HTTP/2 failure's reason, to tell a refused stream (not processed) from a failed one.
+h2 = { workspace = true }
 bytes = { workspace = true }
 # The accepted side is hyper-util's auto server (h2 by preface, HTTP/1.1 otherwise); the dial is hyper's client
 # conn. Neither takes the `tokio` runtime: the executor, the timer and the byte pipes are the SDK's `MemIo`.
@@ -27,15 +31,10 @@ hyper = { workspace = true }
 hyper-util = { workspace = true }
 http = { workspace = true }
 http-body = { workspace = true }
-http-body-util = { workspace = true }
-# The one-shot an accepted request's answer is handed to hyper's service through. Already in the lock through hyper.
-futures-channel = "0.3"
 # Finds the end of an upgrade request's head again, to hand over the bytes read after it.
 httparse = { workspace = true }
 serde = { workspace = true }
 sonic-rs = { workspace = true }
-# Every buffer of this crate's own that held a request's target or head bytes is wiped before it is freed.
-zeroize = { workspace = true }
 
 [lints]
 workspace = true
