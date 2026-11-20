@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! ROLE_SERVER: hyper's auto server (h2 by preface, HTTP/1.1 otherwise) run over a conn the engine accepted,
+//! ROLE_SERVER: hyper's HTTP/2 server (ALPN `h2`, or a cleartext conn that opens with the preface) or its
+//! HTTP/1.1 server (otherwise), chosen per conn by `serve`, run over a conn the engine accepted,
 //! through `MemIo`. A request is a stream: its head is STREAM_HEAD, its body STREAM_BODY, its end STREAM_END;
 //! the engine's `emit` pieces are the response. Routing, auth and every refusal decision are the engine's:
 //! this side frames and unframes.
@@ -38,13 +39,13 @@ use busbar_plugin_abi::kinds::transport::transport::{
     tag, StreamFlow, E_REFUSE_HEAD_SENT, SH_END_STREAM,
 };
 use busbar_plugin_abi::memio::records::{piece, SessionRec, S_MULTIPLEX};
-use busbar_plugin_abi::memio::MemIo;
+use busbar_plugin_abi::memio::{MemIo, MemStream};
 use busbar_plugin_abi::records::{Reply, Scratch, Writer};
 use bytes::Bytes;
 use http::{HeaderValue, Method, Request, Response, StatusCode};
 use hyper::body::{Body as _, Incoming};
-use hyper::rt::Write as _;
-use hyper_util::server::conn::auto;
+use hyper::rt::{Read as _, Write as _};
+use zeroize::Zeroize;
 
 use crate::hub::{
     finish, Aborted, Call, Event, Hub, OutBody, OutQueue, Served, Sink, FIRST_STREAM,
@@ -111,8 +112,15 @@ fn tail_after(tail: u32, bytes: &[u8]) -> u32 {
 }
 
 /// Spawns hyper's connection for the conn: the builder, the service and hyper's connection live in the task
-/// itself, one allocation. `http1_only`: the conn already speaks HTTP/1.1 (hyper's connection made again
-/// after the idle notice reads no protocol preface).
+/// itself, one allocation.
+///
+/// THE PROTOCOL is chosen here, once per connection, and only hyper's own HTTP/1.1 or HTTP/2 connection
+/// serves it. `multiplex` (the listener's TLS negotiated `h2`): HTTP/2 from the first byte, so its SETTINGS
+/// leave at `begin` and a peer that then speaks anything else is refused by HTTP/2 rather than served as
+/// HTTP/1.1 on a session that stated multiplexing. `http1_only`: the conn already speaks HTTP/1.1 (hyper's
+/// connection made again after the idle notice reads no protocol preface). Otherwise the first bytes say:
+/// the HTTP/2 preface whole is HTTP/2, a byte off it (or the end of the conn) is HTTP/1.1
+/// ([`Replayed::poll_protocol`]).
 fn serve(mio: &mut MemIo, hub: &Arc<Hub>, tls: bool, multiplex: bool, http1_only: bool) {
     let (io, exec, timer) = (mio.io(), mio.executor(), mio.timer());
     // The conn's own end of the pipe, to shut it however hyper ended (CLOSE then follows the last byte).
@@ -120,51 +128,207 @@ fn serve(mio: &mut MemIo, hub: &Arc<Hub>, tls: bool, multiplex: bool, http1_only
     let sink = Arc::new(Sink { hub: hub.clone() });
     let task_hub = hub.clone();
     mio.spawn(async move {
-        let mut builder = auto::Builder::new(exec);
-        if http1_only {
-            builder = builder.http1_only();
-        }
-        builder.labels(sink);
-        builder
-            .http1()
-            // Preserve responses and pending admission when the peer closes only its write side. Hyper still
-            // rejects EOF before a declared request body is complete.
-            .half_close(true)
-            .timer(timer.clone())
-            .header_read_timeout(HEADER_READ_TIMEOUT);
-        builder
-            .http2()
-            .timer(timer)
-            .adaptive_window(false)
-            .initial_stream_window_size(H2_STREAM_WINDOW)
-            .initial_connection_window_size(H2_CONN_WINDOW)
-            .max_concurrent_streams(CONCURRENT_STREAMS);
         let accept = Accept {
             hub: task_hub.clone(),
             tls,
             multiplex,
         };
-        let mut conn = pin!(builder.serve_connection(io, accept));
-        let (mut known, mut shut) = (false, false);
-        std::future::poll_fn(|cx| {
-            if !known {
-                known = true;
-                task_hub.conn(cx.waker());
+        let mut io = Replayed::new(io);
+        let mut known = false;
+        'served: {
+            let protocol = if multiplex {
+                Protocol::Http2
+            } else if http1_only {
+                Protocol::Http1
+            } else {
+                let read = std::future::poll_fn(|cx| {
+                    if !known {
+                        known = true;
+                        task_hub.conn(cx.waker());
+                    }
+                    // The CLOSE piece before the conn has said its protocol: no connection to end politely.
+                    if task_hub.closing.load(Ordering::Acquire) {
+                        return Poll::Ready(None);
+                    }
+                    io.poll_protocol(cx).map(Result::ok)
+                })
+                .await;
+                match read {
+                    Some(protocol) => protocol,
+                    None => break 'served,
+                }
+            };
+            match protocol {
+                Protocol::Http1 => {
+                    let mut builder = hyper::server::conn::http1::Builder::new();
+                    builder
+                        .labels(sink)
+                        // Preserve responses and pending admission when the peer closes only its write side.
+                        // Hyper still rejects EOF before a declared request body is complete.
+                        .half_close(true)
+                        .timer(timer)
+                        .header_read_timeout(HEADER_READ_TIMEOUT);
+                    let conn = pin!(builder.serve_connection(io, accept));
+                    // The CLOSE piece: HTTP/1.1 closes once idle.
+                    drive(conn, &task_hub, &mut known, |conn| conn.graceful_shutdown()).await;
+                }
+                Protocol::Http2 => {
+                    let mut builder = hyper::server::conn::http2::Builder::new(exec);
+                    builder
+                        .labels(sink)
+                        .timer(timer)
+                        .adaptive_window(false)
+                        .initial_stream_window_size(H2_STREAM_WINDOW)
+                        .initial_connection_window_size(H2_CONN_WINDOW)
+                        .max_concurrent_streams(CONCURRENT_STREAMS);
+                    let conn = pin!(builder.serve_connection(io, accept));
+                    // The CLOSE piece: HTTP/2 says GOAWAY.
+                    drive(conn, &task_hub, &mut known, |conn| conn.graceful_shutdown()).await;
+                }
             }
-            // The CLOSE piece: hyper-util's `graceful_shutdown` (HTTP/1.1 closes once idle; HTTP/2 says GOAWAY).
-            if !shut && task_hub.closing.load(Ordering::Acquire) {
-                shut = true;
-                conn.as_mut().graceful_shutdown();
-            }
-            conn.as_mut().poll(cx).map(drop)
-        })
-        .await;
+        }
         // However hyper ended (a timed-out head and a protocol error end it without a shutdown), nothing
         // reads or writes this conn again: the conn is shut, and the answer that carries its last
         // byte says CLOSE.
         task_hub.lock().over = true;
         let _ = std::future::poll_fn(|cx| Pin::new(&mut pipe).poll_shutdown(cx)).await;
     });
+}
+
+/// Polls hyper's connection to its end. The first poll tells the hub which task is the conn's; once the
+/// engine closes the conn, `shut` asks the connection to end (once).
+async fn drive<C: Future>(
+    mut conn: Pin<&mut C>,
+    hub: &Hub,
+    known: &mut bool,
+    shut: impl Fn(Pin<&mut C>),
+) {
+    let mut asked = false;
+    std::future::poll_fn(|cx| {
+        if !*known {
+            *known = true;
+            hub.conn(cx.waker());
+        }
+        if !asked && hub.closing.load(Ordering::Acquire) {
+            asked = true;
+            shut(conn.as_mut());
+        }
+        conn.as_mut().poll(cx).map(drop)
+    })
+    .await;
+}
+
+/// The protocol an accepted conn speaks, chosen once ([`serve`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Protocol {
+    Http1,
+    Http2,
+}
+
+/// The conn's byte pipe for hyper, with the bytes read to choose its protocol put back in front of it. Those
+/// bytes (a request line's start may carry a credential) sit in one block of their own that never moves, and
+/// are wiped once hyper has read them and when the pipe goes.
+struct Replayed {
+    io: MemStream,
+    /// The first bytes, read by [`Replayed::poll_protocol`] only (`None`: none were read to choose).
+    first: Option<Box<[u8; H2_PREFACE.len()]>>,
+    /// How many of `first` hyper has read back.
+    at: usize,
+    /// How many of `first` were read.
+    len: usize,
+}
+
+impl Replayed {
+    fn new(io: MemStream) -> Replayed {
+        Replayed {
+            io,
+            first: None,
+            at: 0,
+            len: 0,
+        }
+    }
+
+    /// Reads the conn's first bytes until they say its protocol: the HTTP/2 preface whole (RFC 9113 §3.4) is
+    /// HTTP/2; a byte off the preface, or the end of the conn, is HTTP/1.1. Every byte read is given to hyper
+    /// first, as if unread.
+    fn poll_protocol(&mut self, cx: &mut Context<'_>) -> Poll<std::io::Result<Protocol>> {
+        let first = self
+            .first
+            .get_or_insert_with(|| Box::new([0; H2_PREFACE.len()]));
+        while self.len < H2_PREFACE.len() {
+            let read = {
+                let mut buf = hyper::rt::ReadBuf::new(&mut first[self.len..]);
+                std::task::ready!(Pin::new(&mut self.io).poll_read(cx, buf.unfilled()))?;
+                buf.filled().len()
+            };
+            let (from, to) = (self.len, self.len + read);
+            self.len = to;
+            if read == 0 || first[from..to] != H2_PREFACE[from..to] {
+                return Poll::Ready(Ok(Protocol::Http1));
+            }
+        }
+        Poll::Ready(Ok(Protocol::Http2))
+    }
+
+    fn wipe(&mut self) {
+        if let Some(first) = self.first.as_mut() {
+            first.as_mut_slice().zeroize();
+        }
+    }
+}
+
+impl Drop for Replayed {
+    fn drop(&mut self) {
+        self.wipe();
+    }
+}
+
+impl hyper::rt::Read for Replayed {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        mut buf: hyper::rt::ReadBufCursor<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = &mut *self;
+        if this.at < this.len {
+            if let Some(first) = this.first.as_ref() {
+                let n = (this.len - this.at).min(buf.remaining());
+                buf.put_slice(&first[this.at..this.at + n]);
+                this.at += n;
+                if this.at == this.len {
+                    this.wipe();
+                }
+                return Poll::Ready(Ok(()));
+            }
+        }
+        Pin::new(&mut this.io).poll_read(cx, buf)
+    }
+}
+
+impl hyper::rt::Write for Replayed {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write(cx, buf)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_shutdown(cx)
+    }
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
+    }
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write_vectored(cx, bufs)
+    }
 }
 
 /// The first token of an `upgrade:` value, lowercased (`websocket`).
