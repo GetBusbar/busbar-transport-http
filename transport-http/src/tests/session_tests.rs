@@ -471,6 +471,65 @@ fn a_conn_that_is_not_http_gets_a_400_and_is_closed() {
     assert_eq!(count(&answer, tag::CLOSE), 1, "{answer:?}");
 }
 
+/// THE PROTOCOL, BY THE FIRST BYTES: a cleartext conn whose HTTP/2 preface arrives in pieces is HTTP/2 once
+/// the preface is whole (nothing is written before), and every byte read to tell is hyper's.
+#[test]
+fn a_cleartext_preface_in_pieces_is_http2() {
+    let mut s = accepted(1);
+    let first = ingest(&mut s, 2, b"PRI * HTTP/2.0\r\n");
+    assert_eq!((heads(&first).len(), written(&first).len()), (0, 0));
+    let mut rest = b"\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00".to_vec();
+    rest.extend(h2_get(1));
+    let answer = ingest(&mut s, 3, &rest);
+    assert_eq!(heads(&answer), [(1, true)]);
+    // The server's own preface: a SETTINGS frame on stream 0.
+    let wire = written(&answer);
+    assert_eq!(
+        wire.get(3..9),
+        Some(&b"\x04\x00\x00\x00\x00\x00"[..]),
+        "{wire:?}"
+    );
+}
+
+/// A byte off the preface is HTTP/1.1, and the bytes read to tell are read again by HTTP/1.1.
+#[test]
+fn a_conn_off_the_preface_is_http1_with_its_first_bytes() {
+    let mut s = accepted(1);
+    assert_eq!(heads(&ingest(&mut s, 2, b"G")), []);
+    assert_eq!(heads(&ingest(&mut s, 3, &GET[1..])), [(1, true)]);
+    let mut s = accepted(1);
+    // Off the preface only at its twelfth byte.
+    assert_eq!(heads(&ingest(&mut s, 2, b"PRI * HTTP/1")), []);
+    let answer = ingest(&mut s, 3, b".1\r\nhost: t\r\n\r\n");
+    let wire = written(&answer);
+    assert!(
+        !wire.starts_with(b"\x00"),
+        "a conn off the preface was answered as HTTP/2: {wire:?}"
+    );
+}
+
+/// A conn whose TLS negotiated `h2` is HTTP/2 from its first byte: its SETTINGS leave at `begin`, and HTTP/1.1
+/// on it is refused by HTTP/2, never served on a session that stated multiplexing.
+#[test]
+fn a_conn_that_negotiated_h2_is_http2_only() {
+    let mut out = Reply::new();
+    let mut s = ServerSession::begin("h2", true, 1, &mut out).expect("an accepted conn begins");
+    let wire = written(&read(&out));
+    assert_eq!(
+        wire.get(3..9),
+        Some(&b"\x04\x00\x00\x00\x00\x00"[..]),
+        "{wire:?}"
+    );
+    let answer = ingest(&mut s, 2, GET);
+    assert_eq!(heads(&answer), []);
+    let wire = written(&answer);
+    assert!(
+        !wire.windows(8).any(|w| w == b"HTTP/1.1"),
+        "HTTP/1.1 was served on an h2 conn: {:?}",
+        String::from_utf8_lossy(&wire)
+    );
+}
+
 /// A request head that is not complete thirty seconds after it began is hyper's header timeout. The conn is
 /// then closed: hyper will never read it again, so leaving it open would only buffer what the peer sends.
 #[test]
