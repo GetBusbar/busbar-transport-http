@@ -11,9 +11,22 @@
 //!   dial, from the two `advanced.*` settings) and, on a dial, the one default head line `accept: */*`.
 //! * `emit(E_REFUSE)` answers a status response with core's text as its body (a head already sent: an abort).
 //! * `emit(E_CLOSE)` is hyper's graceful shutdown: an h2 GOAWAY, nothing on HTTP/1.1.
+//! * `emit(E_IDLE)` (stated by D_IDLE): an HTTP/1.1 server session between messages lets go of hyper's
+//!   connection, wiped, and makes it again at the next byte; HTTP/2 keeps its connection; a dial refuses it.
 //! * UPGRADE is answered only to a 101 head on a stream whose request asked to upgrade (§12.27); this plugin
 //!   writes nothing for the 101 and hands over the bytes it read after the request's head.
 //! * STREAM_FULL and STREAM_WRITABLE bound a stream's outbound queue (§8.7, round 16).
+//! * One output model (transport 2.0): every byte either role writes is a WIRE_PART naming the stream it
+//!   belongs to (0: the conn's own control) and its class (control: heads, framing, connection frames;
+//!   payload: body bytes the engine gave), in the order hyper encoded it. A sealed header or query value is
+//!   never in this image: its place leaves as WIRE_SEALED and the engine writes the bytes. Each stream's
+//!   output ends with one WIRE_END (END_FLUSH, END_SHUTDOWN or END_FAILED), stated only after the engine's
+//!   END piece. The engine makes no call about delivery; nothing is held or kept on its behalf.
+//! * `begin` answers a SESSION record: an HTTP/2 conn states S_MULTIPLEX and its two windows and reopens a
+//!   stream's window only by the engine's CONSUMED credit; an HTTP/1.1 conn states neither.
+//! * A dial answers STREAM_BUSY when it cannot carry a request now, says NO_NEW_STREAMS when the far end is
+//!   closing (GOAWAY, `connection: close`), and marks a reset RESET_NOT_PROCESSED when the far end itself
+//!   guarantees it did not act on the stream.
 //!
 //! The plugin has no data and no older settings shape, so `open`'s migration (IF §7.2) is one marker read that
 //! always finds the current shape ([`settings`]).
@@ -35,7 +48,7 @@ use busbar_plugin_abi::need::ChainBytes;
 use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
 use busbar_plugin_abi::records::{tag as generic, Out, Writer};
 use busbar_plugin_abi::transport::ConnInfo;
-use busbar_plugin_abi::types::Bytes;
+use busbar_plugin_abi::types::{Bytes, Slice};
 use busbar_plugin_abi::{transport, Transport};
 
 use crate::client::ClientSession;
@@ -69,7 +82,9 @@ impl Transport for Http {
         let alpn = conn.alpn.get();
         let tls = !alpn.is_empty() || !conn.sni.get().is_empty();
         match conn.role {
-            transport::ROLE_SERVER => ServerSession::begin(tls, now, out).map(Session::Server),
+            transport::ROLE_SERVER => {
+                ServerSession::begin(alpn, tls, now, out).map(Session::Server)
+            }
             transport::ROLE_CLIENT => {
                 ClientSession::begin(alpn, tls, self.settings, now, out).map(Session::Client)
             }
@@ -94,20 +109,31 @@ impl Transport for Http {
         }
     }
 
+    /// `pieces` is a set (HEAD, BODY, TRAILERS, END together in that order; RESET, REFUSE, CONSUMED or
+    /// CLOSE alone); `blobs` holds one entry per piece present that carries bytes, in that order.
     fn emit(
         &self,
         h: &Host,
         s: &mut Session,
         stream: u64,
-        piece: u32,
+        pieces: u32,
         arg: u32,
-        bytes: Bytes<'_>,
+        credit: u64,
+        parts: Slice<'_, Bytes<'_>>,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
         let now = h.mono_ns();
+        let blobs = parts.get();
+        // At most three pieces of a set carry bytes (HEAD, BODY, TRAILERS; END's entry is empty and is
+        // not read): borrowed, on the stack.
+        let mut lent: [&[u8]; 3] = [&[]; 3];
+        let n = blobs.len().min(lent.len());
+        for (slot, blob) in lent.iter_mut().zip(blobs) {
+            *slot = blob.get();
+        }
         match s {
-            Session::Server(s) => s.emit(now, stream, piece, arg, bytes.get(), out),
-            Session::Client(s) => s.emit(now, stream, piece, arg, bytes.get(), out),
+            Session::Server(s) => s.emit(now, stream, pieces, arg, credit, &lent[..n], out),
+            Session::Client(s) => s.emit(now, stream, pieces, arg, credit, &lent[..n], out),
         }
     }
 
@@ -164,13 +190,39 @@ impl Open for Http {
                 | transport::M_TIMER
                 | transport::M_OFFER,
         );
+        // Both roles. A transport that states FB_CLIENT takes sealed head records and covers every slot.
         d.facts(transport::FB_SERVER | transport::FB_CLIENT);
+        // The initial stream-listener slots core binds this transport to (D_LISTENER_SLOT, one item per slot).
+        d.item_text(transport::tag::D_LISTENER_SLOT, "listen");
+        d.item_text(transport::tag::D_LISTENER_SLOT, "admin_listen");
+        // The idle notice (`emit(0, E_IDLE)`): an HTTP/1.1 server session between messages lets go of
+        // hyper's connection and its buffers, and makes it again when bytes next arrive.
+        d.item(transport::tag::D_IDLE, &[]);
+        // The URL schemes this transport dials and serves, with their default ports (D_SCHEME).
+        for (scheme, port, flags) in SCHEMES {
+            let mut head = [0u8; 8];
+            head[..4].copy_from_slice(&port.to_le_bytes());
+            head[4..].copy_from_slice(&flags.to_le_bytes());
+            d.item_parts(transport::tag::D_SCHEME, &[&head, scheme.as_bytes()]);
+        }
         d.schema(SETTINGS_SCHEMA);
     }
 }
 
 busbar_plugin_abi::plugin!(Transport, Http, former_names: "http");
 
+#[cfg(test)]
+#[path = "tests/output_model_tests.rs"]
+mod output_model_tests;
+#[cfg(test)]
+#[path = "tests/request_cost_tests.rs"]
+mod request_cost_tests;
+#[cfg(test)]
+#[path = "tests/sdk_timer_tests.rs"]
+mod sdk_timer_tests;
+#[cfg(test)]
+#[path = "tests/session_tests.rs"]
+mod session_tests;
 #[cfg(test)]
 #[path = "tests/settings_tests.rs"]
 mod settings_tests;
@@ -180,3 +232,6 @@ mod target_tests;
 #[cfg(test)]
 #[path = "tests/wire_tests.rs"]
 mod wire_tests;
+
+/// The URL schemes this transport serves: the word, its default port and its SCH_* flags (D_SCHEME).
+pub const SCHEMES: [(&str, u32, u32); 2] = [("http", 80, 0), ("https", 443, transport::SCH_TLS)];
