@@ -45,8 +45,7 @@ fn a_kept_alive_conn_serves_a_second_request_a_minute_in() {
         MINUTE + 2_000,
         1,
         E_HEAD,
-        SH_END_STREAM,
-        0,
+        (SH_END_STREAM, 0),
         &[head.as_bytes()],
         &mut out,
     )
@@ -96,8 +95,7 @@ fn an_h2_exchange_is_not_reset_by_keep_alive_a_minute_in() {
         MINUTE + 1_000,
         0,
         E_HEAD,
-        SH_END_STREAM,
-        0,
+        (SH_END_STREAM, 0),
         &[head.as_bytes()],
         &mut out,
     )

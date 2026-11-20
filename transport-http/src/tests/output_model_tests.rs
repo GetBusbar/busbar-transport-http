@@ -86,7 +86,7 @@ impl Served {
         }
         let mut out = Reply::new();
         self.session
-            .emit(self.now, stream, pieces, arg, 0, blobs, &mut out)
+            .emit(self.now, stream, pieces, (arg, 0), blobs, &mut out)
             .expect("emit");
         self.check(&out).expect("the answer keeps the output model");
         // What the tasks wrote after the answer was cut leaves with the next call.
@@ -274,7 +274,7 @@ fn the_goodbye_ends_every_open_stream_failed_and_closes() {
     s.ingest(HEALTHZ);
     let mut out = Reply::new();
     s.session
-        .emit(9, 0, piece::CLOSE, 0, 0, &[], &mut out)
+        .emit(9, 0, piece::CLOSE, (0, 0), &[], &mut out)
         .expect("goodbye");
     s.check(&out).expect("the goodbye keeps the output model");
     assert_eq!(s.host.ending(1).map(|e| e.how), Some(END_FAILED));
@@ -320,7 +320,7 @@ impl Dialled {
         self.now += 1;
         let mut out = Reply::new();
         self.session
-            .emit(self.now, 0, pieces, 0, 0, blobs, &mut out)
+            .emit(self.now, 0, pieces, (0, 0), blobs, &mut out)
             .expect("emit");
         let body = if pieces & piece::BODY != 0 {
             blobs[1].len()
@@ -525,7 +525,7 @@ fn consumed_is_refused_by_a_session_that_stated_no_multiplexing() {
     let mut out = Reply::new();
     let refused = s
         .session
-        .emit(9, 1, piece::CONSUMED, 0, 4096, &[], &mut out);
+        .emit(9, 1, piece::CONSUMED, (0, 4096), &[], &mut out);
     assert!(refused.is_err());
 }
 

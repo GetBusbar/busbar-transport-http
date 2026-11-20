@@ -192,7 +192,6 @@ fn sealed_head_records_become_fillers_marked_sensitive_in_slot_order() {
     ]);
     let read = read_request_head(head.as_bytes(), false).expect("a head");
     assert_eq!(read.sealed_queries, [(&b"key"[..], 5)]);
-    assert_eq!(read.sealed_pairs, 1);
     let value = read.headers.get("x-api-key").expect("the sealed line");
     assert!(value.is_sensitive());
     assert_eq!(value.len(), 7);

@@ -132,8 +132,8 @@ impl Transport for Http {
             *slot = blob.get();
         }
         match s {
-            Session::Server(s) => s.emit(now, stream, pieces, arg, credit, &lent[..n], out),
-            Session::Client(s) => s.emit(now, stream, pieces, arg, credit, &lent[..n], out),
+            Session::Server(s) => s.emit(now, stream, pieces, (arg, credit), &lent[..n], out),
+            Session::Client(s) => s.emit(now, stream, pieces, (arg, credit), &lent[..n], out),
         }
     }
 
