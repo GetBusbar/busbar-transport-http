@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "busbar-transport-reference"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "The reference transport of the transport kind's one output model: one message per line, written from the specification alone. A test image: the engine's transport adapter proves against it without any real protocol."
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+busbar-plugin-abi = { workspace = true, features = ["memio"] }
+
+[lints]
+workspace = true

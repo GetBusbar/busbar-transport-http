@@ -13,16 +13,62 @@ use busbar_plugin_test::suites::{self, MigrateExpect, TransportCase};
 use busbar_transport_http_plugin::PLUGIN;
 
 /// An HTTP/1.1 GET: one request, one stream.
-const GET: &[u8] = b"GET /v1/models HTTP/1.1\r\nhost: peer.test\r\n\r\n";
+const GET: &[u8] = b"GET /x/entries HTTP/1.1\r\nhost: peer.test\r\n\r\n";
 
 /// An HTTP/1.1 POST with a declared body, the head and the body in two reads: still one stream.
-const POST_HEAD: &[u8] = b"POST /v1/chat HTTP/1.1\r\nhost: peer.test\r\ncontent-length: 2\r\n\r\n";
+const POST_HEAD: &[u8] = b"POST /xx/echo HTTP/1.1\r\nhost: peer.test\r\ncontent-length: 2\r\n\r\n";
 
 /// The h2 client preface, an empty SETTINGS frame, then HEADERS on stream 1 (END_HEADERS | END_STREAM) holding
 /// `:method GET`, `:scheme http`, `:path /`, `:authority test` (HPACK: 0x82 0x86 0x84 0x41 0x04 "test").
 const H2_GET: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\
     \x00\x00\x00\x04\x00\x00\x00\x00\x00\
     \x00\x00\x09\x01\x05\x00\x00\x00\x01\x82\x86\x84\x41\x04test";
+
+#[test]
+fn the_initial_listener_slots_are_explicit_and_distinct_from_protocol_offers() {
+    use busbar_plugin_abi::transport::{FB_CLIENT, FB_DATAGRAM, FB_SERVER, ROLE_CLIENT};
+    use busbar_plugin_test::suites::harness::Harness;
+
+    let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("HTTP image admitted");
+    let port = harness
+        .open_transport("listener-slot", br#"{"advanced.upstream_http1_only":true}"#)
+        .expect("HTTP instance opened");
+
+    let slots: Vec<&str> = port.listener_slots().iter().map(AsRef::as_ref).collect();
+    assert_eq!(slots, ["listen", "admin_listen"]);
+    assert_eq!(
+        port.facts() & (FB_SERVER | FB_CLIENT),
+        FB_SERVER | FB_CLIENT
+    );
+    assert_eq!(port.facts() & FB_DATAGRAM, 0);
+    assert!(
+        port.protocols().is_empty(),
+        "no upgrade protocol is claimed"
+    );
+    let server_alpn: Vec<&str> = port.alpn(ROLE_SERVER).iter().map(AsRef::as_ref).collect();
+    let client_alpn: Vec<&str> = port.alpn(ROLE_CLIENT).iter().map(AsRef::as_ref).collect();
+    assert_eq!(server_alpn, ["h2", "http/1.1"]);
+    assert_eq!(client_alpn, ["http/1.1"]);
+    assert!(port.defaults(ROLE_SERVER).is_empty());
+    assert_eq!(port.defaults(ROLE_CLIENT).len(), 1);
+    assert_eq!(port.defaults(ROLE_CLIENT)[0].0.as_ref(), "accept");
+    assert_eq!(port.defaults(ROLE_CLIENT)[0].1.as_ref(), "*/*");
+}
+
+/// The image states both roles and nothing else: labelling every byte is what transport 2.0 is, not a fact
+/// to state (bit 8, the old FB_WIRE_PROVENANCE, is retired and must stay clear), and a transport that states
+/// FB_CLIENT takes sealed head records.
+#[test]
+fn the_image_states_both_roles_and_no_retired_fact() {
+    use busbar_plugin_abi::transport::{FB_CLIENT, FB_SERVER};
+    use busbar_plugin_test::suites::harness::Harness;
+
+    let harness = Harness::admit(&PLUGIN, FakeNeeds::new()).expect("HTTP image admitted");
+    let port = harness
+        .open_transport("roles", b"{}")
+        .expect("HTTP instance opened");
+    assert_eq!(port.facts(), FB_SERVER | FB_CLIENT);
+}
 
 /// The transport suite over the empty bag (the defaults), one case per way a request arrives.
 #[test]
