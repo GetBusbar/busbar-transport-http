@@ -185,9 +185,18 @@ pub(crate) struct OutQueue {
     taken: u64,
     /// Bytes the engine queued so far (the request-body ceiling).
     total: u64,
+    /// An open request body (no length stated, no end yet): the ceiling holds per piece, not over the sum.
+    streaming: bool,
 }
 
 impl OutQueue {
+    /// An open request body: its length is not known and the engine ends it later.
+    pub(crate) fn streaming() -> Self {
+        let mut q = OutQueue::new(None);
+        q.streaming = true;
+        q
+    }
+
     pub(crate) fn new(exact: Option<u64>) -> Self {
         OutQueue {
             first: None,
@@ -201,6 +210,7 @@ impl OutQueue {
             exact,
             taken: 0,
             total: 0,
+            streaming: false,
         }
     }
 
@@ -963,8 +973,13 @@ impl Hub {
             let Some(q) = st.out(stream).filter(|q| !q.ended && !q.reset) else {
                 return Ok(false);
             };
-            q.total = q.total.saturating_add(bytes.len() as u64);
-            if q.total > ceiling {
+            let over = if q.streaming {
+                bytes.len() as u64 > ceiling
+            } else {
+                q.total = q.total.saturating_add(bytes.len() as u64);
+                q.total > ceiling
+            };
+            if over {
                 return Err(Fail::failed_because(
                     F_LIMIT,
                     "the request body is over limits.request_body_max_bytes",
