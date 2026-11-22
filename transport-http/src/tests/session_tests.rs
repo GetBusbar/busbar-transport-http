@@ -980,3 +980,138 @@ fn a_body_still_arriving_is_kept_through_the_idle_notice() {
     }
     assert_eq!(body, b"abcd", "the body was lost or desynchronised");
 }
+
+// ---- A dialled request whose body is open (no H_BODY_LEN, no END with the head) ----
+
+const SECOND: u64 = 1_000_000_000;
+
+/// The settings of an open-body test: a one second ceiling and a four byte body ceiling.
+fn tight() -> Settings {
+    Settings {
+        request_timeout: std::time::Duration::from_secs(1),
+        body_max: 4,
+        ..Settings::default()
+    }
+}
+
+/// A dialled POST of `alpn` whose head states `body_len` (or nothing) and carries no END; the first write is
+/// drained. Stream 1 is its stream.
+fn open_post(settings: Settings, alpn: &str, body_len: Option<u64>) -> (ClientSession, Vec<u8>) {
+    let mut head = Reply::new();
+    head.put_text(generic::H_METHOD, "POST").expect("fits");
+    head.put_text(generic::H_PATH, "/up").expect("fits");
+    head.put_text(generic::H_AUTHORITY, "peer.test")
+        .expect("fits");
+    if let Some(n) = body_len {
+        head.put_pod(
+            generic::H_BODY_LEN,
+            &busbar_plugin_abi::records::U64Rec { value: n },
+        )
+        .expect("fits");
+    }
+    let mut out = Reply::new();
+    let mut s = ClientSession::begin(alpn, true, settings, 1, &mut out).expect("begin");
+    let mut wire = written(&read(&out));
+    let mut out = Reply::new();
+    s.emit(2, 0, E_HEAD, (0, 0), &[head.as_bytes()], &mut out)
+        .expect("the head opens an exchange");
+    wire.extend(written(&read(&out)));
+    let mut out = Reply::new();
+    s.timer(3, &mut out).expect("timer");
+    wire.extend(written(&read(&out)));
+    (s, wire)
+}
+
+/// The far end's SETTINGS, then the head of a 200 on stream 1 that does not end it.
+fn h2_open_answer() -> Vec<u8> {
+    let mut frames = b"\x00\x00\x00\x04\x00\x00\x00\x00\x00".to_vec();
+    frames.extend_from_slice(b"\x00\x00\x01\x01\x04\x00\x00\x00\x01\x88");
+    frames
+}
+
+fn emit_to(s: &mut ClientSession, now: u64, piece: u32, bytes: &[u8]) -> Result<Answer, ()> {
+    let mut out = Reply::new();
+    s.emit(now, 1, piece, (0, 0), &blobs_of(piece, bytes), &mut out)
+        .map_err(|_| ())?;
+    Ok(read(&out))
+}
+
+fn timer_at(s: &mut ClientSession, now: u64) -> Answer {
+    let mut out = Reply::new();
+    s.timer(now, &mut out).expect("timer");
+    read(&out)
+}
+
+/// On HTTP/2 an open request body outlives `request_timeout` once the answer's head is in: the ceiling
+/// bounds the head only.
+#[test]
+fn an_open_h2_body_is_not_bounded_by_the_request_timeout_after_the_head() {
+    let (mut s, _) = open_post(tight(), "h2", None);
+    let mut out = Reply::new();
+    s.ingest(4, &h2_open_answer(), &mut out).expect("ingest");
+    assert_eq!(heads(&read(&out)), [(1, false)]);
+    assert_eq!(count(&timer_at(&mut s, 20 * SECOND), tag::STREAM_RESET), 0);
+    emit_to(&mut s, 21 * SECOND, E_BODY, b"abc").expect("a piece within the ceiling");
+    assert_eq!(count(&timer_at(&mut s, 40 * SECOND), tag::STREAM_RESET), 0);
+    emit_to(&mut s, 41 * SECOND, E_END, b"").expect("the end");
+}
+
+/// The answer's head is still bounded by `request_timeout` on an open body.
+#[test]
+fn an_open_h2_body_with_no_answer_head_times_out() {
+    let (mut s, _) = open_post(tight(), "h2", None);
+    assert_eq!(count(&timer_at(&mut s, 10 * SECOND), tag::STREAM_RESET), 1);
+}
+
+/// A request that states H_BODY_LEN keeps the ceiling over its whole exchange (as before).
+#[test]
+fn a_sized_h2_body_stays_bounded_over_the_whole_exchange() {
+    let (mut s, _) = open_post(tight(), "h2", Some(2));
+    let mut out = Reply::new();
+    s.ingest(4, &h2_open_answer(), &mut out).expect("ingest");
+    assert_eq!(count(&timer_at(&mut s, 10 * SECOND), tag::STREAM_RESET), 1);
+}
+
+/// On an open body the body ceiling holds per piece: pieces that sum past it pass, a piece past it fails.
+#[test]
+fn an_open_h2_body_ceiling_is_per_piece() {
+    let (mut s, _) = open_post(tight(), "h2", None);
+    for at in 4..7 {
+        emit_to(&mut s, at, E_BODY, b"abc").expect("each piece is within the ceiling");
+    }
+    assert!(emit_to(&mut s, 8, E_BODY, b"abcde").is_err());
+}
+
+/// A far end that takes nothing cannot grow the queue: STREAM_FULL is stated at the high-water mark.
+#[test]
+fn an_open_h2_body_states_stream_full_at_the_high_water_mark() {
+    let settings = Settings {
+        body_max: u64::MAX,
+        ..tight()
+    };
+    let (mut s, _) = open_post(settings, "h2", None);
+    let piece = vec![0u8; crate::hub::HIGH_WATER];
+    let answer = emit_to(&mut s, 4, E_BODY, &piece).expect("a piece");
+    assert_eq!(count(&answer, tag::STREAM_FULL), 1);
+}
+
+/// HTTP/1.1 keeps today's behaviour: a chunked body, a ceiling over the sum, `request_timeout` over the
+/// whole exchange.
+#[test]
+fn an_h1_body_without_a_length_stays_chunked_and_bounded_over_the_whole_exchange() {
+    let (mut s, mut wire) = open_post(tight(), "http/1.1", None);
+    wire.extend(written(
+        &emit_to(&mut s, 4, E_BODY, b"abc").expect("a piece within the ceiling"),
+    ));
+    wire.extend(written(&timer_at(&mut s, 5)));
+    assert!(
+        String::from_utf8_lossy(&wire)
+            .to_ascii_lowercase()
+            .contains("transfer-encoding: chunked"),
+        "{}",
+        String::from_utf8_lossy(&wire)
+    );
+    assert!(emit_to(&mut s, 6, E_BODY, b"ab").is_err());
+    let (mut s, _) = open_post(tight(), "http/1.1", None);
+    assert_eq!(count(&timer_at(&mut s, 10 * SECOND), tag::STREAM_RESET), 1);
+}
