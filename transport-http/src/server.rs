@@ -83,7 +83,8 @@ pub struct ServerSession {
     /// The last four bytes read, the latest lowest (`None`: none yet): whether what was read is whole
     /// messages, for the idle notice.
     tail: Option<u32>,
-    /// The idle notice let go of hyper's connection: it is made again by the next `ingest` or `timer`.
+    /// The idle notice let go of hyper's connection, or a plain conn's `begin` made none: it is made by the
+    /// next `ingest` or `timer`.
     retired: Option<Retired>,
 }
 
@@ -358,6 +359,10 @@ impl ServerSession {
     /// `alpn` is what the listener's TLS negotiated. The session multiplexes only when that is `h2`: a
     /// cleartext conn that then opens with the HTTP/2 preface is served, and the engine bounds it by not
     /// reading the socket (exact for the conn as a whole), since no window was stated for it at `begin`.
+    ///
+    /// Only a multiplexing conn is served at once (its preface leaves with this answer, and its connection
+    /// is never let go). Any other conn holds no hyper connection until its first byte: it begins as the idle
+    /// notice leaves a conn that has read nothing, and `ingest` (or `timer`) makes the connection.
     pub fn begin(
         alpn: &str,
         tls: bool,
@@ -367,7 +372,15 @@ impl ServerSession {
         let multiplex = alpn == "h2";
         let mut mio = MemIo::new();
         let hub = Hub::new(mio.executor(), mio.labels());
-        serve(&mut mio, &hub, tls, multiplex, false);
+        let retired = if multiplex {
+            serve(&mut mio, &hub, tls, multiplex, false);
+            None
+        } else {
+            Some(Retired {
+                since: None,
+                http1: false,
+            })
+        };
         let session = if multiplex {
             SessionRec {
                 flags: S_MULTIPLEX,
@@ -385,7 +398,7 @@ impl ServerSession {
             multiplex,
             raw: Reply::new().into_scratch(RAW_MAX).ok(),
             tail: None,
-            retired: None,
+            retired,
         })
     }
 
