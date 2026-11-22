@@ -742,6 +742,28 @@ fn an_idle_conn_with_no_byte_lets_go_and_still_reads_either_protocol() {
     assert_eq!(heads(&ingest(&mut s, 3, &opening)), [(1, true)]);
 }
 
+/// SPEED-CONNMEM-S1: a plain conn just accepted holds no hyper connection (no builder, no serving task, no
+/// service, no h1 buffers): it is made at the conn's first byte, which still chooses the protocol (HTTP/1.1
+/// or the HTTP/2 preface).
+#[test]
+fn an_accepted_plain_conn_holds_no_hyper_connection_until_its_first_byte() {
+    let mut s = accepted(1);
+    assert_eq!(
+        s.holders(),
+        1,
+        "begin made hyper's connection before the conn's first byte"
+    );
+    assert_eq!(heads(&ingest(&mut s, 2, GET)), [(1, true)]);
+    assert!(s.holders() > 1, "the first byte made no hyper connection");
+
+    let mut s = accepted(1);
+    assert_eq!(s.holders(), 1);
+    let mut opening =
+        b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00".to_vec();
+    opening.extend(h2_get(1));
+    assert_eq!(heads(&ingest(&mut s, 2, &opening)), [(1, true)]);
+}
+
 /// HTTP/2 keeps its connection through the notice: its settings and header tables live in it.
 #[test]
 fn an_idle_h2_conn_keeps_its_connection() {
