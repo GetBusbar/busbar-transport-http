@@ -37,7 +37,7 @@ use std::task::Poll;
 use std::time::Duration;
 
 use busbar_plugin_abi::fail::{failed::F_LIMIT, refused, Fail};
-use busbar_plugin_abi::kinds::transport::transport::{tag, StreamFlow, SH_END_STREAM};
+use busbar_plugin_abi::kinds::transport::transport::{tag, StreamFlow, CR_REVOKED, SH_END_STREAM};
 use busbar_plugin_abi::memio::records::{
     self, piece, SessionRec, RESET_NOT_PROCESSED, S_MULTIPLEX,
 };
@@ -386,6 +386,10 @@ impl ClientSession {
             // Dropping the sender ends the conn when its streams do: an h2 conn says GOAWAY, an HTTP/1.1
             // conn has nothing to say.
             piece::CLOSE => {
+                // CR_REVOKED: nothing in flight may finish; any other reason lets the exchanges end.
+                if arg == CR_REVOKED {
+                    self.hub.abort_all();
+                }
                 self.hub.lock().sender = None;
                 return finish(&mut self.mio, &self.hub, out, now, Call::Goodbye);
             }

@@ -959,10 +959,9 @@ impl Hub {
         }
     }
 
-    /// The CLOSE piece with reason CR_REVOKED on an accepted conn: every open stream is ended as the RESET
-    /// piece ends one ([`State::abort`]: a held response errors out, which is RST_STREAM on HTTP/2 and a
-    /// dropped conn on HTTP/1.1), then the conn says goodbye as for any CLOSE.
-    pub(crate) fn revoke(&self) {
+    /// Ends every open stream as the RESET piece ends one ([`State::abort`]: a held response errors out,
+    /// which is RST_STREAM on HTTP/2 and a dropped conn on HTTP/1.1).
+    pub(crate) fn abort_all(&self) {
         let wakers: Vec<Waker> = {
             let mut st = self.lock();
             let open: Vec<u64> = st.stream_ids().collect();
@@ -971,6 +970,12 @@ impl Hub {
         for w in wakers {
             w.wake();
         }
+    }
+
+    /// The CLOSE piece with reason CR_REVOKED on an accepted conn: every open stream is ended
+    /// ([`Hub::abort_all`]), then the conn says goodbye as for any CLOSE.
+    pub(crate) fn revoke(&self) {
+        self.abort_all();
         self.close();
     }
 
