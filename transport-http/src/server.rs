@@ -35,7 +35,7 @@ use std::time::Duration;
 
 use busbar_plugin_abi::fail::{refused, Fail};
 use busbar_plugin_abi::kinds::transport::transport::{
-    tag, StreamFlow, E_REFUSE_HEAD_SENT, SH_END_STREAM,
+    tag, StreamFlow, CR_REVOKED, E_REFUSE_HEAD_SENT, SH_END_STREAM,
 };
 use busbar_plugin_abi::memio::records::{piece, SessionRec, S_MULTIPLEX};
 use busbar_plugin_abi::memio::MemIo;
@@ -548,7 +548,13 @@ impl ServerSession {
         }
         match pieces {
             piece::CLOSE => {
-                self.hub.close();
+                // CR_REVOKED: the conn's credential or grant is gone, so nothing in flight may finish.
+                // Any other reason (CR_DRAIN) lets an answer being written finish.
+                if arg == CR_REVOKED {
+                    self.hub.revoke();
+                } else {
+                    self.hub.close();
+                }
                 return finish(&mut self.mio, &self.hub, out, now, Call::Goodbye);
             }
             piece::RESET => self.hub.abort(stream)?,
