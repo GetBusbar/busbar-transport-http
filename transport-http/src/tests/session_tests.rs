@@ -1143,3 +1143,60 @@ fn h2_drain_close_lets_a_held_response_stream_finish() {
         "the stream was reset: {seen:?}"
     );
 }
+
+/// A dialled HTTP/1.1 exchange whose chunked answer is held: head and one chunk in, the final chunk not yet.
+fn dialled_held() -> ClientSession {
+    let (mut s, _) = dialled("http/1.1", false, SH_END_STREAM, &dial_head("/held"));
+    let mut out = Reply::new();
+    s.ingest(
+        4,
+        b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n4\r\npart\r\n",
+        &mut out,
+    )
+    .expect("ingest");
+    let answer = read(&out);
+    assert_eq!(heads(&answer), [(1, false)]);
+    assert_eq!(count(&answer, tag::STREAM_END), 0);
+    s
+}
+
+/// The engine's CLOSE for a dialled conn, then the far end's final chunk and one timer pump: every record
+/// written for the engine after the CLOSE.
+fn dialled_close_then_end(s: &mut ClientSession, reason: u32) -> Answer {
+    let mut out = Reply::new();
+    s.emit(5, 0, piece::CLOSE, (reason, 0), &[], &mut out)
+        .expect("a dialled session takes CLOSE");
+    let mut answer = read(&out);
+    let mut out = Reply::new();
+    s.ingest(6, b"4\r\nmore\r\n0\r\n\r\n", &mut out)
+        .expect("ingest");
+    answer.extend(read(&out));
+    let mut out = Reply::new();
+    s.timer(7, &mut out).expect("timer");
+    answer.extend(read(&out));
+    answer
+}
+
+/// A dialled conn: CR_REVOKED on a held answer ends the exchange, so the far end's final chunk never completes it.
+#[test]
+fn dialled_revoked_close_ends_a_held_answer_without_completing_it() {
+    let mut s = dialled_held();
+    let answer = dialled_close_then_end(&mut s, CR_REVOKED);
+    assert_eq!(
+        count(&answer, tag::STREAM_END),
+        0,
+        "the answer completed: {answer:?}"
+    );
+}
+
+/// A dialled conn: CR_DRAIN lets the held answer finish.
+#[test]
+fn dialled_drain_close_lets_a_held_answer_finish() {
+    let mut s = dialled_held();
+    let answer = dialled_close_then_end(&mut s, CR_DRAIN);
+    assert_eq!(
+        count(&answer, tag::STREAM_END),
+        1,
+        "the answer did not complete: {answer:?}"
+    );
+}
