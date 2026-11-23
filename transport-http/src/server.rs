@@ -122,7 +122,10 @@ fn serve(mio: &mut MemIo, hub: &Arc<Hub>, tls: bool, multiplex: bool, http1_only
     let task_hub = hub.clone();
     mio.spawn(async move {
         let mut builder = auto::Builder::new(exec);
-        if http1_only {
+        if multiplex {
+            // ALPN already selected HTTP/2: send SETTINGS without waiting to sniff the peer's preface.
+            builder = builder.http2_only();
+        } else if http1_only {
             builder = builder.http1_only();
         }
         builder.labels(sink);
