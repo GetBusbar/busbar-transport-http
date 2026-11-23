@@ -1304,6 +1304,29 @@ fn h2_request_body_cut_sends_cancel_before_or_after_the_response_ends() {
     }
 }
 
+/// An HTTP/2 request body with a stated length whose END comes in a later emit than its bytes: its one DATA
+/// waits for END and carries END_STREAM; no empty DATA follows it.
+#[test]
+fn a_sized_h2_body_given_before_its_end_is_one_data_with_end_stream() {
+    let (mut s, _) = open_post(tight(), "h2", Some(4));
+    let mut wire = written(&emit_to(&mut s, 4, E_BODY, b"abcd").expect("the body"));
+    wire.extend(written(&timer_at(&mut s, 5)));
+    assert!(
+        !frames(&wire)
+            .iter()
+            .any(|(ty, _, id, _)| *ty == DATA && *id == 1),
+        "the last DATA left before the engine's END: {:?}",
+        frames(&wire)
+    );
+    let mut wire = written(&emit_to(&mut s, 6, E_END, b"").expect("the end"));
+    wire.extend(written(&timer_at(&mut s, 7)));
+    let data: Vec<_> = frames(&wire)
+        .into_iter()
+        .filter(|(ty, _, id, _)| *ty == DATA && *id == 1)
+        .collect();
+    assert_eq!(data, [(DATA, END_STREAM, 1, b"abcd".as_slice())]);
+}
+
 #[test]
 fn h2_internal_fault_after_the_response_head_sends_internal_error() {
     use busbar_plugin_abi::kinds::transport::transport::E_REFUSE_HEAD_SENT;
