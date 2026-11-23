@@ -734,7 +734,7 @@ impl ServerSession {
                 }
                 return finish(&mut self.mio, &self.hub, out, now, Call::Goodbye);
             }
-            piece::RESET => self.hub.abort(stream)?,
+            piece::RESET => self.hub.reset(stream, arg)?,
             piece::REFUSE => {
                 self.refuse(stream, arg, blobs.first().copied().unwrap_or_default())?
             }
@@ -780,7 +780,7 @@ impl ServerSession {
             .flatten();
         if unanswered.is_none() {
             drop(st);
-            return self.hub.abort(stream);
+            return self.hub.abort_refused(stream, arg);
         }
         st.body(stream, OutQueue::whole(Bytes::copy_from_slice(text)));
         let mut resp = Response::new(OutBody::new(self.hub.clone(), stream, true));

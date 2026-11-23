@@ -413,9 +413,9 @@ impl ClientSession {
                 self.hub.lock().sender = None;
                 return finish(&mut self.mio, &self.hub, out, now, Call::Goodbye);
             }
-            // A dial states no refusal of its own: the engine ending the exchange refused is a reset on
-            // this wire.
-            piece::RESET | piece::REFUSE => self.hub.abort(stream)?,
+            piece::RESET => self.hub.reset(stream, arg)?,
+            // A dial has no response to write for a refusal. End the request body instead.
+            piece::REFUSE => self.hub.abort_refused(stream, arg)?,
             piece::CONSUMED => {
                 if !self.h2 {
                     return Err(refuse(

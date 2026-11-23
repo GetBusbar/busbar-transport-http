@@ -22,7 +22,7 @@ crate-type = ["rlib"]
 # Feature `memio`: the SDK's hyper helper (the in-plugin executor and byte pipes, the label sink, the records
 # of the output model); the plugin's busbar closure stays busbar-plugin-abi and nothing else.
 busbar-plugin-abi = { workspace = true, features = ["memio"] }
-# Reads an HTTP/2 failure's reason, to tell a refused stream (not processed) from a failed one.
+# Carries the HTTP/2 reset reason on outbound body errors and reads the peer's reason on failure.
 h2 = { workspace = true }
 bytes = { workspace = true }
 # The accepted side is hyper's HTTP/1.1 or HTTP/2 server, chosen per conn by `server.rs` (ALPN, else the h2
