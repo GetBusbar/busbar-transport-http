@@ -1233,11 +1233,11 @@ fn held(s: &mut ServerSession, stream: u64) -> Vec<u8> {
     wire
 }
 
-/// The HTTP/2 frames of `wire`: `(type, flags, stream)` each.
-fn frames(wire: &[u8]) -> Vec<(u8, u8, u32)> {
+/// The HTTP/2 frames of `wire`: (type, flags, stream, payload).
+fn frames(wire: &[u8]) -> Vec<(u8, u8, u32, &[u8])> {
     let mut found = Vec::new();
     let mut at = 0;
-    while at + 9 <= wire.len() {
+    while at < wire.len() {
         let len = (usize::from(wire[at]) << 16)
             | (usize::from(wire[at + 1]) << 8)
             | usize::from(wire[at + 2]);
@@ -1247,7 +1247,7 @@ fn frames(wire: &[u8]) -> Vec<(u8, u8, u32)> {
             wire[at + 7],
             wire[at + 8],
         ]);
-        found.push((wire[at + 3], wire[at + 4], id));
+        found.push((wire[at + 3], wire[at + 4], id, &wire[at + 9..at + 9 + len]));
         at += 9 + len;
     }
     found
@@ -1256,6 +1256,71 @@ fn frames(wire: &[u8]) -> Vec<(u8, u8, u32)> {
 const DATA: u8 = 0x0;
 const RST_STREAM: u8 = 0x3;
 const END_STREAM: u8 = 0x1;
+
+/// The peer sees one reset with the expected reason and no more DATA on stream 1 after the cut.
+fn assert_body_reset(wire: &[u8], reason: h2::Reason) {
+    let seen = frames(wire);
+    let resets: Vec<_> = seen
+        .iter()
+        .filter(|(ty, _, id, _)| *ty == RST_STREAM && *id == 1)
+        .map(|(_, _, _, payload)| u32::from_be_bytes((*payload).try_into().expect("reset code")))
+        .collect();
+    assert_eq!(resets, [u32::from(reason)], "frames: {seen:?}");
+    assert!(
+        !seen.iter().any(|(ty, _, id, _)| *ty == DATA && *id == 1),
+        "DATA after the cut: {seen:?}"
+    );
+}
+
+#[test]
+fn h2_request_body_cut_sends_cancel_before_or_after_the_response_ends() {
+    for response_ended in [false, true] {
+        let (mut s, _) = open_post(tight(), "h2", None);
+        let body = emit_to(&mut s, 4, E_BODY, b"part").expect("request body");
+        let mut wire = written(&body);
+        wire.extend(written(&timer_at(&mut s, 5)));
+        assert!(frames(&wire).contains(&(DATA, 0, 1, b"part".as_slice())));
+
+        let mut out = Reply::new();
+        let response = if response_ended {
+            // SETTINGS then HEADERS, END_HEADERS | END_STREAM, literal :status 503.
+            b"\x00\x00\x00\x04\x00\x00\x00\x00\x00\x00\x00\x05\x01\x05\x00\x00\x00\x01\x08\x03503"
+                .to_vec()
+        } else {
+            h2_open_answer()
+        };
+        s.ingest(6, &response, &mut out).expect("response");
+        let answer = read(&out);
+        assert_eq!(heads(&answer), [(1, response_ended)]);
+        assert!(
+            frames(&written(&answer))
+                .iter()
+                .all(|(ty, _, id, _)| *id != 1 || !matches!(*ty, RST_STREAM | DATA)),
+            "the response ended or reset the request before the cut"
+        );
+        let mut wire = written(&emit_to(&mut s, 7, E_RESET, b"").expect("caller cut"));
+        wire.extend(written(&timer_at(&mut s, 8)));
+        assert_body_reset(&wire, h2::Reason::CANCEL);
+    }
+}
+
+#[test]
+fn h2_internal_fault_after_the_response_head_sends_internal_error() {
+    use busbar_plugin_abi::kinds::transport::transport::E_REFUSE_HEAD_SENT;
+
+    let (mut s, _) = h2_conn();
+    held(&mut s, 1);
+    let mut wire = written(&emit(
+        &mut s,
+        6,
+        1,
+        E_REFUSE,
+        500 | E_REFUSE_HEAD_SENT,
+        b"internal fault",
+    ));
+    wire.extend(written(&pump(&mut s, 7)));
+    assert_body_reset(&wire, h2::Reason::INTERNAL_ERROR);
+}
 
 fn h2_conn() -> (ServerSession, Vec<u8>) {
     let mut s = accepted(1);
@@ -1315,23 +1380,11 @@ fn h1_drain_close_lets_a_held_response_finish() {
 /// HTTP/2: CR_REVOKED on a held response resets its stream (RST_STREAM), and no DATA ends it.
 #[test]
 fn h2_revoked_close_resets_a_held_response_stream() {
-    let (mut s, mut wire) = h2_conn();
-    wire.extend(held(&mut s, 1));
+    let (mut s, _) = h2_conn();
+    held(&mut s, 1);
     let mut answer = close(&mut s, 6, CR_REVOKED);
     answer.extend(pump(&mut s, 7));
-    wire.extend(written(&answer));
-    let seen = frames(&wire);
-    assert!(
-        seen.contains(&(RST_STREAM, 0, 1))
-            || seen.iter().any(|(t, _, id)| *t == RST_STREAM && *id == 1),
-        "stream 1 was not reset: {seen:?}"
-    );
-    assert!(
-        !seen
-            .iter()
-            .any(|(t, f, id)| *t == DATA && f & END_STREAM != 0 && *id == 1),
-        "the body completed: {seen:?}"
-    );
+    assert_body_reset(&written(&answer), h2::Reason::CANCEL);
 }
 
 /// HTTP/2: CR_DRAIN (GOAWAY) lets the held response stream finish.
@@ -1347,11 +1400,13 @@ fn h2_drain_close_lets_a_held_response_stream_finish() {
     let seen = frames(&wire);
     assert!(
         seen.iter()
-            .any(|(t, f, id)| *t == DATA && f & END_STREAM != 0 && *id == 1),
+            .any(|(t, f, id, _)| *t == DATA && f & END_STREAM != 0 && *id == 1),
         "the body did not complete: {seen:?}"
     );
     assert!(
-        !seen.iter().any(|(t, _, id)| *t == RST_STREAM && *id == 1),
+        !seen
+            .iter()
+            .any(|(t, _, id, _)| *t == RST_STREAM && *id == 1),
         "the stream was reset: {seen:?}"
     );
 }
