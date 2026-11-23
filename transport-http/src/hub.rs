@@ -28,7 +28,8 @@ use busbar_plugin_abi::fail::{
     Fail,
 };
 use busbar_plugin_abi::kinds::transport::transport::{
-    tag, CloseRec, StreamBody, StreamFlow, StreamHead, WakeAt, CLOSE_GRACEFUL, SH_END_STREAM,
+    tag, CloseRec, StreamBody, StreamFlow, StreamHead, WakeAt, CLOSE_GRACEFUL, RESET_STALLED,
+    SH_END_STREAM,
 };
 use busbar_plugin_abi::memio::records::{
     self, SessionRec, StreamReset, WireEnd, END_FAILED, END_FLUSH, END_NO_BODY, END_SHUTDOWN,
@@ -176,7 +177,7 @@ pub(crate) struct OutQueue {
     queued: usize,
     ended: bool,
     trailers: Option<HeaderMap>,
-    reset: bool,
+    reset: Option<h2::Reason>,
     waker: Option<Waker>,
     full: bool,
     /// The body's whole length when the engine stated it (H_BODY_LEN).
@@ -204,7 +205,7 @@ impl OutQueue {
             queued: 0,
             ended: false,
             trailers: None,
-            reset: false,
+            reset: None,
             waker: None,
             full: false,
             exact,
@@ -713,7 +714,7 @@ impl State {
     /// abort on the wire), what was told for it and not yet written is taken back, and its tasks are no
     /// longer heard. A message that never reached hyper, or that hyper had already finished, fails here;
     /// one hyper is still writing fails when hyper gives it up (RST_STREAM, or the conn going).
-    pub(crate) fn abort(&mut self, stream: u64) -> Option<Waker> {
+    fn abort(&mut self, stream: u64, reason: h2::Reason) -> Option<Waker> {
         self.events.retain(|e| e.stream() != stream);
         let s = self.streams.get_mut(&stream)?;
         s.quiet = true;
@@ -724,7 +725,7 @@ impl State {
             asker.wake();
         }
         let waker = s.out.as_mut().and_then(|q| {
-            q.reset = true;
+            q.reset = Some(reason);
             q.waker.take()
         });
         let reader = s.reader.take();
@@ -745,8 +746,8 @@ impl State {
         waker
     }
 
-    /// A dialled exchange is over (`reset`: how it failed): what the engine still queues for its request
-    /// goes nowhere. A request that never got a stream on the wire fails here.
+    /// The response side of a dialled exchange is over (`reset`: how it failed).
+    /// A request that never got a stream on the wire fails here.
     pub(crate) fn exchanged(&mut self, stream: u64, reset: Option<(u32, u32)>) {
         if let Some((code, flags)) = reset {
             self.tell(Event::Reset {
@@ -756,7 +757,11 @@ impl State {
             });
         }
         if let Some(s) = self.streams.get_mut(&stream) {
-            s.out = None;
+            // HTTP/2 is full duplex. A completed response leaves its request body with the
+            // engine until END or RESET, including a cut after an upstream refusal.
+            if !self.h2 || reset.is_some() {
+                s.out = None;
+            }
             if !s.wire.ended && !s.wire.handed {
                 s.wire.ended = true;
                 self.ends.push(WireEnd {
@@ -975,7 +980,9 @@ impl Hub {
         let wakers: Vec<Waker> = {
             let mut st = self.lock();
             let open: Vec<u64> = st.stream_ids().collect();
-            open.into_iter().filter_map(|id| st.abort(id)).collect()
+            open.into_iter()
+                .filter_map(|id| st.abort(id, h2::Reason::CANCEL))
+                .collect()
         };
         for w in wakers {
             w.wake();
@@ -998,7 +1005,7 @@ impl Hub {
             if !st.given(stream, bytes.len()) {
                 return Ok(false);
             }
-            let Some(q) = st.out(stream).filter(|q| !q.ended && !q.reset) else {
+            let Some(q) = st.out(stream).filter(|q| !q.ended && q.reset.is_none()) else {
                 return Ok(false);
             };
             let over = if q.streaming {
@@ -1058,12 +1065,32 @@ impl Hub {
         Ok(())
     }
 
+    /// RESET with code zero is the caller's cancel. A stall cut uses a transport-neutral code.
+    pub(crate) fn reset(&self, stream: u64, code: u32) -> Result<(), Fail> {
+        let reason = match code {
+            0 | RESET_STALLED => h2::Reason::CANCEL,
+            code => h2::Reason::from(code),
+        };
+        self.abort(stream, reason)
+    }
+
+    /// A refusal that cannot be sent as a response aborts the body. The low 16 bits carry its status.
+    pub(crate) fn abort_refused(&self, stream: u64, arg: u32) -> Result<(), Fail> {
+        let reason = if arg & 0xffff == u32::from(http::StatusCode::INTERNAL_SERVER_ERROR.as_u16())
+        {
+            h2::Reason::INTERNAL_ERROR
+        } else {
+            h2::Reason::CANCEL
+        };
+        self.abort(stream, reason)
+    }
+
     /// The engine ended the stream ([`State::abort`]).
-    pub(crate) fn abort(&self, stream: u64) -> Result<(), Fail> {
+    fn abort(&self, stream: u64, reason: h2::Reason) -> Result<(), Fail> {
         let waker = {
             let mut st = self.lock();
             st.known(stream)?;
-            st.abort(stream)
+            st.abort(stream, reason)
         };
         if let Some(w) = waker {
             w.wake();
@@ -1168,7 +1195,7 @@ impl Drop for Live {
     }
 }
 
-/// A body hyper aborts the stream on.
+/// An accepted request ended before the engine supplied a response.
 #[derive(Debug)]
 pub(crate) struct Aborted;
 
@@ -1210,12 +1237,12 @@ impl OutBody {
 
 impl Body for OutBody {
     type Data = Bytes;
-    type Error = Aborted;
+    type Error = h2::Error;
 
     fn poll_frame(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, Aborted>>> {
+    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
         let this = &mut *self;
         let id = this.id;
         let mut guard = this.hub.lock();
@@ -1230,9 +1257,9 @@ impl Body for OutBody {
             this.done = true;
             return Poll::Ready(None);
         };
-        if q.reset {
+        if let Some(reason) = q.reset {
             s.out = None;
-            return Poll::Ready(Some(Err(Aborted)));
+            return Poll::Ready(Some(Err(reason.into())));
         }
         if let Some(chunk) = q.pop() {
             q.queued -= chunk.len();
@@ -1257,7 +1284,7 @@ impl Body for OutBody {
         self.hub
             .lock()
             .out(self.id)
-            .is_none_or(|q| q.drained() && q.trailers.is_none() && !q.reset)
+            .is_none_or(|q| q.drained() && q.trailers.is_none() && q.reset.is_none())
     }
 
     fn size_hint(&self) -> SizeHint {
