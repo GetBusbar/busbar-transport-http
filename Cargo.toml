@@ -3,15 +3,15 @@
 # RENDERED by `busbar-release plugin heal`, in part: only the block between the BEGIN and END RENDERED
 # markers in [patch.crates-io], and core's git rows. That block is core's root [patch.crates-io]
 # (GetBusbar/busbar Cargo.toml at the `.busbar-ref` revision), the rows this Cargo.lock reaches; core's
-# crates are named https://github.com/GetBusbar/busbar, branch = "green" (CI fetches it from the forge
-# and moves them to green's head before it builds). Heal rewrites both, so a hand edit is overwritten.
+# crates are named https://github.com/GetBusbar/busbar, pinned by rev c7d7883cd987e0611ae46d14ce8242a9f06325e0 (CI fetches it from the forge
+# and builds that rev). Heal rewrites both, so a hand edit is overwritten.
 # Everything else in this file is this repository's own.
 #
 # One repo per plugin, every repo a twin: this workspace is exactly two crates, the logic (the rlib a
 # busbar build links) and the thin cdylib that packages it as a droppable `kind: transport` plugin
 # (crate `busbar-transport-http-plugin`). Its runtime busbar dependency is busbar-plugin-abi; busbar-plugin-test
 # is dev-only for ordinary linked and dropped-in tests. All Git dependencies on
-# GetBusbar/busbar follow the engine branch `green`; no sibling-checkout path dependency ships in any manifest.
+# GetBusbar/busbar are pinned to a landed engine rev; no sibling-checkout path dependency ships in any manifest.
 #
 # THIRD-PARTY VERSIONS ARE THE FLEET'S, NOT THIS REPO'S. The table below is busbar's own root
 # `[workspace.dependencies]` (third-party rows) at busbar 767e236d8b98e04805366b11dac31446d7723dba, followed by the plugin-only rows
@@ -63,8 +63,8 @@ large_stack_arrays = "deny"
 large_futures = "deny"
 
 [workspace.dependencies]
-busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", branch = "green" }
-busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", branch = "green" }
+busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "02ccafbfa09d8624f382574798868a8d6e7e27fd" }
+busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "02ccafbfa09d8624f382574798868a8d6e7e27fd" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"
@@ -168,7 +168,7 @@ ulid = "1"
 # busbar fleet/deps.toml [git-sources], at 767e236d8b98e04805366b11dac31446d7723dba: the crates.io crates this repo
 # takes from reviewed forks, each at a pinned commit (the row's reason is reviewed there).
 [patch.crates-io]
-# BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar green Cargo.toml [patch.crates-io], the rows this Cargo.lock reaches; a hand edit inside is overwritten
+# BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar Cargo.toml at the pinned rev [patch.crates-io], the rows this Cargo.lock reaches; a hand edit inside is overwritten
 # Adopted funded TLS output/ticket storage and actual wire provenance.
 rustls = { git = "https://github.com/MattJackson/rustls", rev = "02181ad51e81f9cb33a0648117b03039274716a3" }
 # Native HTTP allocation projection and serializer provenance (adopted transport cohort).
@@ -190,4 +190,4 @@ olpc-cjson = { git = "https://github.com/MattJackson/olpc-cjson", rev = "0a96a65
 # END RENDERED by `busbar-release plugin heal`
 # The one crypto backend: busbar-crypto names it by the GitHub URL; point it at the pinned core's tree.
 [patch.'https://github.com/GetBusbar/busbar']
-busbar-crypto-backend = { git = "https://github.com/GetBusbar/busbar.git", branch = "green", version = "=1.6.0" }
+busbar-crypto-backend = { git = "https://github.com/GetBusbar/busbar.git", rev = "02ccafbfa09d8624f382574798868a8d6e7e27fd", version = "=1.6.0" }
