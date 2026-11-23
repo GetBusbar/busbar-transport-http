@@ -12,6 +12,7 @@
       "default": false
     },
     "limits.upstream_request_timeout_secs": {
+      "description": "Bounds each dialled exchange from its head through the end of its response body. On an HTTP/2 request whose body is open (no length stated, no end with the head) it bounds only the wait for the response head; the engine bounds the rest.",
       "type": "integer",
       "minimum": 1,
       "maximum": 18446744073709551615,
@@ -19,6 +20,7 @@
       "x-busbar-integer-token": "unsigned"
     },
     "limits.request_body_max_bytes": {
+      "description": "Bounds a dialled request body: its whole length, or on an open HTTP/2 request body (no length stated, no end with the head) each piece the engine emits.",
       "type": "integer",
       "minimum": 1,
       "maximum": 18446744073709551615,
