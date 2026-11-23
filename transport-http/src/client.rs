@@ -160,7 +160,16 @@ fn failure(err: &hyper::Error) -> (u32, u32) {
 }
 
 /// One exchange, from the request to the response body's end. `Err` = it failed on the wire.
-async fn run(hub: &Hub, id: u64, req: Request<OutBody>, credit: bool) -> Result<(), (u32, u32)> {
+///
+/// `head_limit`: the request's body is open (the engine ends it later), so the instance's ceiling bounds the
+/// response head only; the body and the answer's body are the engine's to bound.
+async fn run(
+    hub: &Hub,
+    id: u64,
+    req: Request<OutBody>,
+    credit: bool,
+    head_limit: Option<&mut std::pin::Pin<Box<dyn hyper::rt::Sleep>>>,
+) -> Result<(), (u32, u32)> {
     // A request that never reached hyper's writer (the conn was over, or went before it was ready) was
     // not acted on by anyone; an answer whose head cannot be read was.
     let never = (RESET_PROTOCOL, RESET_NOT_PROCESSED);
@@ -170,7 +179,11 @@ async fn run(hub: &Hub, id: u64, req: Request<OutBody>, credit: bool) -> Result<
         Sender::H2(mut sender) => {
             // Handed to hyper in this order: the label sink is told the wire stream of each, in order.
             hub.lock().next_request(id);
-            sender.send_request(req).await
+            let sent = sender.send_request(req);
+            match head_limit {
+                Some(sleep) => within(sleep, sent).await.ok_or((RESET_TIMEOUT, 0))?,
+                None => sent.await,
+            }
         }
         Sender::H1(mut sender) => {
             sender.ready().await.map_err(|_| never)?;
@@ -227,10 +240,16 @@ async fn exchange(
     timer: MemTimer,
     limit: Duration,
     credit: bool,
+    open: bool,
 ) {
     let (hub, id) = (&*live.hub, live.id);
     let mut sleep = timer.sleep(limit);
-    let reset = match within(&mut sleep, run(hub, id, req, credit)).await {
+    let done = if open {
+        Some(run(hub, id, req, credit, Some(&mut sleep)).await)
+    } else {
+        within(&mut sleep, run(hub, id, req, credit, None)).await
+    };
+    let reset = match done {
         Some(Ok(())) => None,
         Some(Err(how)) => Some(how),
         None => Some((RESET_TIMEOUT, 0)),
@@ -360,7 +379,8 @@ impl ClientSession {
                         "a request head opens a stream: it comes on stream 0",
                     ));
                 }
-                let Some(id) = self.open(whole, next()?)? else {
+                let ended = pieces & piece::END != 0;
+                let Some(id) = self.open(whole, ended, next()?)? else {
                     // Busy: no stream opened, nothing written, nothing of the head kept. Not a fault: the
                     // engine opens the request on another connection.
                     records::put_stream_busy(out)?;
@@ -435,8 +455,13 @@ impl ClientSession {
     }
 
     /// Opens an exchange from the engine's request head. `Ok(None)`: the session cannot carry it now
-    /// (STREAM_BUSY). `whole`: the head is the whole request.
-    fn open(&mut self, whole: bool, bytes: &[u8]) -> Result<Option<u64>, Fail> {
+    /// (STREAM_BUSY). `whole`: the head is the whole request. `ended`: END came with the head.
+    ///
+    /// A head with no H_BODY_LEN and no END on an HTTP/2 session opens a body of unknown length: its
+    /// pieces are DATA frames, the ceiling holds per piece, and the request ceiling bounds only the answer's
+    /// head. HTTP/1.1 keeps the whole-exchange ceiling and a chunked body (the engine refuses an open body
+    /// on a session without S_MULTIPLEX).
+    fn open(&mut self, whole: bool, ended: bool, bytes: &[u8]) -> Result<Option<u64>, Fail> {
         // Busy is decided before anything of the head is read: nothing of it is kept.
         {
             let st = self.hub.lock();
@@ -471,11 +496,14 @@ impl ClientSession {
             }
         }
 
+        let open = self.h2 && !whole && !ended && head.body_len.is_none();
         let id = {
             let mut st = self.hub.lock();
             st.active += 1;
             let queue = if whole {
                 OutQueue::empty()
+            } else if open {
+                OutQueue::streaming()
             } else {
                 OutQueue::new(head.body_len)
             };
@@ -506,6 +534,7 @@ impl ClientSession {
             self.mio.timer(),
             self.settings.request_timeout,
             self.h2,
+            open,
         ));
         Ok(Some(id))
     }
