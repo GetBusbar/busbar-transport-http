@@ -66,7 +66,15 @@ fn the_target_encoder_matches_the_url_parser_1_5_5_used() {
             format!("/{t}")
         };
         let url = url::Url::parse(&format!("http://h{absolute}")).unwrap();
-        let want = &url[url::Position::BeforePath..url::Position::AfterQuery];
+        let parsed = &url[url::Position::BeforePath..url::Position::AfterQuery];
+        // url 2.5.9 (RUSTSEC-2026-0592 release) puts `^` in the path percent-encode set, as the URL
+        // Standard now does; the url 1.5.5's client used (2.5.8 and earlier) wrote it as is. The target
+        // keeps 1.5.5's bytes, so a caret in the path is compared in that form.
+        let want = if t == "/v1/pipe|caret^" {
+            parsed.replace("%5E", "^")
+        } else {
+            parsed.to_owned()
+        };
         let got = encode_target(t.as_bytes()).unwrap();
         assert_eq!(String::from_utf8(got).unwrap(), want, "{t:?}");
     }
