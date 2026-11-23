@@ -248,6 +248,19 @@ impl OutQueue {
         self.first.take().or_else(|| self.chunks.pop_front())
     }
 
+    /// HTTP/2 with a stated length: the oldest chunk meets the length while the engine's END has not come.
+    /// That chunk is the DATA that carries END_STREAM, so it waits for END (rule L8) instead of leaving
+    /// without the flag and leaving the end to an empty DATA of its own.
+    fn holds_last(&self) -> bool {
+        let Some(n) = self.exact else {
+            return false;
+        };
+        let front = self.first.as_ref().or_else(|| self.chunks.front());
+        !self.ended
+            && self.reset.is_none()
+            && front.is_some_and(|chunk| self.taken.saturating_add(chunk.len() as u64) >= n)
+    }
+
     /// No chunk is queued.
     fn is_empty(&self) -> bool {
         self.first.is_none() && self.chunks.is_empty()
@@ -1247,7 +1260,10 @@ impl Body for OutBody {
         let id = this.id;
         let mut guard = this.hub.lock();
         let State {
-            streams, events, ..
+            streams,
+            events,
+            h2,
+            ..
         } = &mut *guard;
         let Some(s) = streams.get_mut(&id) else {
             this.done = true;
@@ -1260,6 +1276,17 @@ impl Body for OutBody {
         if let Some(reason) = q.reset {
             s.out = None;
             return Poll::Ready(Some(Err(reason.into())));
+        }
+        // HTTP/2: the chunk that meets a stated length is the stream's last DATA and carries END_STREAM, so it
+        // waits for the engine's END. What waits is at most that chunk: the engine is told it may go on (its
+        // END follows), so a queue at its high-water mark never holds the END back.
+        if *h2 && q.holds_last() {
+            if q.full {
+                q.full = false;
+                events.push_back(Event::Writable(id));
+            }
+            q.waker = Some(cx.waker().clone());
+            return Poll::Pending;
         }
         if let Some(chunk) = q.pop() {
             q.queued -= chunk.len();
