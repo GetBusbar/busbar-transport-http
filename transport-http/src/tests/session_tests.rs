@@ -1137,3 +1137,223 @@ fn an_h1_body_without_a_length_stays_chunked_and_bounded_over_the_whole_exchange
     let (mut s, _) = open_post(tight(), "http/1.1", None);
     assert_eq!(count(&timer_at(&mut s, 10 * SECOND), tag::STREAM_RESET), 1);
 }
+
+// CR-CUT-HTTP-PROOF: what a HELD response stream does when the engine closes its conn. CR_REVOKED (the conn's
+// credential or grant is gone) must end the stream without its body completing; CR_DRAIN lets it finish.
+// The bound the client sees the end within: the CLOSE call itself and one timer pump after it (no timer wait).
+
+use busbar_plugin_abi::kinds::transport::transport::{CR_DRAIN, CR_REVOKED};
+
+/// The engine's CLOSE for the conn (stream 0, the reason as the argument): what it wrote, record by record.
+fn close(s: &mut ServerSession, now: u64, reason: u32) -> Answer {
+    let mut out = Reply::new();
+    s.emit(now, 0, piece::CLOSE, (reason, 0), &[], &mut out)
+        .expect("a server session takes CLOSE");
+    read(&out)
+}
+
+/// One timer pump: what it wrote.
+fn pump(s: &mut ServerSession, now: u64) -> Answer {
+    let mut out = Reply::new();
+    s.timer(now, &mut out).expect("timer");
+    read(&out)
+}
+
+/// A streamed (no length stated) 200 whose head and one chunk went out, its END withheld: the held response.
+fn held(s: &mut ServerSession, stream: u64) -> Vec<u8> {
+    let mut wire = written(&emit(
+        s,
+        3,
+        stream,
+        E_HEAD,
+        0,
+        status(200, &[("content-type", "text/event-stream")]).as_bytes(),
+    ));
+    wire.extend(written(&emit(s, 4, stream, E_BODY, 0, b"part")));
+    wire.extend(release(s, 5, stream));
+    wire
+}
+
+/// The HTTP/2 frames of `wire`: `(type, flags, stream)` each.
+fn frames(wire: &[u8]) -> Vec<(u8, u8, u32)> {
+    let mut found = Vec::new();
+    let mut at = 0;
+    while at + 9 <= wire.len() {
+        let len = (usize::from(wire[at]) << 16)
+            | (usize::from(wire[at + 1]) << 8)
+            | usize::from(wire[at + 2]);
+        let id = u32::from_be_bytes([
+            wire[at + 5] & 0x7f,
+            wire[at + 6],
+            wire[at + 7],
+            wire[at + 8],
+        ]);
+        found.push((wire[at + 3], wire[at + 4], id));
+        at += 9 + len;
+    }
+    found
+}
+
+const DATA: u8 = 0x0;
+const RST_STREAM: u8 = 0x3;
+const END_STREAM: u8 = 0x1;
+
+fn h2_conn() -> (ServerSession, Vec<u8>) {
+    let mut s = accepted(1);
+    let mut opening =
+        b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00".to_vec();
+    opening.extend(h2_get(1));
+    let first = ingest(&mut s, 2, &opening);
+    assert_eq!(heads(&first), [(1, true)]);
+    (s, written(&first))
+}
+
+fn h1_conn() -> ServerSession {
+    let mut s = accepted(1);
+    assert_eq!(heads(&ingest(&mut s, 2, GET)), [(1, true)]);
+    s
+}
+
+/// HTTP/1.1: CR_REVOKED on a held chunked response ends it without the last chunk, and the conn is closed.
+#[test]
+fn h1_revoked_close_ends_a_held_response_without_completing_it() {
+    let mut s = h1_conn();
+    let mut wire = held(&mut s, 1);
+    assert!(wire.ends_with(b"part\r\n"), "{:?}", dateless(&wire));
+    let mut answer = close(&mut s, 6, CR_REVOKED);
+    answer.extend(pump(&mut s, 7));
+    wire.extend(written(&answer));
+    let text = String::from_utf8_lossy(&wire).into_owned();
+    assert!(!text.ends_with("0\r\n\r\n"), "the body completed: {text:?}");
+    assert!(
+        count(&answer, tag::CLOSE) >= 1,
+        "the conn stayed open: {answer:?}"
+    );
+}
+
+/// HTTP/1.1: CR_DRAIN lets the held response finish, then closes the conn.
+#[test]
+fn h1_drain_close_lets_a_held_response_finish() {
+    let mut s = h1_conn();
+    let mut wire = held(&mut s, 1);
+    let mut answer = close(&mut s, 6, CR_DRAIN);
+    assert_eq!(
+        count(&answer, tag::CLOSE),
+        0,
+        "closed with a response held: {answer:?}"
+    );
+    answer.extend(emit(&mut s, 7, 1, E_BODY, 0, b"more"));
+    answer.extend(emit(&mut s, 8, 1, E_END, 0, b""));
+    answer.extend(pump(&mut s, 9));
+    wire.extend(written(&answer));
+    let text = String::from_utf8_lossy(&wire).into_owned();
+    assert!(
+        text.ends_with("0\r\n\r\n"),
+        "the body did not complete: {text:?}"
+    );
+    assert!(
+        count(&answer, tag::CLOSE) >= 1,
+        "the conn stayed open: {answer:?}"
+    );
+}
+
+/// HTTP/2: CR_REVOKED on a held response resets its stream (RST_STREAM), and no DATA ends it.
+#[test]
+fn h2_revoked_close_resets_a_held_response_stream() {
+    let (mut s, mut wire) = h2_conn();
+    wire.extend(held(&mut s, 1));
+    let mut answer = close(&mut s, 6, CR_REVOKED);
+    answer.extend(pump(&mut s, 7));
+    wire.extend(written(&answer));
+    let seen = frames(&wire);
+    assert!(
+        seen.contains(&(RST_STREAM, 0, 1))
+            || seen.iter().any(|(t, _, id)| *t == RST_STREAM && *id == 1),
+        "stream 1 was not reset: {seen:?}"
+    );
+    assert!(
+        !seen
+            .iter()
+            .any(|(t, f, id)| *t == DATA && f & END_STREAM != 0 && *id == 1),
+        "the body completed: {seen:?}"
+    );
+}
+
+/// HTTP/2: CR_DRAIN (GOAWAY) lets the held response stream finish.
+#[test]
+fn h2_drain_close_lets_a_held_response_stream_finish() {
+    let (mut s, mut wire) = h2_conn();
+    wire.extend(held(&mut s, 1));
+    let mut answer = close(&mut s, 6, CR_DRAIN);
+    answer.extend(emit(&mut s, 7, 1, E_BODY, 0, b"more"));
+    answer.extend(emit(&mut s, 8, 1, E_END, 0, b""));
+    answer.extend(pump(&mut s, 9));
+    wire.extend(written(&answer));
+    let seen = frames(&wire);
+    assert!(
+        seen.iter()
+            .any(|(t, f, id)| *t == DATA && f & END_STREAM != 0 && *id == 1),
+        "the body did not complete: {seen:?}"
+    );
+    assert!(
+        !seen.iter().any(|(t, _, id)| *t == RST_STREAM && *id == 1),
+        "the stream was reset: {seen:?}"
+    );
+}
+
+/// A dialled HTTP/1.1 exchange whose chunked answer is held: head and one chunk in, the final chunk not yet.
+fn dialled_held() -> ClientSession {
+    let (mut s, _) = dialled("http/1.1", false, SH_END_STREAM, &dial_head("/held"));
+    let mut out = Reply::new();
+    s.ingest(
+        4,
+        b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n4\r\npart\r\n",
+        &mut out,
+    )
+    .expect("ingest");
+    let answer = read(&out);
+    assert_eq!(heads(&answer), [(1, false)]);
+    assert_eq!(count(&answer, tag::STREAM_END), 0);
+    s
+}
+
+/// The engine's CLOSE for a dialled conn, then the far end's final chunk and one timer pump: every record
+/// written for the engine after the CLOSE.
+fn dialled_close_then_end(s: &mut ClientSession, reason: u32) -> Answer {
+    let mut out = Reply::new();
+    s.emit(5, 0, piece::CLOSE, (reason, 0), &[], &mut out)
+        .expect("a dialled session takes CLOSE");
+    let mut answer = read(&out);
+    let mut out = Reply::new();
+    s.ingest(6, b"4\r\nmore\r\n0\r\n\r\n", &mut out)
+        .expect("ingest");
+    answer.extend(read(&out));
+    let mut out = Reply::new();
+    s.timer(7, &mut out).expect("timer");
+    answer.extend(read(&out));
+    answer
+}
+
+/// A dialled conn: CR_REVOKED on a held answer ends the exchange, so the far end's final chunk never completes it.
+#[test]
+fn dialled_revoked_close_ends_a_held_answer_without_completing_it() {
+    let mut s = dialled_held();
+    let answer = dialled_close_then_end(&mut s, CR_REVOKED);
+    assert_eq!(
+        count(&answer, tag::STREAM_END),
+        0,
+        "the answer completed: {answer:?}"
+    );
+}
+
+/// A dialled conn: CR_DRAIN lets the held answer finish.
+#[test]
+fn dialled_drain_close_lets_a_held_answer_finish() {
+    let mut s = dialled_held();
+    let answer = dialled_close_then_end(&mut s, CR_DRAIN);
+    assert_eq!(
+        count(&answer, tag::STREAM_END),
+        1,
+        "the answer did not complete: {answer:?}"
+    );
+}

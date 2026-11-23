@@ -417,6 +417,9 @@ impl Streams {
     fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
+    fn ids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.0.iter().map(|(id, _)| *id)
+    }
     #[cfg(test)]
     fn len(&self) -> usize {
         self.0.len()
@@ -701,6 +704,11 @@ impl State {
         }
     }
 
+    /// The numbers of the streams this conn holds a record for.
+    pub(crate) fn stream_ids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.streams.ids()
+    }
+
     /// The engine ended the stream: its pending answer is dropped, its outbound body errors out (a reset or
     /// abort on the wire), what was told for it and not yet written is taken back, and its tasks are no
     /// longer heard. A message that never reached hyper, or that hyper had already finished, fails here;
@@ -959,6 +967,26 @@ impl Hub {
         if let Some(w) = waker {
             w.wake();
         }
+    }
+
+    /// Ends every open stream as the RESET piece ends one ([`State::abort`]: a held response errors out,
+    /// which is RST_STREAM on HTTP/2 and a dropped conn on HTTP/1.1).
+    pub(crate) fn abort_all(&self) {
+        let wakers: Vec<Waker> = {
+            let mut st = self.lock();
+            let open: Vec<u64> = st.stream_ids().collect();
+            open.into_iter().filter_map(|id| st.abort(id)).collect()
+        };
+        for w in wakers {
+            w.wake();
+        }
+    }
+
+    /// The CLOSE piece with reason CR_REVOKED on an accepted conn: every open stream is ended
+    /// ([`Hub::abort_all`]), then the conn says goodbye as for any CLOSE.
+    pub(crate) fn revoke(&self) {
+        self.abort_all();
+        self.close();
     }
 
     /// Queues `bytes` on the stream's outbound body. `Ok(true)` = the queue reached its high-water mark.
