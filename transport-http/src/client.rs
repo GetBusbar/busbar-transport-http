@@ -43,7 +43,7 @@ use busbar_plugin_abi::memio::{MemIo, MemTimer};
 use busbar_plugin_abi::records::Writer;
 use bytes::Bytes;
 use http::uri::{Authority, Parts, PathAndQuery, Scheme};
-use http::{HeaderValue, Request, Uri};
+use http::{HeaderValue, Method, Request, Uri};
 use hyper::body::Body as _;
 use hyper::client::conn::{http1, http2};
 use hyper::rt::Timer as _;
@@ -515,6 +515,15 @@ impl ClientSession {
                         .try_insert(http::header::CONTENT_LENGTH, HeaderValue::from(n))
                         .map_err(|_| refuse("too many HTTP header fields"))?;
                 }
+            } else if whole
+                && matches!(head.method, Method::POST | Method::PUT | Method::PATCH)
+                && !head.headers.contains_key(http::header::CONTENT_LENGTH)
+            {
+                // A whole request has no body, and hyper writes no length for a body-less POST, PUT or
+                // PATCH: state the empty one, as 1.5.5 did.
+                head.headers
+                    .try_insert(http::header::CONTENT_LENGTH, HeaderValue::from(0u64))
+                    .map_err(|_| refuse("too many HTTP header fields"))?;
             }
         }
 
