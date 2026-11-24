@@ -20,7 +20,6 @@ use busbar_plugin_abi::transport::SH_END_STREAM;
 use crate::client::ClientSession;
 use crate::server::ServerSession;
 use crate::settings::Settings;
-use crate::wire::{H_SEALED_PAIR, H_SEALED_QUERY};
 
 const HEALTHZ: &[u8] = b"GET /healthz HTTP/1.1\r\nhost: busbar.test\r\n\r\n";
 
@@ -288,8 +287,8 @@ fn an_h2_conn_states_multiplexing_and_its_preface_is_the_connections() {
     let s = Served::begin("h2");
     let session = s.host.session().expect("a SESSION record");
     assert_eq!(session.flags, S_MULTIPLEX);
-    assert_eq!(session.stream_window, crate::server::H2_STREAM_WINDOW);
-    assert_eq!(session.conn_window, crate::server::H2_CONN_WINDOW);
+    assert_eq!(session.stream_window, 1 << 20);
+    assert_eq!(session.conn_window, 4 << 20);
     assert!(s.host.connection_bytes() > 0);
 }
 
@@ -371,13 +370,13 @@ fn messages_head(key_len: u32, body_len: u64, sealed_query: Option<u32>) -> Repl
         body.extend_from_slice(&3u32.to_le_bytes());
         body.extend_from_slice(&len.to_le_bytes());
         body.extend_from_slice(b"key");
-        w.put(H_SEALED_QUERY, &body).expect("fits");
+        w.put(generic::H_SEALED_QUERY, &body).expect("fits");
     }
     let mut body = Vec::new();
     body.extend_from_slice(&9u32.to_le_bytes());
     body.extend_from_slice(&key_len.to_le_bytes());
     body.extend_from_slice(b"x-api-key");
-    w.put(H_SEALED_PAIR, &body).expect("fits");
+    w.put(generic::H_SEALED_PAIR, &body).expect("fits");
     w.put_pod(generic::H_BODY_LEN, &U64Rec { value: body_len })
         .expect("fits");
     w
@@ -628,9 +627,8 @@ fn numbers_match_the_contract() {
         }
         .fixed()
     );
-    // The sealed head records this image reads are the head vocabulary's.
-    assert_eq!(H_SEALED_PAIR, generic::H_SEALED_PAIR);
-    assert_eq!(H_SEALED_QUERY, generic::H_SEALED_QUERY);
+    assert_eq!(generic::H_SEALED_PAIR, 0x0027);
+    assert_eq!(generic::H_SEALED_QUERY, 0x0028);
 }
 
 /// A contract record as its bytes: written as a record's body and read back.

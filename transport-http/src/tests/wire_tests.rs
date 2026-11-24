@@ -187,8 +187,8 @@ fn sealed_head(records: &[(u16, Vec<u8>)]) -> Reply {
 #[test]
 fn sealed_head_records_become_fillers_marked_sensitive_in_slot_order() {
     let head = sealed_head(&[
-        (crate::wire::H_SEALED_QUERY, sealed_record(b"key", 5)),
-        (crate::wire::H_SEALED_PAIR, sealed_record(b"x-api-key", 7)),
+        (generic::H_SEALED_QUERY, sealed_record(b"key", 5)),
+        (generic::H_SEALED_PAIR, sealed_record(b"x-api-key", 7)),
     ]);
     let read = read_request_head(head.as_bytes(), false).expect("a head");
     assert_eq!(read.sealed_queries, [(&b"key"[..], 5)]);
@@ -208,8 +208,8 @@ fn sealed_head_records_become_fillers_marked_sensitive_in_slot_order() {
 #[test]
 fn a_sealed_order_the_wire_cannot_keep_is_refused() {
     let query_after_line = sealed_head(&[
-        (crate::wire::H_SEALED_PAIR, sealed_record(b"x-api-key", 7)),
-        (crate::wire::H_SEALED_QUERY, sealed_record(b"key", 5)),
+        (generic::H_SEALED_PAIR, sealed_record(b"x-api-key", 7)),
+        (generic::H_SEALED_QUERY, sealed_record(b"key", 5)),
     ]);
     assert!(read_request_head(query_after_line.as_bytes(), false).is_err());
 
@@ -220,14 +220,11 @@ fn a_sealed_order_the_wire_cannot_keep_is_refused() {
         .put_pair(generic::PAIR, "authorization", b"plain")
         .expect("fits");
     repeated
-        .put(
-            crate::wire::H_SEALED_PAIR,
-            &sealed_record(b"authorization", 9),
-        )
+        .put(generic::H_SEALED_PAIR, &sealed_record(b"authorization", 9))
         .expect("fits");
     assert!(read_request_head(repeated.as_bytes(), false).is_err());
 
-    let zero = sealed_head(&[(crate::wire::H_SEALED_PAIR, sealed_record(b"x-api-key", 0))]);
+    let zero = sealed_head(&[(generic::H_SEALED_PAIR, sealed_record(b"x-api-key", 0))]);
     assert!(read_request_head(zero.as_bytes(), false).is_err());
 }
 
