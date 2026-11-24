@@ -468,6 +468,8 @@ pub(crate) struct State {
     next: u64,
     /// The highest stream number ever opened (stream numbers only grow).
     highest: u64,
+    /// The conn speaks HTTP/2 (an accepted conn: known at its first request; a dial: at `begin`).
+    pub(crate) h2: bool,
     /// An accepted conn speaks HTTP/2, known when its first request arrives.
     pub(crate) h2_server: bool,
     /// HTTP/1: the streams whose message hyper has not started to encode, in the order it will.
@@ -992,6 +994,7 @@ impl Hub {
                 streams: Streams::default(),
                 next: FIRST_STREAM,
                 highest: 0,
+                h2: false,
                 h2_server: false,
                 order: VecDeque::new(),
                 submitted: VecDeque::new(),

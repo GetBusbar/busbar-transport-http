@@ -179,7 +179,9 @@ async fn run(
             hub.lock().next_request(id);
             let sent = sender.send_request(req);
             match head_limit {
-                Some(sleep) => within(hub, id, sleep, sent).await.ok_or((RESET_TIMEOUT, 0))?,
+                Some(sleep) => within(hub, id, sleep, sent)
+                    .await
+                    .ok_or((RESET_TIMEOUT, 0))?,
                 None => sent.await,
             }
         }
@@ -297,6 +299,7 @@ impl ClientSession {
         };
         let mut mio = MemIo::new();
         let hub = Hub::new(mio.executor(), mio.labels());
+        hub.lock().h2 = h2;
         let (io, exec, timer) = (mio.io(), mio.executor(), mio.timer());
         let sink = Arc::new(Sink { hub: hub.clone() });
         let task_hub = hub.clone();

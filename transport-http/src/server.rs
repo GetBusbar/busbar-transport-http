@@ -454,6 +454,7 @@ impl hyper::service::Service<Request<Incoming>> for Accept {
             // One speaker when a body follows: the task that reads it.
             let id = match wire_stream {
                 Some(wire) => {
+                    st.h2 = true;
                     st.h2_server = true;
                     let id = u64::from(wire);
                     st.open_at(id, None, Some(served), u32::from(!end));
