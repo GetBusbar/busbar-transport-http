@@ -22,17 +22,21 @@ crate-type = ["rlib"]
 # Feature `memio`: the SDK's hyper helper (the in-plugin executor and byte pipes, the label sink, the records
 # of the output model); the plugin's busbar closure stays busbar-plugin-abi and nothing else.
 busbar-plugin-abi = { workspace = true, features = ["memio"] }
-# Reads an HTTP/2 failure's reason, to tell a refused stream (not processed) from a failed one.
+# Carries the HTTP/2 reset reason on outbound body errors and reads the peer's reason on failure.
 h2 = { workspace = true }
 bytes = { workspace = true }
-# The accepted side is hyper-util's auto server (h2 by preface, HTTP/1.1 otherwise); the dial is hyper's client
-# conn. Neither takes the `tokio` runtime: the executor, the timer and the byte pipes are the SDK's `MemIo`.
+# The accepted side is hyper's HTTP/1.1 or HTTP/2 server, chosen per conn by `server.rs` (ALPN, else the h2
+# preface); the dial is hyper's client conn. Neither takes the `tokio` runtime: the executor, the timer and
+# the byte pipes are the SDK's `MemIo`.
 hyper = { workspace = true }
-hyper-util = { workspace = true }
 http = { workspace = true }
 http-body = { workspace = true }
+# Finds the end of an upgrade request's head again, to hand over the bytes read after it.
+httparse = { workspace = true }
 serde = { workspace = true }
 sonic-rs = { workspace = true }
+# Wipes the first bytes of an accepted conn, read to choose its protocol, once hyper has them.
+zeroize = { workspace = true }
 
 [lints]
 workspace = true

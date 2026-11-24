@@ -37,8 +37,10 @@ use std::task::Poll;
 use std::time::Duration;
 
 use busbar_plugin_abi::fail::{failed::F_LIMIT, refused, Fail};
-use busbar_plugin_abi::kinds::transport::transport::{tag, StreamFlow, SH_END_STREAM};
-use busbar_plugin_abi::memio::records::{self, piece, SessionRec, RESET_NOT_PROCESSED};
+use busbar_plugin_abi::kinds::transport::transport::{tag, StreamFlow, CR_REVOKED, SH_END_STREAM};
+use busbar_plugin_abi::memio::records::{
+    self, piece, SessionRec, RESET_NOT_PROCESSED, S_MULTIPLEX,
+};
 use busbar_plugin_abi::memio::{MemIo, MemTimer};
 use busbar_plugin_abi::records::Writer;
 use bytes::Bytes;
@@ -50,13 +52,18 @@ use hyper::rt::Timer as _;
 use hyper::serialization::{SealedSpan, SealedTarget};
 
 use crate::hub::{
-    finish, Call, Event, Hub, Live, OutBody, OutQueue, Sender, Sink, H2_SESSION, RESET_PROTOCOL,
-    RESET_REFUSED, RESET_TIMEOUT,
+    finish, Call, Event, Hub, Live, OutBody, OutQueue, Sender, Sink, RESET_PROTOCOL, RESET_REFUSED,
+    RESET_TIMEOUT,
 };
-use crate::server::{drain_credit, pump};
+use crate::server::pump;
 use crate::settings::Settings;
 use crate::{target, wire};
 
+/// HTTP/2 flow-control windows a dial declares, in bytes: `SETTINGS_INITIAL_WINDOW_SIZE` per stream and the
+/// connection window (1.5.5's egress client). The SESSION record states both: they bound what the engine can
+/// be made to hold of one response body, and of all of them, before it gives credit.
+const H2_STREAM_WINDOW: u32 = 1 << 20;
+const H2_CONN_WINDOW: u32 = 4 << 20;
 /// HTTP/2 keep-alive ping interval and how long a ping may go unanswered.
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(30);
 const KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -111,18 +118,13 @@ async fn sender(hub: &Hub) -> Option<Sender> {
     .await
 }
 
-/// `fut`, unless the engine cancels the stream or `sleep` ends first (then `None`).
+/// `fut`, unless `sleep` ends first (then `None`).
 async fn within<T>(
-    hub: &Hub,
-    id: u64,
     sleep: &mut std::pin::Pin<Box<dyn hyper::rt::Sleep>>,
     fut: impl Future<Output = T>,
 ) -> Option<T> {
     let mut fut = pin!(fut);
     std::future::poll_fn(|cx| {
-        if !hub.exchange_alive(id, cx.waker()) {
-            return Poll::Ready(None);
-        }
         if let Poll::Ready(v) = fut.as_mut().poll(cx) {
             return Poll::Ready(Some(v));
         }
@@ -158,29 +160,38 @@ fn failure(err: &hyper::Error) -> (u32, u32) {
 }
 
 /// One exchange, from the request to the response body's end. `Err` = it failed on the wire.
+///
+/// `head_limit`: the request's body is open (the engine ends it later), so the instance's ceiling bounds the
+/// response head only; the body and the answer's body are the engine's to bound.
 async fn run(
     hub: &Hub,
     id: u64,
     req: Request<OutBody>,
     credit: bool,
-) -> Result<Option<(hyper::body::Incoming, u64)>, (u32, u32)> {
+    head_limit: Option<&mut std::pin::Pin<Box<dyn hyper::rt::Sleep>>>,
+) -> Result<(), (u32, u32)> {
     // A request that never reached hyper's writer (the conn was over, or went before it was ready) was
     // not acted on by anyone; an answer whose head cannot be read was.
     let never = (RESET_PROTOCOL, RESET_NOT_PROCESSED);
     let unsent = (RESET_PROTOCOL, 0);
-    let mut keep = H1Sender { hub, sender: None };
+    let mut keep = None;
     let resp = match sender(hub).await.ok_or(never)? {
         Sender::H2(mut sender) => {
             // Handed to hyper in this order: the label sink is told the wire stream of each, in order.
             hub.lock().next_request(id);
-            sender.send_request(req).await
+            let sent = sender.send_request(req);
+            match head_limit {
+                Some(sleep) => within(sleep, sent).await.ok_or((RESET_TIMEOUT, 0))?,
+                None => sent.await,
+            }
         }
-        Sender::H1(sender) => {
-            let sender = keep.sender.insert(sender);
+        Sender::H1(mut sender) => {
             sender.ready().await.map_err(|_| never)?;
             // The next message hyper encodes on this conn is this request.
             hub.lock().next_message(id);
-            sender.send_request(req).await
+            let resp = sender.send_request(req).await;
+            keep = Some(sender);
+            resp
         }
     };
     let (parts, body) = resp
@@ -197,7 +208,7 @@ async fn run(
     let end = body.is_end_stream();
     let head = wire::response_head(&parts).map_err(|_| unsent)?;
     // An HTTP/1.1 answer that says `connection: close` is the far end taking no further request.
-    let closing = keep.sender.is_some()
+    let closing = keep.is_some()
         && parts
             .headers
             .get(http::header::CONNECTION)
@@ -211,32 +222,15 @@ async fn run(
         end,
         head,
     });
-    let pending_credit = if !end {
-        pump(hub, id, body, credit).await
-    } else {
-        None
-    };
-    match keep.sender.take() {
+    if !end {
+        pump(hub, id, body, credit).await;
+    }
+    match keep {
         Some(sender) if !sender.is_closed() => handshaken(hub, Some(Sender::H1(sender))),
         Some(_) => hub.lock().no_new = true,
         None => {}
     }
-    Ok(pending_credit)
-}
-
-/// Taking the HTTP/1 sender reserves this connection. If canceled or failed before it can be returned,
-/// retire the connection so a later request cannot wait forever for a sender that was dropped.
-struct H1Sender<'a> {
-    hub: &'a Hub,
-    sender: Option<http1::SendRequest<OutBody>>,
-}
-
-impl Drop for H1Sender<'_> {
-    fn drop(&mut self) {
-        if self.sender.is_some() {
-            self.hub.lock().no_new = true;
-        }
-    }
+    Ok(())
 }
 
 /// An exchange under the instance's request ceiling.
@@ -246,19 +240,21 @@ async fn exchange(
     timer: MemTimer,
     limit: Duration,
     credit: bool,
+    open: bool,
 ) {
     let (hub, id) = (&*live.hub, live.id);
     let mut sleep = timer.sleep(limit);
-    let (reset, pending_credit) = match within(hub, id, &mut sleep, run(hub, id, req, credit)).await
-    {
-        Some(Ok(pending)) => (None, pending),
-        Some(Err(how)) => (Some(how), None),
-        None => (Some((RESET_TIMEOUT, 0)), None),
+    let done = if open {
+        Some(run(hub, id, req, credit, Some(&mut sleep)).await)
+    } else {
+        within(&mut sleep, run(hub, id, req, credit, None)).await
+    };
+    let reset = match done {
+        Some(Ok(())) => None,
+        Some(Err(how)) => Some(how),
+        None => Some((RESET_TIMEOUT, 0)),
     };
     hub.lock().exchanged(id, reset);
-    if let Some((body, owed)) = pending_credit {
-        drain_credit(hub, id, body, owed).await;
-    }
 }
 
 impl ClientSession {
@@ -284,6 +280,7 @@ impl ClientSession {
         };
         let mut mio = MemIo::new();
         let hub = Hub::new(mio.executor(), mio.labels());
+        hub.lock().h2 = h2;
         let (io, exec, timer) = (mio.io(), mio.executor(), mio.timer());
         let sink = Arc::new(Sink { hub: hub.clone() });
         let task_hub = hub.clone();
@@ -296,8 +293,8 @@ impl ClientSession {
                 b.timer(timer)
                     .labels(sink)
                     .adaptive_window(false)
-                    .initial_stream_window_size(H2_SESSION.stream_window)
-                    .initial_connection_window_size(H2_SESSION.conn_window)
+                    .initial_stream_window_size(H2_STREAM_WINDOW)
+                    .initial_connection_window_size(H2_CONN_WINDOW)
                     .keep_alive_interval(KEEP_ALIVE_INTERVAL)
                     .keep_alive_timeout(KEEP_ALIVE_TIMEOUT);
                 if let Ok((sender, conn)) = b.handshake::<_, OutBody>(io).await {
@@ -318,7 +315,11 @@ impl ClientSession {
             });
         }
         let session = if h2 {
-            H2_SESSION
+            SessionRec {
+                flags: S_MULTIPLEX,
+                stream_window: H2_STREAM_WINDOW,
+                conn_window: H2_CONN_WINDOW,
+            }
         } else {
             SessionRec::default()
         };
@@ -378,7 +379,8 @@ impl ClientSession {
                         "a request head opens a stream: it comes on stream 0",
                     ));
                 }
-                let Some(id) = self.open(whole, next()?)? else {
+                let ended = pieces & piece::END != 0;
+                let Some(id) = self.open(whole, ended, next()?)? else {
                     // Busy: no stream opened, nothing written, nothing of the head kept. Not a fault: the
                     // engine opens the request on another connection.
                     records::put_stream_busy(out)?;
@@ -404,12 +406,16 @@ impl ClientSession {
             // Dropping the sender ends the conn when its streams do: an h2 conn says GOAWAY, an HTTP/1.1
             // conn has nothing to say.
             piece::CLOSE => {
+                // CR_REVOKED: nothing in flight may finish; any other reason lets the exchanges end.
+                if arg == CR_REVOKED {
+                    self.hub.abort_all();
+                }
                 self.hub.lock().sender = None;
                 return finish(&mut self.mio, &self.hub, out, now, Call::Goodbye);
             }
-            // A dial states no refusal of its own: the engine ending the exchange refused is a reset on
-            // this wire.
-            piece::RESET | piece::REFUSE => self.hub.abort(stream)?,
+            piece::RESET => self.hub.reset(stream, arg)?,
+            // A dial has no response to write for a refusal. End the request body instead.
+            piece::REFUSE => self.hub.abort_refused(stream, arg)?,
             piece::CONSUMED => {
                 if !self.h2 {
                     return Err(refuse(
@@ -453,8 +459,13 @@ impl ClientSession {
     }
 
     /// Opens an exchange from the engine's request head. `Ok(None)`: the session cannot carry it now
-    /// (STREAM_BUSY). `whole`: the head is the whole request.
-    fn open(&mut self, whole: bool, bytes: &[u8]) -> Result<Option<u64>, Fail> {
+    /// (STREAM_BUSY). `whole`: the head is the whole request. `ended`: END came with the head.
+    ///
+    /// A head with no H_BODY_LEN and no END on an HTTP/2 session opens a body of unknown length: its
+    /// pieces are DATA frames, the ceiling holds per piece, and the request ceiling bounds only the answer's
+    /// head. HTTP/1.1 keeps the whole-exchange ceiling and a chunked body (the engine refuses an open body
+    /// on a session without S_MULTIPLEX).
+    fn open(&mut self, whole: bool, ended: bool, bytes: &[u8]) -> Result<Option<u64>, Fail> {
         // Busy is decided before anything of the head is read: nothing of it is kept.
         {
             let st = self.hub.lock();
@@ -478,25 +489,25 @@ impl ClientSession {
         if !self.h2 {
             if !head.headers.contains_key(http::header::HOST) {
                 if let Some(host) = head.authority.and_then(|a| HeaderValue::from_str(a).ok()) {
-                    head.headers
-                        .try_insert(http::header::HOST, host)
-                        .map_err(|_| refuse("too many HTTP header fields"))?;
+                    head.headers.insert(http::header::HOST, host);
                 }
             }
             if let Some(n) = head.body_len {
                 if !head.headers.contains_key(http::header::CONTENT_LENGTH) {
                     head.headers
-                        .try_insert(http::header::CONTENT_LENGTH, HeaderValue::from(n))
-                        .map_err(|_| refuse("too many HTTP header fields"))?;
+                        .insert(http::header::CONTENT_LENGTH, HeaderValue::from(n));
                 }
             }
         }
 
+        let open = self.h2 && !whole && !ended && head.body_len.is_none();
         let id = {
             let mut st = self.hub.lock();
             st.active += 1;
             let queue = if whole {
                 OutQueue::empty()
+            } else if open {
+                OutQueue::streaming()
             } else {
                 OutQueue::new(head.body_len)
             };
@@ -527,6 +538,7 @@ impl ClientSession {
             self.mio.timer(),
             self.settings.request_timeout,
             self.h2,
+            open,
         ));
         Ok(Some(id))
     }

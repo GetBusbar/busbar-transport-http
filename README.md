@@ -23,7 +23,6 @@ and client over the SDK's in-plugin `MemIo`, and opens no socket of its own.
 * `emit(E_CLOSE)`: hyper's graceful shutdown (an h2 GOAWAY; nothing on HTTP/1.1).
 * UPGRADE is answered only to a `101` head on a stream whose request asked to upgrade; the plugin writes nothing
   for the 101 and hands over the bytes it read after the request's head (first request of the conn only).
-  The plugin retains up to 64 KiB of leftover bytes. If they exceed that limit, it returns `F_LIMIT` before emitting `UPGRADE`.
 * STREAM_FULL / STREAM_WRITABLE bound each stream's outbound queue.
 
 ## Config
@@ -34,8 +33,8 @@ Configured under the `http` module name (the former name of the plugin). The set
 |---|---|---|
 | `advanced.upstream_h2_prior_knowledge` | `false` | Use HTTP/2 without protocol negotiation, including on cleartext dials. |
 | `advanced.upstream_http1_only` | `false` | Restrict dials to HTTP/1.1; this takes precedence over prior knowledge. |
-| `limits.upstream_request_timeout_secs` | `300` | Bound each dialled exchange from its head through the end of its response body. |
-| `limits.request_body_max_bytes` | `33554432` (32 MiB) | Bound a dialled request body. |
+| `limits.upstream_request_timeout_secs` | `300` | Bound each dialled exchange from its head through the end of its response body. On an HTTP/2 request whose body is open (no length stated, no end with the head) it bounds only the wait for the response head; the engine bounds the rest. |
+| `limits.request_body_max_bytes` | `33554432` (32 MiB) | Bound a dialled request body: its whole length, or on an open HTTP/2 request body each piece the engine emits. |
 
 Counts must be positive integers, flags must be booleans, and unknown settings are refused. The plugin has no
 data and no older settings shape (no 1.5.5 config can hold a transport instance), so `open`'s own migration is a

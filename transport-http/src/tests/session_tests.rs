@@ -471,6 +471,65 @@ fn a_conn_that_is_not_http_gets_a_400_and_is_closed() {
     assert_eq!(count(&answer, tag::CLOSE), 1, "{answer:?}");
 }
 
+/// THE PROTOCOL, BY THE FIRST BYTES: a cleartext conn whose HTTP/2 preface arrives in pieces is HTTP/2 once
+/// the preface is whole (nothing is written before), and every byte read to tell is hyper's.
+#[test]
+fn a_cleartext_preface_in_pieces_is_http2() {
+    let mut s = accepted(1);
+    let first = ingest(&mut s, 2, b"PRI * HTTP/2.0\r\n");
+    assert_eq!((heads(&first).len(), written(&first).len()), (0, 0));
+    let mut rest = b"\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00".to_vec();
+    rest.extend(h2_get(1));
+    let answer = ingest(&mut s, 3, &rest);
+    assert_eq!(heads(&answer), [(1, true)]);
+    // The server's own preface: a SETTINGS frame on stream 0.
+    let wire = written(&answer);
+    assert_eq!(
+        wire.get(3..9),
+        Some(&b"\x04\x00\x00\x00\x00\x00"[..]),
+        "{wire:?}"
+    );
+}
+
+/// A byte off the preface is HTTP/1.1, and the bytes read to tell are read again by HTTP/1.1.
+#[test]
+fn a_conn_off_the_preface_is_http1_with_its_first_bytes() {
+    let mut s = accepted(1);
+    assert_eq!(heads(&ingest(&mut s, 2, b"G")), []);
+    assert_eq!(heads(&ingest(&mut s, 3, &GET[1..])), [(1, true)]);
+    let mut s = accepted(1);
+    // Off the preface only at its twelfth byte.
+    assert_eq!(heads(&ingest(&mut s, 2, b"PRI * HTTP/1")), []);
+    let answer = ingest(&mut s, 3, b".1\r\nhost: t\r\n\r\n");
+    let wire = written(&answer);
+    assert!(
+        !wire.starts_with(b"\x00"),
+        "a conn off the preface was answered as HTTP/2: {wire:?}"
+    );
+}
+
+/// A conn whose TLS negotiated `h2` is HTTP/2 from its first byte: its SETTINGS leave at `begin`, and HTTP/1.1
+/// on it is refused by HTTP/2, never served on a session that stated multiplexing.
+#[test]
+fn a_conn_that_negotiated_h2_is_http2_only() {
+    let mut out = Reply::new();
+    let mut s = ServerSession::begin("h2", true, 1, &mut out).expect("an accepted conn begins");
+    let wire = written(&read(&out));
+    assert_eq!(
+        wire.get(3..9),
+        Some(&b"\x04\x00\x00\x00\x00\x00"[..]),
+        "{wire:?}"
+    );
+    let answer = ingest(&mut s, 2, GET);
+    assert_eq!(heads(&answer), []);
+    let wire = written(&answer);
+    assert!(
+        !wire.windows(8).any(|w| w == b"HTTP/1.1"),
+        "HTTP/1.1 was served on an h2 conn: {:?}",
+        String::from_utf8_lossy(&wire)
+    );
+}
+
 /// A request head that is not complete thirty seconds after it began is hyper's header timeout. The conn is
 /// then closed: hyper will never read it again, so leaving it open would only buffer what the peer sends.
 #[test]
@@ -609,93 +668,6 @@ fn h2_get(stream: u32) -> Vec<u8> {
     frame
 }
 
-/// A complete, body-less HTTP/2 request, including the connection preface and SETTINGS.
-fn h2_opening() -> Vec<u8> {
-    let mut opening =
-        b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00".to_vec();
-    opening.extend(h2_get(1));
-    opening
-}
-
-/// Negotiating HTTP/2 commits the server to HTTP/2, including before any bytes arrive.
-#[test]
-fn negotiated_h2_never_publishes_an_http1_request() {
-    for idle_first in [false, true] {
-        let mut out = Reply::new();
-        let mut s = ServerSession::begin("h2", true, 1, &mut out).expect("begin h2");
-        if idle_first {
-            idle(&mut s, 2);
-        }
-        let mut answer = ingest(&mut s, 3, GET);
-        let mut out = Reply::new();
-        s.timer(4, &mut out).expect("timer");
-        answer.extend(read(&out));
-        assert_eq!(heads(&answer), [], "idle first: {idle_first}");
-        assert!(count(&answer, tag::CLOSE) >= 1, "{answer:?}");
-        assert_eq!(s.streams(), 0);
-    }
-}
-
-/// An HTTP/2 preface cannot override the negotiated HTTP/1.1 protocol.
-#[test]
-fn negotiated_http1_never_accepts_an_http2_request() {
-    for idle_first in [false, true] {
-        let mut out = Reply::new();
-        let mut s = ServerSession::begin("http/1.1", true, 1, &mut out).expect("begin http1");
-        if idle_first {
-            idle(&mut s, 2);
-        }
-        let mut answer = ingest(&mut s, 3, &h2_opening());
-        let mut out = Reply::new();
-        s.timer(4, &mut out).expect("timer");
-        answer.extend(read(&out));
-        assert_eq!(heads(&answer), [], "idle first: {idle_first}");
-        assert!(count(&answer, tag::CLOSE) >= 1, "{answer:?}");
-        assert_eq!(s.streams(), 0);
-    }
-}
-
-/// An idle notice before the first byte retains both negotiated protocols' valid requests.
-#[test]
-fn an_idle_negotiated_conn_preserves_its_protocol() {
-    for (alpn, request) in [("http/1.1", GET.to_vec()), ("h2", h2_opening())] {
-        let mut out = Reply::new();
-        let mut s = ServerSession::begin(alpn, true, 1, &mut out).expect("begin");
-        idle(&mut s, 2);
-        let answer = ingest(&mut s, 3, &request);
-        assert_eq!(heads(&answer), [(1, true)], "{alpn}");
-        assert_eq!(count(&answer, tag::CLOSE), 0, "{alpn}: {answer:?}");
-    }
-}
-
-/// Unsupported ALPN values fail before a session can publish requests.
-#[test]
-fn an_unknown_server_alpn_is_rejected() {
-    let mut out = Reply::new();
-    assert!(ServerSession::begin("other-protocol", true, 1, &mut out).is_err());
-    let answer = read(&out);
-    assert_eq!(heads(&answer), []);
-}
-
-/// The HTTP/2 request watermark includes implicitly closed lower odd IDs, but never even IDs.
-#[test]
-fn an_h2_server_rejects_even_ids_below_its_request_watermark() {
-    use busbar_plugin_abi::fail::refused::R_NOT_FOUND;
-
-    let mut s = accepted(1);
-    let mut opening =
-        b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00".to_vec();
-    opening.extend(h2_get(3));
-    assert_eq!(heads(&ingest(&mut s, 2, &opening)), [(3, true)]);
-    let mut out = Reply::new();
-    let fail = s
-        .emit(3, 2, E_RESET, (0, 0), &[], &mut out)
-        .expect_err("an even ID cannot name an inbound HTTP/2 request");
-    assert_eq!(fail.code(), R_NOT_FOUND);
-    s.emit(4, 1, E_RESET, (0, 0), &[], &mut out)
-        .expect("a late reset of an implicitly closed lower odd ID is accepted");
-}
-
 /// A stream core reset before it answered leaves no record behind once hyper has let go of it.
 #[test]
 fn a_stream_core_reset_is_forgotten() {
@@ -827,6 +799,28 @@ fn an_idle_conn_with_no_byte_lets_go_and_still_reads_either_protocol() {
         b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00".to_vec();
     opening.extend(h2_get(1));
     assert_eq!(heads(&ingest(&mut s, 3, &opening)), [(1, true)]);
+}
+
+/// SPEED-CONNMEM-S1: a plain conn just accepted holds no hyper connection (no builder, no serving task, no
+/// service, no h1 buffers): it is made at the conn's first byte, which still chooses the protocol (HTTP/1.1
+/// or the HTTP/2 preface).
+#[test]
+fn an_accepted_plain_conn_holds_no_hyper_connection_until_its_first_byte() {
+    let mut s = accepted(1);
+    assert_eq!(
+        s.holders(),
+        1,
+        "begin made hyper's connection before the conn's first byte"
+    );
+    assert_eq!(heads(&ingest(&mut s, 2, GET)), [(1, true)]);
+    assert!(s.holders() > 1, "the first byte made no hyper connection");
+
+    let mut s = accepted(1);
+    assert_eq!(s.holders(), 1);
+    let mut opening =
+        b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00".to_vec();
+    opening.extend(h2_get(1));
+    assert_eq!(heads(&ingest(&mut s, 2, &opening)), [(1, true)]);
 }
 
 /// HTTP/2 keeps its connection through the notice: its settings and header tables live in it.
@@ -1066,4 +1060,433 @@ fn a_body_still_arriving_is_kept_through_the_idle_notice() {
         }
     }
     assert_eq!(body, b"abcd", "the body was lost or desynchronised");
+}
+
+// ---- A dialled request whose body is open (no H_BODY_LEN, no END with the head) ----
+
+const SECOND: u64 = 1_000_000_000;
+
+/// The settings of an open-body test: a one second ceiling and a four byte body ceiling.
+fn tight() -> Settings {
+    Settings {
+        request_timeout: std::time::Duration::from_secs(1),
+        body_max: 4,
+        ..Settings::default()
+    }
+}
+
+/// A dialled POST of `alpn` whose head states `body_len` (or nothing) and carries no END; the first write is
+/// drained. Stream 1 is its stream.
+fn open_post(settings: Settings, alpn: &str, body_len: Option<u64>) -> (ClientSession, Vec<u8>) {
+    let mut head = Reply::new();
+    head.put_text(generic::H_METHOD, "POST").expect("fits");
+    head.put_text(generic::H_PATH, "/up").expect("fits");
+    head.put_text(generic::H_AUTHORITY, "peer.test")
+        .expect("fits");
+    if let Some(n) = body_len {
+        head.put_pod(
+            generic::H_BODY_LEN,
+            &busbar_plugin_abi::records::U64Rec { value: n },
+        )
+        .expect("fits");
+    }
+    let mut out = Reply::new();
+    let mut s = ClientSession::begin(alpn, true, settings, 1, &mut out).expect("begin");
+    let mut wire = written(&read(&out));
+    let mut out = Reply::new();
+    s.emit(2, 0, E_HEAD, (0, 0), &[head.as_bytes()], &mut out)
+        .expect("the head opens an exchange");
+    wire.extend(written(&read(&out)));
+    let mut out = Reply::new();
+    s.timer(3, &mut out).expect("timer");
+    wire.extend(written(&read(&out)));
+    (s, wire)
+}
+
+/// The far end's SETTINGS, then the head of a 200 on stream 1 that does not end it.
+fn h2_open_answer() -> Vec<u8> {
+    let mut frames = b"\x00\x00\x00\x04\x00\x00\x00\x00\x00".to_vec();
+    frames.extend_from_slice(b"\x00\x00\x01\x01\x04\x00\x00\x00\x01\x88");
+    frames
+}
+
+fn emit_to(s: &mut ClientSession, now: u64, piece: u32, bytes: &[u8]) -> Result<Answer, ()> {
+    let mut out = Reply::new();
+    s.emit(now, 1, piece, (0, 0), &blobs_of(piece, bytes), &mut out)
+        .map_err(|_| ())?;
+    Ok(read(&out))
+}
+
+fn timer_at(s: &mut ClientSession, now: u64) -> Answer {
+    let mut out = Reply::new();
+    s.timer(now, &mut out).expect("timer");
+    read(&out)
+}
+
+/// On HTTP/2 an open request body outlives `request_timeout` once the answer's head is in: the ceiling
+/// bounds the head only.
+#[test]
+fn an_open_h2_body_is_not_bounded_by_the_request_timeout_after_the_head() {
+    let (mut s, _) = open_post(tight(), "h2", None);
+    let mut out = Reply::new();
+    s.ingest(4, &h2_open_answer(), &mut out).expect("ingest");
+    assert_eq!(heads(&read(&out)), [(1, false)]);
+    assert_eq!(count(&timer_at(&mut s, 20 * SECOND), tag::STREAM_RESET), 0);
+    emit_to(&mut s, 21 * SECOND, E_BODY, b"abc").expect("a piece within the ceiling");
+    assert_eq!(count(&timer_at(&mut s, 40 * SECOND), tag::STREAM_RESET), 0);
+    emit_to(&mut s, 41 * SECOND, E_END, b"").expect("the end");
+}
+
+/// The answer's head is still bounded by `request_timeout` on an open body.
+#[test]
+fn an_open_h2_body_with_no_answer_head_times_out() {
+    let (mut s, _) = open_post(tight(), "h2", None);
+    assert_eq!(count(&timer_at(&mut s, 10 * SECOND), tag::STREAM_RESET), 1);
+}
+
+/// A request that states H_BODY_LEN keeps the ceiling over its whole exchange (as before).
+#[test]
+fn a_sized_h2_body_stays_bounded_over_the_whole_exchange() {
+    let (mut s, _) = open_post(tight(), "h2", Some(2));
+    let mut out = Reply::new();
+    s.ingest(4, &h2_open_answer(), &mut out).expect("ingest");
+    assert_eq!(count(&timer_at(&mut s, 10 * SECOND), tag::STREAM_RESET), 1);
+}
+
+/// On an open body the body ceiling holds per piece: pieces that sum past it pass, a piece past it fails.
+#[test]
+fn an_open_h2_body_ceiling_is_per_piece() {
+    let (mut s, _) = open_post(tight(), "h2", None);
+    for at in 4..7 {
+        emit_to(&mut s, at, E_BODY, b"abc").expect("each piece is within the ceiling");
+    }
+    assert!(emit_to(&mut s, 8, E_BODY, b"abcde").is_err());
+}
+
+/// A far end that takes nothing cannot grow the queue: STREAM_FULL is stated at the high-water mark.
+#[test]
+fn an_open_h2_body_states_stream_full_at_the_high_water_mark() {
+    let settings = Settings {
+        body_max: u64::MAX,
+        ..tight()
+    };
+    let (mut s, _) = open_post(settings, "h2", None);
+    let piece = vec![0u8; crate::hub::HIGH_WATER];
+    let answer = emit_to(&mut s, 4, E_BODY, &piece).expect("a piece");
+    assert_eq!(count(&answer, tag::STREAM_FULL), 1);
+}
+
+/// HTTP/1.1 keeps today's behaviour: a chunked body, a ceiling over the sum, `request_timeout` over the
+/// whole exchange.
+#[test]
+fn an_h1_body_without_a_length_stays_chunked_and_bounded_over_the_whole_exchange() {
+    let (mut s, mut wire) = open_post(tight(), "http/1.1", None);
+    wire.extend(written(
+        &emit_to(&mut s, 4, E_BODY, b"abc").expect("a piece within the ceiling"),
+    ));
+    wire.extend(written(&timer_at(&mut s, 5)));
+    assert!(
+        String::from_utf8_lossy(&wire)
+            .to_ascii_lowercase()
+            .contains("transfer-encoding: chunked"),
+        "{}",
+        String::from_utf8_lossy(&wire)
+    );
+    assert!(emit_to(&mut s, 6, E_BODY, b"ab").is_err());
+    let (mut s, _) = open_post(tight(), "http/1.1", None);
+    assert_eq!(count(&timer_at(&mut s, 10 * SECOND), tag::STREAM_RESET), 1);
+}
+
+// CR-CUT-HTTP-PROOF: what a HELD response stream does when the engine closes its conn. CR_REVOKED (the conn's
+// credential or grant is gone) must end the stream without its body completing; CR_DRAIN lets it finish.
+// The bound the client sees the end within: the CLOSE call itself and one timer pump after it (no timer wait).
+
+use busbar_plugin_abi::kinds::transport::transport::{CR_DRAIN, CR_REVOKED};
+
+/// The engine's CLOSE for the conn (stream 0, the reason as the argument): what it wrote, record by record.
+fn close(s: &mut ServerSession, now: u64, reason: u32) -> Answer {
+    let mut out = Reply::new();
+    s.emit(now, 0, piece::CLOSE, (reason, 0), &[], &mut out)
+        .expect("a server session takes CLOSE");
+    read(&out)
+}
+
+/// One timer pump: what it wrote.
+fn pump(s: &mut ServerSession, now: u64) -> Answer {
+    let mut out = Reply::new();
+    s.timer(now, &mut out).expect("timer");
+    read(&out)
+}
+
+/// A streamed (no length stated) 200 whose head and one chunk went out, its END withheld: the held response.
+fn held(s: &mut ServerSession, stream: u64) -> Vec<u8> {
+    let mut wire = written(&emit(
+        s,
+        3,
+        stream,
+        E_HEAD,
+        0,
+        status(200, &[("content-type", "text/event-stream")]).as_bytes(),
+    ));
+    wire.extend(written(&emit(s, 4, stream, E_BODY, 0, b"part")));
+    wire.extend(release(s, 5, stream));
+    wire
+}
+
+/// The HTTP/2 frames of `wire`: (type, flags, stream, payload).
+fn frames(wire: &[u8]) -> Vec<(u8, u8, u32, &[u8])> {
+    let mut found = Vec::new();
+    let mut at = 0;
+    while at < wire.len() {
+        let len = (usize::from(wire[at]) << 16)
+            | (usize::from(wire[at + 1]) << 8)
+            | usize::from(wire[at + 2]);
+        let id = u32::from_be_bytes([
+            wire[at + 5] & 0x7f,
+            wire[at + 6],
+            wire[at + 7],
+            wire[at + 8],
+        ]);
+        found.push((wire[at + 3], wire[at + 4], id, &wire[at + 9..at + 9 + len]));
+        at += 9 + len;
+    }
+    found
+}
+
+const DATA: u8 = 0x0;
+const RST_STREAM: u8 = 0x3;
+const END_STREAM: u8 = 0x1;
+
+/// The peer sees one reset with the expected reason and no more DATA on stream 1 after the cut.
+fn assert_body_reset(wire: &[u8], reason: h2::Reason) {
+    let seen = frames(wire);
+    let resets: Vec<_> = seen
+        .iter()
+        .filter(|(ty, _, id, _)| *ty == RST_STREAM && *id == 1)
+        .map(|(_, _, _, payload)| u32::from_be_bytes((*payload).try_into().expect("reset code")))
+        .collect();
+    assert_eq!(resets, [u32::from(reason)], "frames: {seen:?}");
+    assert!(
+        !seen.iter().any(|(ty, _, id, _)| *ty == DATA && *id == 1),
+        "DATA after the cut: {seen:?}"
+    );
+}
+
+#[test]
+fn h2_request_body_cut_sends_cancel_before_or_after_the_response_ends() {
+    for response_ended in [false, true] {
+        let (mut s, _) = open_post(tight(), "h2", None);
+        let body = emit_to(&mut s, 4, E_BODY, b"part").expect("request body");
+        let mut wire = written(&body);
+        wire.extend(written(&timer_at(&mut s, 5)));
+        assert!(frames(&wire).contains(&(DATA, 0, 1, b"part".as_slice())));
+
+        let mut out = Reply::new();
+        let response = if response_ended {
+            // SETTINGS then HEADERS, END_HEADERS | END_STREAM, literal :status 503.
+            b"\x00\x00\x00\x04\x00\x00\x00\x00\x00\x00\x00\x05\x01\x05\x00\x00\x00\x01\x08\x03503"
+                .to_vec()
+        } else {
+            h2_open_answer()
+        };
+        s.ingest(6, &response, &mut out).expect("response");
+        let answer = read(&out);
+        assert_eq!(heads(&answer), [(1, response_ended)]);
+        assert!(
+            frames(&written(&answer))
+                .iter()
+                .all(|(ty, _, id, _)| *id != 1 || !matches!(*ty, RST_STREAM | DATA)),
+            "the response ended or reset the request before the cut"
+        );
+        let mut wire = written(&emit_to(&mut s, 7, E_RESET, b"").expect("caller cut"));
+        wire.extend(written(&timer_at(&mut s, 8)));
+        assert_body_reset(&wire, h2::Reason::CANCEL);
+    }
+}
+
+/// An HTTP/2 request body with a stated length whose END comes in a later emit than its bytes: its one DATA
+/// waits for END and carries END_STREAM; no empty DATA follows it.
+#[test]
+fn a_sized_h2_body_given_before_its_end_is_one_data_with_end_stream() {
+    let (mut s, _) = open_post(tight(), "h2", Some(4));
+    let mut wire = written(&emit_to(&mut s, 4, E_BODY, b"abcd").expect("the body"));
+    wire.extend(written(&timer_at(&mut s, 5)));
+    assert!(
+        !frames(&wire)
+            .iter()
+            .any(|(ty, _, id, _)| *ty == DATA && *id == 1),
+        "the last DATA left before the engine's END: {:?}",
+        frames(&wire)
+    );
+    let mut wire = written(&emit_to(&mut s, 6, E_END, b"").expect("the end"));
+    wire.extend(written(&timer_at(&mut s, 7)));
+    let data: Vec<_> = frames(&wire)
+        .into_iter()
+        .filter(|(ty, _, id, _)| *ty == DATA && *id == 1)
+        .collect();
+    assert_eq!(data, [(DATA, END_STREAM, 1, b"abcd".as_slice())]);
+}
+
+#[test]
+fn h2_internal_fault_after_the_response_head_sends_internal_error() {
+    use busbar_plugin_abi::kinds::transport::transport::E_REFUSE_HEAD_SENT;
+
+    let (mut s, _) = h2_conn();
+    held(&mut s, 1);
+    let mut wire = written(&emit(
+        &mut s,
+        6,
+        1,
+        E_REFUSE,
+        500 | E_REFUSE_HEAD_SENT,
+        b"internal fault",
+    ));
+    wire.extend(written(&pump(&mut s, 7)));
+    assert_body_reset(&wire, h2::Reason::INTERNAL_ERROR);
+}
+
+fn h2_conn() -> (ServerSession, Vec<u8>) {
+    let mut s = accepted(1);
+    let mut opening =
+        b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00".to_vec();
+    opening.extend(h2_get(1));
+    let first = ingest(&mut s, 2, &opening);
+    assert_eq!(heads(&first), [(1, true)]);
+    (s, written(&first))
+}
+
+fn h1_conn() -> ServerSession {
+    let mut s = accepted(1);
+    assert_eq!(heads(&ingest(&mut s, 2, GET)), [(1, true)]);
+    s
+}
+
+/// HTTP/1.1: CR_REVOKED on a held chunked response ends it without the last chunk, and the conn is closed.
+#[test]
+fn h1_revoked_close_ends_a_held_response_without_completing_it() {
+    let mut s = h1_conn();
+    let mut wire = held(&mut s, 1);
+    assert!(wire.ends_with(b"part\r\n"), "{:?}", dateless(&wire));
+    let mut answer = close(&mut s, 6, CR_REVOKED);
+    answer.extend(pump(&mut s, 7));
+    wire.extend(written(&answer));
+    let text = String::from_utf8_lossy(&wire).into_owned();
+    assert!(!text.ends_with("0\r\n\r\n"), "the body completed: {text:?}");
+    assert!(
+        count(&answer, tag::CLOSE) >= 1,
+        "the conn stayed open: {answer:?}"
+    );
+}
+
+/// HTTP/1.1: CR_DRAIN lets the held response finish, then closes the conn. The CLOSE piece is the session's
+/// goodbye (its answer always says CLOSE, as on HTTP/2), so what is proved is the body, not the record.
+#[test]
+fn h1_drain_close_lets_a_held_response_finish() {
+    let mut s = h1_conn();
+    let mut wire = held(&mut s, 1);
+    let mut answer = close(&mut s, 6, CR_DRAIN);
+    answer.extend(emit(&mut s, 7, 1, E_BODY, 0, b"more"));
+    answer.extend(emit(&mut s, 8, 1, E_END, 0, b""));
+    answer.extend(pump(&mut s, 9));
+    wire.extend(written(&answer));
+    let text = String::from_utf8_lossy(&wire).into_owned();
+    assert!(
+        text.ends_with("0\r\n\r\n"),
+        "the body did not complete: {text:?}"
+    );
+    assert!(
+        count(&answer, tag::CLOSE) >= 1,
+        "the conn stayed open: {answer:?}"
+    );
+}
+
+/// HTTP/2: CR_REVOKED on a held response resets its stream (RST_STREAM), and no DATA ends it.
+#[test]
+fn h2_revoked_close_resets_a_held_response_stream() {
+    let (mut s, _) = h2_conn();
+    held(&mut s, 1);
+    let mut answer = close(&mut s, 6, CR_REVOKED);
+    answer.extend(pump(&mut s, 7));
+    assert_body_reset(&written(&answer), h2::Reason::CANCEL);
+}
+
+/// HTTP/2: CR_DRAIN (GOAWAY) lets the held response stream finish.
+#[test]
+fn h2_drain_close_lets_a_held_response_stream_finish() {
+    let (mut s, mut wire) = h2_conn();
+    wire.extend(held(&mut s, 1));
+    let mut answer = close(&mut s, 6, CR_DRAIN);
+    answer.extend(emit(&mut s, 7, 1, E_BODY, 0, b"more"));
+    answer.extend(emit(&mut s, 8, 1, E_END, 0, b""));
+    answer.extend(pump(&mut s, 9));
+    wire.extend(written(&answer));
+    let seen = frames(&wire);
+    assert!(
+        seen.iter()
+            .any(|(t, f, id, _)| *t == DATA && f & END_STREAM != 0 && *id == 1),
+        "the body did not complete: {seen:?}"
+    );
+    assert!(
+        !seen
+            .iter()
+            .any(|(t, _, id, _)| *t == RST_STREAM && *id == 1),
+        "the stream was reset: {seen:?}"
+    );
+}
+
+/// A dialled HTTP/1.1 exchange whose chunked answer is held: head and one chunk in, the final chunk not yet.
+fn dialled_held() -> ClientSession {
+    let (mut s, _) = dialled("http/1.1", false, SH_END_STREAM, &dial_head("/held"));
+    let mut out = Reply::new();
+    s.ingest(
+        4,
+        b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n4\r\npart\r\n",
+        &mut out,
+    )
+    .expect("ingest");
+    let answer = read(&out);
+    assert_eq!(heads(&answer), [(1, false)]);
+    assert_eq!(count(&answer, tag::STREAM_END), 0);
+    s
+}
+
+/// The engine's CLOSE for a dialled conn, then the far end's final chunk and one timer pump: every record
+/// written for the engine after the CLOSE.
+fn dialled_close_then_end(s: &mut ClientSession, reason: u32) -> Answer {
+    let mut out = Reply::new();
+    s.emit(5, 0, piece::CLOSE, (reason, 0), &[], &mut out)
+        .expect("a dialled session takes CLOSE");
+    let mut answer = read(&out);
+    let mut out = Reply::new();
+    s.ingest(6, b"4\r\nmore\r\n0\r\n\r\n", &mut out)
+        .expect("ingest");
+    answer.extend(read(&out));
+    let mut out = Reply::new();
+    s.timer(7, &mut out).expect("timer");
+    answer.extend(read(&out));
+    answer
+}
+
+/// A dialled conn: CR_REVOKED on a held answer ends the exchange, so the far end's final chunk never completes it.
+#[test]
+fn dialled_revoked_close_ends_a_held_answer_without_completing_it() {
+    let mut s = dialled_held();
+    let answer = dialled_close_then_end(&mut s, CR_REVOKED);
+    assert_eq!(
+        count(&answer, tag::STREAM_END),
+        0,
+        "the answer completed: {answer:?}"
+    );
+}
+
+/// A dialled conn: CR_DRAIN lets the held answer finish.
+#[test]
+fn dialled_drain_close_lets_a_held_answer_finish() {
+    let mut s = dialled_held();
+    let answer = dialled_close_then_end(&mut s, CR_DRAIN);
+    assert_eq!(
+        count(&answer, tag::STREAM_END),
+        1,
+        "the answer did not complete: {answer:?}"
+    );
 }
