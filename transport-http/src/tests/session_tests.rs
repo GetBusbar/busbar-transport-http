@@ -736,6 +736,25 @@ fn an_unknown_server_alpn_is_rejected() {
     assert_eq!(heads(&answer), []);
 }
 
+/// The HTTP/2 request watermark includes implicitly closed lower odd IDs, but never even IDs.
+#[test]
+fn an_h2_server_rejects_even_ids_below_its_request_watermark() {
+    use busbar_plugin_abi::fail::refused::R_NOT_FOUND;
+
+    let mut s = accepted(1);
+    let mut opening =
+        b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00".to_vec();
+    opening.extend(h2_get(3));
+    assert_eq!(heads(&ingest(&mut s, 2, &opening)), [(3, true)]);
+    let mut out = Reply::new();
+    let fail = s
+        .emit(3, 2, E_RESET, (0, 0), &[], &mut out)
+        .expect_err("an even ID cannot name an inbound HTTP/2 request");
+    assert_eq!(fail.code(), R_NOT_FOUND);
+    s.emit(4, 1, E_RESET, (0, 0), &[], &mut out)
+        .expect("a late reset of an implicitly closed lower odd ID is accepted");
+}
+
 /// A stream core reset before it answered leaves no record behind once hyper has let go of it.
 #[test]
 fn a_stream_core_reset_is_forgotten() {

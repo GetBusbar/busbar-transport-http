@@ -890,3 +890,104 @@ fn a_sealed_header_on_an_h2_dial_is_stated_inside_the_header_block() {
         .expect("not busy");
     assert_ne!(second, id);
 }
+
+/// Exercise only public session entry points: hyper must admit the head before a 101 can hand it over.
+fn first_upgrade_capture(chunks: &[&[u8]]) -> (ServerSession, Reply) {
+    let mut out = Reply::new();
+    let mut session = ServerSession::begin("", false, 1, &mut out).expect("begin");
+    let mut admitted = false;
+    for (index, chunk) in chunks.iter().enumerate() {
+        let mut answer = Reply::new();
+        session
+            .ingest(index as u64 + 2, chunk, &mut answer)
+            .expect("ingest");
+        admitted |= Answer::new(answer.as_bytes())
+            .any(|rec| matches!(rec, Ok(Rec::Head { stream: 1, .. })));
+    }
+    assert!(admitted, "hyper admitted the first request");
+    (session, Reply::new())
+}
+
+fn first_upgrade_emit(
+    session: &mut ServerSession,
+    out: &mut Reply,
+) -> Result<(), busbar_plugin_abi::fail::Fail> {
+    let head = status(101, &[]);
+    session.emit(100, 1, piece::HEAD, (0, 0), &[head.as_bytes()], out)
+}
+
+fn assert_first_upgrade_leftover(out: &Reply, expected: &[u8]) {
+    use busbar_plugin_abi::kinds::transport::transport::tag;
+    use busbar_plugin_abi::records::Records;
+    let records: Vec<_> = Records::new(out.as_bytes())
+        .map(|rec| rec.expect("valid record"))
+        .collect();
+    assert_eq!(
+        records.iter().filter(|rec| rec.tag == tag::UPGRADE).count(),
+        1
+    );
+    let leftover: Vec<u8> = records
+        .iter()
+        .filter(|rec| rec.tag == tag::LEFTOVER)
+        .flat_map(|rec| rec.body.iter().copied())
+        .collect();
+    assert_eq!(leftover, expected);
+}
+
+#[test]
+fn first_upgrade_head_size_does_not_consume_leftover_capacity() {
+    let mut head =
+        b"GET / HTTP/1.1\r\nhost: t\r\nupgrade: websocket\r\nconnection: upgrade\r\n".to_vec();
+    // Many ordinary short fields stay under hyper's field-count bound while exceeding 64 KiB.
+    for _ in 0..70 {
+        head.extend_from_slice(b"x-padding: ");
+        head.extend(std::iter::repeat_n(b'a', 1000));
+        head.extend_from_slice(b"\r\n");
+    }
+    head.extend_from_slice(b"\r\nframe");
+    let (mut session, mut out) = first_upgrade_capture(&[&head]);
+    first_upgrade_emit(&mut session, &mut out).expect("large admitted head can upgrade");
+    assert_first_upgrade_leftover(&out, b"frame");
+}
+
+#[test]
+fn first_upgrade_leftover_exact_limit_and_sticky_overflow() {
+    use busbar_plugin_abi::fail::failed::F_LIMIT;
+    let head = b"GET / HTTP/1.1\r\nhost: t\r\nupgrade: websocket\r\nconnection: upgrade\r\n\r\n";
+    let payload = vec![b'x'; 64 * 1024];
+    let (mut session, mut out) = first_upgrade_capture(&[head, &payload]);
+    first_upgrade_emit(&mut session, &mut out).expect("exact leftover cap");
+    assert_first_upgrade_leftover(&out, &payload);
+
+    let (mut session, mut out) = first_upgrade_capture(&[head, &payload, b"!"]);
+    for _ in 0..2 {
+        let fail = first_upgrade_emit(&mut session, &mut out).expect_err("overflow stays failed");
+        assert_eq!(fail.code(), F_LIMIT);
+        assert!(out.as_bytes().is_empty(), "no UPGRADE before limit failure");
+    }
+}
+
+#[test]
+fn first_upgrade_finds_leading_empty_lines_and_split_lf_or_crlf_separators() {
+    for (prefix, newline) in [
+        (b"\r\n\r\n".as_slice(), b"\r\n".as_slice()),
+        (b"\n\n".as_slice(), b"\n".as_slice()),
+    ] {
+        let mut request = prefix.to_vec();
+        for line in [
+            b"GET / HTTP/1.1".as_slice(),
+            b"host: t",
+            b"upgrade: websocket",
+            b"connection: upgrade",
+            b"",
+        ] {
+            request.extend_from_slice(line);
+            request.extend_from_slice(newline);
+        }
+        request.extend_from_slice(b"frame");
+        let chunks: Vec<&[u8]> = request.chunks(1).collect();
+        let (mut session, mut out) = first_upgrade_capture(&chunks);
+        first_upgrade_emit(&mut session, &mut out).expect("split separator upgrades");
+        assert_first_upgrade_leftover(&out, b"frame");
+    }
+}
