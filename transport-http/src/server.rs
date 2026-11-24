@@ -74,6 +74,8 @@ pub struct ServerSession {
     tls: bool,
     /// The session stated S_MULTIPLEX: inbound windows reopen only by the engine's CONSUMED credit.
     multiplex: bool,
+    /// TLS selected HTTP/1.1, including before the first request arrives.
+    http1_only: bool,
     /// The bytes read since the conn opened, kept (in a buffer that wipes itself) only while the first request
     /// might ask to upgrade.
     raw: Option<Scratch>,
@@ -368,9 +370,7 @@ impl Future for Answered {
 impl Drop for Answered {
     fn drop(&mut self) {
         if !self.over {
-            let unanswered = self.hub.lock().abandon(self.stream);
-            // Dropped with the lock released: its body's drop takes the lock.
-            drop(unanswered);
+            self.hub.abandon(self.stream);
         }
     }
 }
@@ -421,7 +421,9 @@ impl hyper::service::Service<Request<Incoming>> for Accept {
             let live = self.hub.live(id);
             let credit = self.multiplex && wire_stream.is_some();
             hyper::rt::Executor::execute(&self.hub.exec, async move {
-                pump(&live.hub, live.id, body, credit).await;
+                if let Some((body, owed)) = pump(&live.hub, live.id, body, credit).await {
+                    drain_credit(&live.hub, live.id, body, owed).await;
+                }
             });
         }
         Answered {
@@ -438,13 +440,17 @@ impl hyper::service::Service<Request<Incoming>> for Accept {
 /// credit the engine gives (`emit(CONSUMED)`), never by handing the engine a piece: what the engine can be
 /// made to hold of this stream is bounded by the stream window the session stated. The task stays until the
 /// engine has taken every byte it was handed (or ended the stream), so the connection's window is exact too.
-pub(crate) async fn pump(hub: &Hub, id: u64, mut body: Incoming, credit: bool) {
+pub(crate) async fn pump(
+    hub: &Hub,
+    id: u64,
+    mut body: Incoming,
+    credit: bool,
+) -> Option<(Incoming, u64)> {
     if credit {
         body.manual_flow_control();
     }
     // Bytes handed to the engine and not yet credited back.
     let mut owed: u64 = 0;
-    let mut over = false;
     loop {
         let next = std::future::poll_fn(|cx| {
             if credit {
@@ -460,19 +466,11 @@ pub(crate) async fn pump(hub: &Hub, id: u64, mut body: Incoming, credit: bool) {
                     }
                 }
             }
-            if over {
-                // Only credit is awaited now.
-                return if owed == 0 {
-                    Poll::Ready(None)
-                } else {
-                    Poll::Pending
-                };
-            }
             Pin::new(&mut body).poll_frame(cx).map(Some)
         })
         .await;
         let Some(frame) = next else {
-            return;
+            return None;
         };
         match frame {
             Some(Ok(frame)) => match frame.into_data() {
@@ -496,17 +494,34 @@ pub(crate) async fn pump(hub: &Hub, id: u64, mut body: Incoming, credit: bool) {
                     code: RESET_PROTOCOL,
                     flags: 0,
                 });
-                return;
+                return None;
             }
             None => {
                 hub.tell(Event::End(id));
-                if !credit || owed == 0 {
-                    return;
-                }
-                over = true;
+                return (credit && owed != 0).then_some((body, owed));
             }
         }
     }
+}
+
+/// Keep HTTP/2 capacity withheld until the engine consumes the body, after its wire EOF.
+pub(crate) async fn drain_credit(hub: &Hub, id: u64, mut body: Incoming, mut owed: u64) {
+    std::future::poll_fn(|cx| {
+        let Some(n) = hub.take_credit(id, cx.waker()) else {
+            return Poll::Ready(());
+        };
+        let n = n.min(owed);
+        owed -= n;
+        if n != 0 {
+            body.release_capacity(usize::try_from(n).unwrap_or(usize::MAX));
+        }
+        if owed == 0 {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
 }
 
 /// A status that never carries a body: its head is a whole message.
@@ -531,7 +546,16 @@ impl ServerSession {
         now: u64,
         out: &mut impl Writer,
     ) -> Result<ServerSession, Fail> {
-        let multiplex = alpn == "h2";
+        let (multiplex, http1_only) = match alpn {
+            "h2" => (true, false),
+            "http/1.1" => (false, true),
+            "" => (false, false),
+            _ => {
+                return Err(invalid(
+                    "the listener negotiated an ALPN protocol this transport does not speak",
+                ))
+            }
+        };
         let mut mio = MemIo::new();
         let hub = Hub::new(mio.executor(), mio.labels());
         let retired = if multiplex {
@@ -540,7 +564,7 @@ impl ServerSession {
         } else {
             Some(Retired {
                 since: None,
-                http1: false,
+                http1: http1_only,
             })
         };
         let session = if multiplex {
@@ -554,6 +578,7 @@ impl ServerSession {
             hub,
             tls,
             multiplex,
+            http1_only,
             raw: Reply::new().into_scratch(RAW_MAX).ok(),
             tail: None,
             retired,
@@ -604,11 +629,14 @@ impl ServerSession {
             self.raw = None;
         }
         self.mio.retire_tasks();
-        self.retired = Some(Retired { since, http1 });
+        self.retired = Some(Retired {
+            since,
+            http1: http1 || self.http1_only,
+        });
     }
 
-    /// Makes hyper's connection again after the idle notice let it go, as it was: HTTP/1.1 only once the
-    /// conn has carried an HTTP/1.1 request (its protocol was chosen by its first bytes, once), and waiting
+    /// Makes hyper's connection again after the idle notice let it go, as it was: HTTP/1.1 only when ALPN
+    /// selected it or the conn has carried an HTTP/1.1 request, and waiting
     /// for the next head since the time hyper began to. hyper states that deadline from its timer's now at
     /// its first poll, so that poll is run at that time: the notice moves no deadline.
     fn again(&mut self, retired: Retired) {

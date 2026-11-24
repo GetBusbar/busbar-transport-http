@@ -122,6 +122,13 @@ fn field(name: &str, value: &[u8]) -> Result<(HeaderName, HeaderValue), Fail> {
     Ok((n, v))
 }
 
+fn append_field(headers: &mut HeaderMap, name: HeaderName, value: HeaderValue) -> Result<(), Fail> {
+    headers
+        .try_append(name, value)
+        .map_err(|_| invalid("too many HTTP header fields"))?;
+    Ok(())
+}
+
 /// PAIR records (a trailers piece) as a header map.
 pub(crate) fn read_pairs(bytes: &[u8]) -> Result<HeaderMap, Fail> {
     let mut map = HeaderMap::new();
@@ -134,7 +141,7 @@ pub(crate) fn read_pairs(bytes: &[u8]) -> Result<HeaderMap, Fail> {
             .pair()
             .map_err(|_| invalid("a trailer record is not a pair"))?;
         let (n, v) = field(name, value)?;
-        map.append(n, v);
+        append_field(&mut map, n, v)?;
     }
     Ok(map)
 }
@@ -172,7 +179,7 @@ pub(crate) fn read_response_head(bytes: &[u8]) -> Result<ResponseHead, Fail> {
                 let v = HeaderValue::from_maybe_shared(copy.slice_ref(value)).map_err(|_| {
                     invalid("a head line's value holds a byte an HTTP field cannot carry")
                 })?;
-                headers.append(n, v);
+                append_field(&mut headers, n, v)?;
             }
             // H_BUDGET_NS and H_BODY_LEN are a dial's facts; a response head carries neither.
             _ => {}
@@ -262,7 +269,7 @@ pub(crate) fn read_request_head(bytes: &[u8], drop_host: bool) -> Result<Request
                 let mut value = HeaderValue::from_maybe_shared(bytes::Bytes::from(filler))
                     .map_err(|_| invalid("a sealed value is too long"))?;
                 value.set_sensitive(true);
-                headers.append(name, value);
+                append_field(&mut headers, name, value)?;
                 saw_sealed_pair = true;
             }
             generic::H_METHOD => {
@@ -297,7 +304,7 @@ pub(crate) fn read_request_head(bytes: &[u8], drop_host: bool) -> Result<Request
                 if saw_sealed_pair && headers.get(&n).is_some_and(HeaderValue::is_sensitive) {
                     return Err(invalid("a plain line repeats a sealed header's name"));
                 }
-                headers.append(n, v);
+                append_field(&mut headers, n, v)?;
             }
             // H_BUDGET_NS is the exchange's deadline: core enforces it; this wire states no deadline line.
             _ => {}

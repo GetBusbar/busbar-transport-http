@@ -374,6 +374,8 @@ struct Stream {
     /// hyper dropped the request's service future (the far end went, the conn failed): an answer given
     /// from now on goes nowhere, and dropping it tells the engine.
     abandoned: bool,
+    /// A peer reset has already been reported to the engine.
+    reset_reported: bool,
     /// The engine ended the stream itself (reset, refuse): what its tasks tell from then on is dropped.
     quiet: bool,
     /// The tasks and bodies still alive that can speak for it.
@@ -565,6 +567,7 @@ impl State {
                 answer: None,
                 asker: None,
                 abandoned: false,
+                reset_reported: false,
                 quiet: false,
                 live,
                 wire: Wire::default(),
@@ -612,14 +615,26 @@ impl State {
 
     /// Queues an event for the engine, unless the engine already ended its stream.
     pub(crate) fn tell(&mut self, event: Event) {
-        if !self.streams.get(&event.stream()).is_some_and(|s| s.quiet) {
-            self.events.push_back(event);
+        if let Some(s) = self.streams.get_mut(&event.stream()) {
+            if s.quiet {
+                return;
+            }
+            if matches!(&event, Event::Reset { .. }) {
+                if s.reset_reported {
+                    return;
+                }
+                s.reset_reported = true;
+            }
         }
+        self.events.push_back(event);
     }
 
     /// The answer slot of a request the engine has not answered.
     pub(crate) fn served(&mut self, stream: u64) -> Option<&mut Option<Served>> {
-        self.streams.get_mut(&stream).map(|s| &mut s.served)
+        self.streams
+            .get_mut(&stream)
+            .filter(|s| !s.abandoned)
+            .map(|s| &mut s.served)
     }
 
     /// Gives the stream its outbound body and counts the `OutBody` that will drain it.
@@ -681,14 +696,49 @@ impl State {
         Poll::Pending
     }
 
-    /// hyper dropped `stream`'s service future before it took an answer. What was answered and not taken
-    /// is handed back for the caller to drop once the lock is released.
+    /// hyper dropped its service future before taking the answer. Detach every response before
+    /// releasing the lock: their bodies hold this hub and take its lock when dropped.
     #[must_use]
     pub(crate) fn abandon(&mut self, stream: u64) -> Option<http::Response<OutBody>> {
         let s = self.streams.get_mut(&stream)?;
+        if s.abandoned {
+            return None;
+        }
         s.abandoned = true;
+        s.served = None;
         s.asker = None;
-        s.answer.take()
+        let response = s.held.take().or_else(|| s.answer.take());
+        s.out = None;
+        if !s.quiet && !s.reset_reported {
+            s.reset_reported = true;
+            self.events.push_back(Event::Reset {
+                stream,
+                code: RESET_CANCEL,
+                flags: 0,
+            });
+        }
+        s.quiet = true;
+        if let Some(reader) = s.reader.take() {
+            reader.wake();
+        }
+        // Answered calls this only before it yields the response to hyper. No response bytes
+        // can be pending and any HTTP/1 label reserved for that response can be removed.
+        if !s.wire.ended {
+            s.wire.finished = true;
+            if s.wire.told {
+                s.wire.ended = true;
+                self.ends.push(WireEnd {
+                    stream,
+                    how: END_FAILED,
+                    arg: 0,
+                });
+            } else {
+                s.wire.serializer = Some(Ended::Failed(0));
+            }
+        }
+        self.order.retain(|id| *id != stream);
+        self.settle(stream);
+        response
     }
 
     /// The engine's END piece for `stream`: a held head goes to hyper now, and an end mark the serializer
@@ -970,6 +1020,11 @@ impl Hub {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    pub(crate) fn abandon(&self, stream: u64) {
+        let response = self.lock().abandon(stream);
+        drop(response);
+    }
+
     pub(crate) fn tell(&self, event: Event) {
         self.lock().tell(event);
     }
@@ -1145,6 +1200,16 @@ impl Hub {
             r.wake();
         }
         Ok(())
+    }
+
+    /// The exchange and its body reader share one task, hence one bounded wake slot.
+    pub(crate) fn exchange_alive(&self, stream: u64, waker: &Waker) -> bool {
+        let mut st = self.lock();
+        let Some(s) = st.streams.get_mut(&stream).filter(|s| !s.quiet) else {
+            return false;
+        };
+        register_waker(&mut s.reader, waker);
+        true
     }
 
     /// The credit given for `stream` since the last call; `None` once the stream is gone or the engine ended

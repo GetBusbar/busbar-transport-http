@@ -53,7 +53,7 @@ use crate::hub::{
     finish, Call, Event, Hub, Live, OutBody, OutQueue, Sender, Sink, H2_SESSION, RESET_PROTOCOL,
     RESET_REFUSED, RESET_TIMEOUT,
 };
-use crate::server::pump;
+use crate::server::{drain_credit, pump};
 use crate::settings::Settings;
 use crate::{target, wire};
 
@@ -111,13 +111,18 @@ async fn sender(hub: &Hub) -> Option<Sender> {
     .await
 }
 
-/// `fut`, unless `sleep` ends first (then `None`).
+/// `fut`, unless the engine cancels the stream or `sleep` ends first (then `None`).
 async fn within<T>(
+    hub: &Hub,
+    id: u64,
     sleep: &mut std::pin::Pin<Box<dyn hyper::rt::Sleep>>,
     fut: impl Future<Output = T>,
 ) -> Option<T> {
     let mut fut = pin!(fut);
     std::future::poll_fn(|cx| {
+        if !hub.exchange_alive(id, cx.waker()) {
+            return Poll::Ready(None);
+        }
         if let Poll::Ready(v) = fut.as_mut().poll(cx) {
             return Poll::Ready(Some(v));
         }
@@ -162,29 +167,28 @@ async fn run(
     req: Request<OutBody>,
     credit: bool,
     head_limit: Option<&mut std::pin::Pin<Box<dyn hyper::rt::Sleep>>>,
-) -> Result<(), (u32, u32)> {
+) -> Result<Option<(hyper::body::Incoming, u64)>, (u32, u32)> {
     // A request that never reached hyper's writer (the conn was over, or went before it was ready) was
     // not acted on by anyone; an answer whose head cannot be read was.
     let never = (RESET_PROTOCOL, RESET_NOT_PROCESSED);
     let unsent = (RESET_PROTOCOL, 0);
-    let mut keep = None;
+    let mut keep = H1Sender { hub, sender: None };
     let resp = match sender(hub).await.ok_or(never)? {
         Sender::H2(mut sender) => {
             // Handed to hyper in this order: the label sink is told the wire stream of each, in order.
             hub.lock().next_request(id);
             let sent = sender.send_request(req);
             match head_limit {
-                Some(sleep) => within(sleep, sent).await.ok_or((RESET_TIMEOUT, 0))?,
+                Some(sleep) => within(hub, id, sleep, sent).await.ok_or((RESET_TIMEOUT, 0))?,
                 None => sent.await,
             }
         }
-        Sender::H1(mut sender) => {
+        Sender::H1(sender) => {
+            let sender = keep.sender.insert(sender);
             sender.ready().await.map_err(|_| never)?;
             // The next message hyper encodes on this conn is this request.
             hub.lock().next_message(id);
-            let resp = sender.send_request(req).await;
-            keep = Some(sender);
-            resp
+            sender.send_request(req).await
         }
     };
     let (parts, body) = resp
@@ -201,7 +205,7 @@ async fn run(
     let end = body.is_end_stream();
     let head = wire::response_head(&parts).map_err(|_| unsent)?;
     // An HTTP/1.1 answer that says `connection: close` is the far end taking no further request.
-    let closing = keep.is_some()
+    let closing = keep.sender.is_some()
         && parts
             .headers
             .get(http::header::CONNECTION)
@@ -215,15 +219,32 @@ async fn run(
         end,
         head,
     });
-    if !end {
-        pump(hub, id, body, credit).await;
-    }
-    match keep {
+    let pending_credit = if !end {
+        pump(hub, id, body, credit).await
+    } else {
+        None
+    };
+    match keep.sender.take() {
         Some(sender) if !sender.is_closed() => handshaken(hub, Some(Sender::H1(sender))),
         Some(_) => hub.lock().no_new = true,
         None => {}
     }
-    Ok(())
+    Ok(pending_credit)
+}
+
+/// Taking the HTTP/1 sender reserves this connection. If canceled or failed before it can be returned,
+/// retire the connection so a later request cannot wait forever for a sender that was dropped.
+struct H1Sender<'a> {
+    hub: &'a Hub,
+    sender: Option<http1::SendRequest<OutBody>>,
+}
+
+impl Drop for H1Sender<'_> {
+    fn drop(&mut self) {
+        if self.sender.is_some() {
+            self.hub.lock().no_new = true;
+        }
+    }
 }
 
 /// An exchange under the instance's request ceiling.
@@ -240,14 +261,17 @@ async fn exchange(
     let done = if open {
         Some(run(hub, id, req, credit, Some(&mut sleep)).await)
     } else {
-        within(&mut sleep, run(hub, id, req, credit, None)).await
+        within(hub, id, &mut sleep, run(hub, id, req, credit, None)).await
     };
-    let reset = match done {
-        Some(Ok(())) => None,
-        Some(Err(how)) => Some(how),
-        None => Some((RESET_TIMEOUT, 0)),
+    let (reset, pending_credit) = match done {
+        Some(Ok(pending)) => (None, pending),
+        Some(Err(how)) => (Some(how), None),
+        None => (Some((RESET_TIMEOUT, 0)), None),
     };
     hub.lock().exchanged(id, reset);
+    if let Some((body, owed)) = pending_credit {
+        drain_credit(hub, id, body, owed).await;
+    }
 }
 
 impl ClientSession {
@@ -478,13 +502,16 @@ impl ClientSession {
         if !self.h2 {
             if !head.headers.contains_key(http::header::HOST) {
                 if let Some(host) = head.authority.and_then(|a| HeaderValue::from_str(a).ok()) {
-                    head.headers.insert(http::header::HOST, host);
+                    head.headers
+                        .try_insert(http::header::HOST, host)
+                        .map_err(|_| refuse("too many HTTP header fields"))?;
                 }
             }
             if let Some(n) = head.body_len {
                 if !head.headers.contains_key(http::header::CONTENT_LENGTH) {
                     head.headers
-                        .insert(http::header::CONTENT_LENGTH, HeaderValue::from(n));
+                        .try_insert(http::header::CONTENT_LENGTH, HeaderValue::from(n))
+                        .map_err(|_| refuse("too many HTTP header fields"))?;
                 }
             }
         }
