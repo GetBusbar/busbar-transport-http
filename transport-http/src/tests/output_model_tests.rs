@@ -606,17 +606,52 @@ fn h2_peer_cancel_of_unanswered_bodyless_request_has_one_reset_and_terminal_outc
 }
 
 #[test]
+fn h2_peer_cancel_after_request_end_releases_outstanding_credit_task() {
+    let mut s = Served::begin("h2");
+    let mut opening = H2_OPENING.to_vec();
+    opening.extend(h2_frame(4, 1, 0, &[]));
+    let mut head = h2_get(1);
+    head[4] = 4;
+    opening.extend(head);
+    s.ingest(&opening);
+    let ended = s.ingest(&h2_frame(0, 1, 1, b"request body"));
+    assert!(busbar_plugin_abi::records::Records::new(ended.as_bytes())
+        .any(|rec| rec.expect("record").tag == busbar_plugin_abi::transport::tag::STREAM_END));
+    assert_eq!(
+        s.session.streams(),
+        1,
+        "the unanswered request remains live before cancellation"
+    );
+    let out = s.ingest(&h2_reset(1, h2::Reason::CANCEL));
+    let mut answers = out.as_bytes().to_vec();
+    answers.extend_from_slice(s.timer().as_bytes());
+    assert_eq!(
+        Answer::new(&answers)
+            .filter(|rec| matches!(rec, Ok(Rec::Reset(reset)) if reset.stream == 1))
+            .count(),
+        1
+    );
+    assert_eq!(s.host.ending(1).map(|end| end.how), Some(END_FAILED));
+    assert_eq!(s.host.open(), 0);
+    assert_eq!(
+        s.session.streams(),
+        0,
+        "cancellation releases the reader awaiting CONSUMED"
+    );
+}
+
+#[test]
 fn h2_consumed_returns_receive_window_credit() {
     let mut s = Served::begin("h2");
     let mut opening = H2_OPENING.to_vec();
+    opening.extend(h2_frame(4, 1, 0, &[]));
     let mut head = h2_get(1);
     head[4] = 4; // END_HEADERS, with a request body still to follow.
     opening.extend(head);
     s.ingest(&opening);
     let window = s.host.session().expect("session").stream_window as usize;
-    let chunk = vec![b'x'; 16_384];
-    for _ in 0..window / chunk.len() {
-        s.ingest(&h2_frame(0, 0, 1, &chunk));
+    for bytes in vec![b'x'; window].chunks(16_384) {
+        s.ingest(&h2_frame(0, 0, 1, bytes));
     }
     assert!(
         frame_payloads(s.host.wire(), 8, 1).is_empty(),
