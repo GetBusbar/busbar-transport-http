@@ -301,8 +301,12 @@ struct Dialled {
 
 impl Dialled {
     fn begin(alpn: &str) -> Dialled {
+        Self::with_settings(alpn, Settings::default())
+    }
+
+    fn with_settings(alpn: &str, settings: Settings) -> Dialled {
         let mut out = Reply::new();
-        let session = ClientSession::begin(alpn, false, Settings::default(), 1, &mut out)
+        let session = ClientSession::begin(alpn, false, settings, 1, &mut out)
             .expect("a dialled conn begins");
         let mut host = Checker::new();
         host.begin(out.as_bytes())
@@ -452,7 +456,6 @@ fn an_h2_dial_states_multiplexing() {
     let session = d.host.session().expect("a SESSION record");
     assert_eq!(session.flags, S_MULTIPLEX);
     assert!(session.stream_window > 0 && session.stream_window <= session.conn_window);
-    let _ = RESET_NOT_PROCESSED;
 }
 
 /// What an HTTP/2 client opens with: the preface and an empty SETTINGS frame.
@@ -464,6 +467,186 @@ fn h2_get(stream: u32) -> Vec<u8> {
     frame.extend_from_slice(&stream.to_be_bytes());
     frame.extend_from_slice(b"\x82\x86\x84\x41\x04test");
     frame
+}
+
+/// A complete HTTP/2 frame, using the same uncompressed fixtures as `h2_get`.
+fn h2_frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
+    let mut frame = (payload.len() as u32).to_be_bytes()[1..].to_vec();
+    frame.extend_from_slice(&[kind, flags]);
+    frame.extend_from_slice(&stream.to_be_bytes());
+    frame.extend_from_slice(payload);
+    frame
+}
+
+fn h2_reset(stream: u32, reason: h2::Reason) -> Vec<u8> {
+    h2_frame(3, 0, stream, &u32::from(reason).to_be_bytes())
+}
+
+fn frame_payloads(wire: &[u8], kind: u8, stream: u32) -> Vec<Vec<u8>> {
+    let mut rest = wire
+        .strip_prefix(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+        .unwrap_or(wire);
+    let mut found = Vec::new();
+    while !rest.is_empty() {
+        assert!(rest.len() >= 9, "complete frame header");
+        let len = u32::from_be_bytes([0, rest[0], rest[1], rest[2]]) as usize;
+        assert!(rest.len() >= 9 + len, "complete frame payload");
+        if rest[3] == kind && u32::from_be_bytes(rest[5..9].try_into().unwrap()) == stream {
+            found.push(rest[9..9 + len].to_vec());
+        }
+        rest = &rest[9 + len..];
+    }
+    found
+}
+
+fn empty_h2_request(d: &mut Dialled) -> u64 {
+    let head = messages_head(8, 0, None);
+    let id = d
+        .open(piece::HEAD | piece::END, &[head.as_bytes()], &[8])
+        .expect("opened");
+    d.ingest(&h2_frame(4, 0, 0, &[]));
+    assert_eq!(d.host.ending(id).map(|end| end.how), Some(END_FLUSH));
+    assert!(
+        !frame_payloads(d.host.wire(), 1, 1).is_empty(),
+        "request serialized"
+    );
+    id
+}
+
+#[test]
+fn h2_peer_refusal_marks_only_unprocessed_requests_retryable() {
+    for (reason, flags) in [
+        (h2::Reason::REFUSED_STREAM, RESET_NOT_PROCESSED),
+        (h2::Reason::CANCEL, 0),
+    ] {
+        let mut d = Dialled::begin("h2");
+        let id = empty_h2_request(&mut d);
+        let out = d.ingest(&h2_reset(1, reason));
+        let resets: Vec<_> = Answer::new(out.as_bytes())
+            .filter_map(|rec| match rec.expect("record") {
+                Rec::Reset(reset) => Some((reset.stream, reset.flags)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(resets, [(id, flags)]);
+    }
+}
+
+#[test]
+fn h2_engine_cancel_after_empty_request_serialization_cancels_the_wire_stream() {
+    for piece in [piece::RESET, piece::REFUSE] {
+        let mut d = Dialled::begin("h2");
+        let id = empty_h2_request(&mut d);
+        let mut out = Reply::new();
+        d.session
+            .emit(d.now + 1, id, piece, (0, 0), &[], &mut out)
+            .expect("cancel");
+        d.host
+            .answer(out.as_bytes())
+            .expect("cancel keeps output model");
+        d.pump();
+        assert_eq!(
+            frame_payloads(d.host.wire(), 3, 1),
+            [u32::from(h2::Reason::CANCEL).to_be_bytes().to_vec()]
+        );
+        let delayed = d.ingest(&h2_frame(1, 5, 1, &[0x88]));
+        assert!(!Answer::new(delayed.as_bytes())
+            .any(|rec| matches!(rec, Ok(Rec::Head { stream, .. }) if stream == id)));
+    }
+}
+
+#[test]
+fn h2_completed_response_waiting_for_credit_does_not_time_out() {
+    let settings = Settings {
+        request_timeout: std::time::Duration::from_secs(1),
+        ..Settings::default()
+    };
+    let mut d = Dialled::with_settings("h2", settings);
+    let id = empty_h2_request(&mut d);
+    d.ingest(&h2_frame(1, 4, 1, &[0x88]));
+    let ended = d.ingest(&h2_frame(0, 1, 1, b"ok"));
+    assert!(busbar_plugin_abi::records::Records::new(ended.as_bytes())
+        .any(|rec| rec.expect("record").tag == busbar_plugin_abi::transport::tag::STREAM_END));
+    let mut out = Reply::new();
+    d.session
+        .timer(2_000_000_000, &mut out)
+        .expect("past request timeout");
+    d.host
+        .answer(out.as_bytes())
+        .expect("timeout keeps output model");
+    assert!(!Answer::new(out.as_bytes())
+        .any(|rec| matches!(rec, Ok(Rec::Reset(reset)) if reset.stream == id)));
+    let mut out = Reply::new();
+    d.session
+        .emit(2_000_000_001, id, piece::CONSUMED, (0, 2), &[], &mut out)
+        .expect("return completed response credit");
+    d.host
+        .answer(out.as_bytes())
+        .expect("credit keeps output model");
+}
+
+#[test]
+fn h2_peer_cancel_of_unanswered_bodyless_request_has_one_reset_and_terminal_outcome() {
+    let mut s = Served::begin("h2");
+    let mut opening = H2_OPENING.to_vec();
+    opening.extend(h2_get(1));
+    s.ingest(&opening);
+    let out = s.ingest(&h2_reset(1, h2::Reason::CANCEL));
+    let mut answers = out.as_bytes().to_vec();
+    answers.extend_from_slice(s.timer().as_bytes());
+    assert_eq!(
+        Answer::new(&answers)
+            .filter(|rec| matches!(rec, Ok(Rec::Reset(reset)) if reset.stream == 1))
+            .count(),
+        1
+    );
+    assert_eq!(s.host.ending(1).map(|end| end.how), Some(END_FAILED));
+    assert_eq!(s.host.open(), 0);
+    assert_eq!(s.session.streams(), 0);
+}
+
+#[test]
+fn h2_consumed_returns_receive_window_credit() {
+    let mut s = Served::begin("h2");
+    let mut opening = H2_OPENING.to_vec();
+    let mut head = h2_get(1);
+    head[4] = 4; // END_HEADERS, with a request body still to follow.
+    opening.extend(head);
+    s.ingest(&opening);
+    let window = s.host.session().expect("session").stream_window as usize;
+    let chunk = vec![b'x'; 16_384];
+    for _ in 0..window / chunk.len() {
+        s.ingest(&h2_frame(0, 0, 1, &chunk));
+    }
+    assert!(
+        frame_payloads(s.host.wire(), 8, 1).is_empty(),
+        "delivery alone returns no stream credit"
+    );
+    let mut out = Reply::new();
+    s.session
+        .emit(
+            s.now + 1,
+            1,
+            piece::CONSUMED,
+            (0, window as u64),
+            &[],
+            &mut out,
+        )
+        .expect("return receive credit");
+    s.check(&out).expect("credit keeps output model");
+    s.timer();
+    let updates = frame_payloads(s.host.wire(), 8, 1);
+    assert!(!updates.is_empty(), "CONSUMED reopens the stream window");
+    assert_eq!(
+        updates
+            .iter()
+            .map(
+                |bytes| u32::from_be_bytes(bytes.as_slice().try_into().expect("window increment"))
+                    as usize
+            )
+            .sum::<usize>(),
+        window
+    );
 }
 
 /// Two answers interleaved on one HTTP/2 connection, one of them stopped by the engine: each stream is

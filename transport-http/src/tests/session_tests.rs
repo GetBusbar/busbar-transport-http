@@ -668,6 +668,74 @@ fn h2_get(stream: u32) -> Vec<u8> {
     frame
 }
 
+/// A complete, body-less HTTP/2 request, including the connection preface and SETTINGS.
+fn h2_opening() -> Vec<u8> {
+    let mut opening =
+        b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00".to_vec();
+    opening.extend(h2_get(1));
+    opening
+}
+
+/// Negotiating HTTP/2 commits the server to HTTP/2, including before any bytes arrive.
+#[test]
+fn negotiated_h2_never_publishes_an_http1_request() {
+    for idle_first in [false, true] {
+        let mut out = Reply::new();
+        let mut s = ServerSession::begin("h2", true, 1, &mut out).expect("begin h2");
+        if idle_first {
+            idle(&mut s, 2);
+        }
+        let mut answer = ingest(&mut s, 3, GET);
+        let mut out = Reply::new();
+        s.timer(4, &mut out).expect("timer");
+        answer.extend(read(&out));
+        assert_eq!(heads(&answer), [], "idle first: {idle_first}");
+        assert!(count(&answer, tag::CLOSE) >= 1, "{answer:?}");
+        assert_eq!(s.streams(), 0);
+    }
+}
+
+/// An HTTP/2 preface cannot override the negotiated HTTP/1.1 protocol.
+#[test]
+fn negotiated_http1_never_accepts_an_http2_request() {
+    for idle_first in [false, true] {
+        let mut out = Reply::new();
+        let mut s = ServerSession::begin("http/1.1", true, 1, &mut out).expect("begin http1");
+        if idle_first {
+            idle(&mut s, 2);
+        }
+        let mut answer = ingest(&mut s, 3, &h2_opening());
+        let mut out = Reply::new();
+        s.timer(4, &mut out).expect("timer");
+        answer.extend(read(&out));
+        assert_eq!(heads(&answer), [], "idle first: {idle_first}");
+        assert!(count(&answer, tag::CLOSE) >= 1, "{answer:?}");
+        assert_eq!(s.streams(), 0);
+    }
+}
+
+/// An idle notice before the first byte retains both negotiated protocols' valid requests.
+#[test]
+fn an_idle_negotiated_conn_preserves_its_protocol() {
+    for (alpn, request) in [("http/1.1", GET.to_vec()), ("h2", h2_opening())] {
+        let mut out = Reply::new();
+        let mut s = ServerSession::begin(alpn, true, 1, &mut out).expect("begin");
+        idle(&mut s, 2);
+        let answer = ingest(&mut s, 3, &request);
+        assert_eq!(heads(&answer), [(1, true)], "{alpn}");
+        assert_eq!(count(&answer, tag::CLOSE), 0, "{alpn}: {answer:?}");
+    }
+}
+
+/// Unsupported ALPN values fail before a session can publish requests.
+#[test]
+fn an_unknown_server_alpn_is_rejected() {
+    let mut out = Reply::new();
+    assert!(ServerSession::begin("other-protocol", true, 1, &mut out).is_err());
+    let answer = read(&out);
+    assert_eq!(heads(&answer), []);
+}
+
 /// A stream core reset before it answered leaves no record behind once hyper has let go of it.
 #[test]
 fn a_stream_core_reset_is_forgotten() {
