@@ -122,13 +122,6 @@ fn field(name: &str, value: &[u8]) -> Result<(HeaderName, HeaderValue), Fail> {
     Ok((n, v))
 }
 
-fn append_field(headers: &mut HeaderMap, name: HeaderName, value: HeaderValue) -> Result<(), Fail> {
-    headers
-        .try_append(name, value)
-        .map_err(|_| invalid("too many HTTP header fields"))?;
-    Ok(())
-}
-
 /// PAIR records (a trailers piece) as a header map.
 pub(crate) fn read_pairs(bytes: &[u8]) -> Result<HeaderMap, Fail> {
     let mut map = HeaderMap::new();
@@ -141,7 +134,7 @@ pub(crate) fn read_pairs(bytes: &[u8]) -> Result<HeaderMap, Fail> {
             .pair()
             .map_err(|_| invalid("a trailer record is not a pair"))?;
         let (n, v) = field(name, value)?;
-        append_field(&mut map, n, v)?;
+        map.append(n, v);
     }
     Ok(map)
 }
@@ -179,7 +172,7 @@ pub(crate) fn read_response_head(bytes: &[u8]) -> Result<ResponseHead, Fail> {
                 let v = HeaderValue::from_maybe_shared(copy.slice_ref(value)).map_err(|_| {
                     invalid("a head line's value holds a byte an HTTP field cannot carry")
                 })?;
-                append_field(&mut headers, n, v)?;
+                headers.append(n, v);
             }
             // H_BUDGET_NS and H_BODY_LEN are a dial's facts; a response head carries neither.
             _ => {}
@@ -206,6 +199,13 @@ pub(crate) struct RequestHead<'a> {
 
 /// The byte a sealed value's filler is made of. It never reaches the wire and says nothing about the value.
 const FILLER: u8 = b'x';
+
+/// H_SEALED_PAIR and H_SEALED_QUERY (head vocabulary, core-written, a dial's head only): a header line or a
+/// query pair whose value core writes itself. Body: `{ name_len: u32, len: u32 }` then the name. The slot of
+/// each is its position among the sealed records of the head. ASSUMED numbers (beside H_BUDGET_NS 0x0025 and
+/// H_BODY_LEN 0x0026) and layout, until the head vocabulary of the contract states them.
+pub(crate) const H_SEALED_PAIR: u16 = 0x0027;
+pub(crate) const H_SEALED_QUERY: u16 = 0x0028;
 
 /// Reads a sealed record's body: the name and the sealed value's length.
 fn sealed(body: &[u8]) -> Result<(&[u8], u32), Fail> {
@@ -236,14 +236,14 @@ pub(crate) fn read_request_head(bytes: &[u8], drop_host: bool) -> Result<Request
     let mut body_len = None;
     let mut headers = HeaderMap::new();
     let mut sealed_queries = Vec::new();
-    let mut saw_sealed_pair = false;
+    let mut sealed_pairs = 0u32;
     for rec in Records::new(bytes) {
         let rec = rec.map_err(|_| invalid("the head is not well-formed records"))?;
         match rec.tag {
             // The wire carries the target before the lines, and sealed slots are covered in slot order
             // (rule L9): a sealed query after a sealed line could never be covered in order.
-            generic::H_SEALED_QUERY => {
-                if saw_sealed_pair {
+            H_SEALED_QUERY => {
+                if sealed_pairs != 0 {
                     return Err(invalid(
                         "a sealed query value is declared after a sealed header value",
                     ));
@@ -252,7 +252,7 @@ pub(crate) fn read_request_head(bytes: &[u8], drop_host: bool) -> Result<Request
             }
             // The serializer writes lines in the order of their names' first appearance: a sealed line
             // whose name already appeared would be written before the sealed lines declared ahead of it.
-            generic::H_SEALED_PAIR => {
+            H_SEALED_PAIR => {
                 let (name, len) = sealed(rec.body)?;
                 let name = HeaderName::from_bytes(name)
                     .map_err(|_| invalid("a sealed header's name is not a field name"))?;
@@ -266,11 +266,27 @@ pub(crate) fn read_request_head(bytes: &[u8], drop_host: bool) -> Result<Request
                     usize::try_from(len)
                         .map_err(|_| invalid("a sealed value is too long"))?
                 ];
-                let mut value = HeaderValue::from_maybe_shared(bytes::Bytes::from(filler))
+                let mut value = HeaderValue::from_bytes(&filler)
                     .map_err(|_| invalid("a sealed value is too long"))?;
                 value.set_sensitive(true);
-                append_field(&mut headers, name, value)?;
-                saw_sealed_pair = true;
+                headers.append(name, value);
+                sealed_pairs += 1;
+            }
+            generic::PAIR if sealed_pairs != 0 => {
+                // A plain line after a sealed one: accepted only under a name not yet in the head, for
+                // the same ordering reason.
+                let (name, value) = rec
+                    .pair()
+                    .map_err(|_| invalid("a head line is not a pair"))?;
+                let (n, v) = field(name, value)?;
+                if drop_host && n == http::header::HOST {
+                    host = Some(v);
+                    continue;
+                }
+                if headers.get(&n).is_some_and(HeaderValue::is_sensitive) {
+                    return Err(invalid("a plain line repeats a sealed header's name"));
+                }
+                headers.append(n, v);
             }
             generic::H_METHOD => {
                 let m = rec.text().map_err(|_| invalid("H_METHOD is not text"))?;
@@ -301,10 +317,7 @@ pub(crate) fn read_request_head(bytes: &[u8], drop_host: bool) -> Result<Request
                     host = Some(v);
                     continue;
                 }
-                if saw_sealed_pair && headers.get(&n).is_some_and(HeaderValue::is_sensitive) {
-                    return Err(invalid("a plain line repeats a sealed header's name"));
-                }
-                append_field(&mut headers, n, v)?;
+                headers.append(n, v);
             }
             // H_BUDGET_NS is the exchange's deadline: core enforces it; this wire states no deadline line.
             _ => {}
@@ -325,9 +338,6 @@ pub(crate) fn read_request_head(bytes: &[u8], drop_host: bool) -> Result<Request
 /// Appends the sealed query pairs to an encoded target, each as `name=` and a filler of the value's
 /// length, and returns where each filler sits (offset and length in the target), in slot order.
 pub(crate) fn seal_target(target: &mut Vec<u8>, queries: &[(&[u8], u32)]) -> Vec<(u32, u32)> {
-    if queries.is_empty() {
-        return Vec::new();
-    }
     let mut spans = Vec::with_capacity(queries.len());
     let mut has_query = target.contains(&b'?');
     for (name, len) in queries {

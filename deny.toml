@@ -210,8 +210,6 @@ deny = [
 skip = [
     { crate = "base64@0.22.1", reason = "busbar's own lock holds this duplicate" },
     { crate = "base64@0.23.1", reason = "busbar's own lock holds this duplicate" },
-    { crate = "bit-vec@0.8.0", reason = "busbar's own lock holds this duplicate" },
-    { crate = "bit-vec@0.9.1", reason = "busbar's own lock holds this duplicate" },
     { crate = "block-buffer@0.10.4", reason = "busbar's own lock holds this duplicate" },
     { crate = "block-buffer@0.12.1", reason = "busbar's own lock holds this duplicate" },
     { crate = "cpufeatures@0.2.17", reason = "busbar's own lock holds this duplicate" },
@@ -223,16 +221,12 @@ skip = [
     { crate = "getrandom@0.2.17", reason = "busbar's own lock holds this duplicate" },
     { crate = "getrandom@0.3.4", reason = "busbar's own lock holds this duplicate" },
     { crate = "getrandom@0.4.3", reason = "busbar's own lock holds this duplicate" },
-    { crate = "nom@7.1.3", reason = "busbar's own lock holds this duplicate" },
-    { crate = "nom@8.0.0", reason = "busbar's own lock holds this duplicate" },
     { crate = "r-efi@5.3.0", reason = "busbar's own lock holds this duplicate" },
     { crate = "r-efi@6.0.0", reason = "busbar's own lock holds this duplicate" },
     { crate = "sha2@0.10.9", reason = "busbar's own lock holds this duplicate" },
     { crate = "sha2@0.11.1", reason = "busbar's own lock holds this duplicate" },
     { crate = "syn@2.0.117", reason = "busbar's own lock holds this duplicate" },
     { crate = "syn@3.0.3", reason = "busbar's own lock holds this duplicate" },
-    { crate = "untrusted@0.7.1", reason = "busbar's own lock holds this duplicate" },
-    { crate = "untrusted@0.9.0", reason = "busbar's own lock holds this duplicate" },
     { crate = "windows-sys@0.52.0", reason = "busbar's own lock holds this duplicate" },
     { crate = "windows-sys@0.61.2", reason = "busbar's own lock holds this duplicate" },
 ]
@@ -253,7 +247,6 @@ allow-git = [
     # Adopted HTTP-PROJECTION-PRODUCER r2 and native serializer cohort; exact revs in locks.
     "https://github.com/MattJackson/http",
     "https://github.com/MattJackson/hyper",
-    "https://github.com/MattJackson/hyper-util",
     # Adopted TLS output/ticket storage r2; immutable revision in consuming locks.
     "https://github.com/MattJackson/rustls",
     # YAML: busbar's opt-in serde_yaml-compatibility patches, offered upstream; exact revisions in

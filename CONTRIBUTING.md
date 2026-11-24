@@ -12,7 +12,7 @@ Thanks for your interest in improving `busbar-transport-http`.
 
 ## Layout
 
-Every busbar plugin repo has the same skeleton. This one is a three-member Cargo workspace: `transport-http/` holds the plugin's logic, `transport-http-plugin/` is the thin `cdylib` that packages it as a droppable `kind: transport` plugin, and `transport-reference/` provides the reference transport test image. busbar itself is a git dependency
+Every busbar plugin repo has the same skeleton. This one is a two-crate Cargo workspace: `transport-http/` holds the plugin's logic and `transport-http-plugin/` is the thin `cdylib` that packages it as a droppable `kind: transport` plugin. busbar itself is a git dependency
 pinned to the commit in `.busbar-ref`. The CI, release, dependency and lint configuration
 are rendered by `busbar-release plugin heal` from the fleet template (example-private/busbar-release
 `template/`), [busbar's plugin registry](https://github.com/GetBusbar/busbar/blob/main/plugins.yaml)
@@ -39,7 +39,7 @@ this does not make the two complete dependency graphs or every resolved version 
 ```bash
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo build --release --locked -p busbar-transport-http-plugin --lib --features dropped-in
+cargo build --release --locked -p busbar-transport-http-plugin --lib
 BUSBAR_PLUGIN_CDYLIB="$PWD/target/release/libbusbar_transport_http_plugin.so" cargo test --release --workspace --locked
 ```
 
