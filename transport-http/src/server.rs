@@ -37,7 +37,7 @@ use busbar_plugin_abi::fail::{refused, Fail};
 use busbar_plugin_abi::kinds::transport::transport::{
     tag, StreamFlow, E_REFUSE_HEAD_SENT, SH_END_STREAM,
 };
-use busbar_plugin_abi::memio::records::{piece, SessionRec, S_MULTIPLEX};
+use busbar_plugin_abi::memio::records::{piece, SessionRec};
 use busbar_plugin_abi::memio::MemIo;
 use busbar_plugin_abi::records::{Reply, Scratch, Writer};
 use bytes::Bytes;
@@ -47,7 +47,7 @@ use hyper::rt::Write as _;
 use hyper_util::server::conn::auto;
 
 use crate::hub::{
-    finish, Aborted, Call, Event, Hub, OutBody, OutQueue, Served, Sink, FIRST_STREAM,
+    finish, Aborted, Call, Event, Hub, OutBody, OutQueue, Served, Sink, FIRST_STREAM, H2_SESSION,
     RESET_PROTOCOL, RUN_BUDGET,
 };
 use crate::wire;
@@ -56,10 +56,6 @@ use crate::wire;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// The streams an HTTP/2 conn may have open at once: hyper's own server default, stated here once.
 const CONCURRENT_STREAMS: u32 = 200;
-/// The HTTP/2 flow-control windows an accepted conn declares, in bytes: what the engine can be made to hold
-/// of one request body, and of all of them, before it gives credit (the SESSION record states both).
-pub(crate) const H2_STREAM_WINDOW: u32 = 1 << 20;
-pub(crate) const H2_CONN_WINDOW: u32 = 4 << 20;
 /// The most bytes kept to hand an upgrade's unread bytes over (a head is far smaller).
 const RAW_MAX: usize = 64 * 1024;
 /// What an HTTP/2 connection opens with (RFC 9113 §3.4).
@@ -136,8 +132,8 @@ fn serve(mio: &mut MemIo, hub: &Arc<Hub>, tls: bool, multiplex: bool, http1_only
             .http2()
             .timer(timer)
             .adaptive_window(false)
-            .initial_stream_window_size(H2_STREAM_WINDOW)
-            .initial_connection_window_size(H2_CONN_WINDOW)
+            .initial_stream_window_size(H2_SESSION.stream_window)
+            .initial_connection_window_size(H2_SESSION.conn_window)
             .max_concurrent_streams(CONCURRENT_STREAMS);
         let accept = Accept {
             hub: task_hub.clone(),
@@ -230,11 +226,13 @@ impl hyper::service::Service<Request<Incoming>> for Accept {
             upgrade,
             head_method: parts.method == Method::HEAD,
         };
+        let parts = Box::new(parts);
+        let wire_stream = body.wire_stream();
         let id = {
             let mut st = self.hub.lock();
             let asks = served.upgrade.is_some();
             // One speaker when a body follows: the task that reads it.
-            let id = match body.wire_stream() {
+            let id = match wire_stream {
                 Some(wire) => {
                     st.h2 = true;
                     let id = u64::from(wire);
@@ -246,17 +244,17 @@ impl hyper::service::Service<Request<Incoming>> for Accept {
             if !asks || id != FIRST_STREAM {
                 st.recording = false;
             }
+            st.tell(Event::Request {
+                stream: id,
+                end,
+                parts,
+                tls: self.tls,
+            });
             id
         };
-        self.hub.tell(Event::Request {
-            stream: id,
-            end,
-            parts: Box::new(parts),
-            tls: self.tls,
-        });
         if !end {
             let live = self.hub.live(id);
-            let credit = self.multiplex && body.wire_stream().is_some();
+            let credit = self.multiplex && wire_stream.is_some();
             hyper::rt::Executor::execute(&self.hub.exec, async move {
                 pump(&live.hub, live.id, body, credit).await;
             });
@@ -369,11 +367,7 @@ impl ServerSession {
         let hub = Hub::new(mio.executor(), mio.labels());
         serve(&mut mio, &hub, tls, multiplex, false);
         let session = if multiplex {
-            SessionRec {
-                flags: S_MULTIPLEX,
-                stream_window: H2_STREAM_WINDOW,
-                conn_window: H2_CONN_WINDOW,
-            }
+            H2_SESSION
         } else {
             SessionRec::default()
         };
@@ -676,7 +670,7 @@ impl ServerSession {
         } else if complete_alone && !h2 {
             // Kept until END; the body pieces of such a message are counted and dropped in `Hub::queue`.
             st.body(stream, OutQueue::empty());
-            st.hold(stream, served, resp);
+            st.hold(stream, resp);
             return Ok(None);
         } else {
             st.body(stream, OutQueue::new(None));

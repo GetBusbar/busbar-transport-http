@@ -200,13 +200,6 @@ pub(crate) struct RequestHead<'a> {
 /// The byte a sealed value's filler is made of. It never reaches the wire and says nothing about the value.
 const FILLER: u8 = b'x';
 
-/// H_SEALED_PAIR and H_SEALED_QUERY (head vocabulary, core-written, a dial's head only): a header line or a
-/// query pair whose value core writes itself. Body: `{ name_len: u32, len: u32 }` then the name. The slot of
-/// each is its position among the sealed records of the head. ASSUMED numbers (beside H_BUDGET_NS 0x0025 and
-/// H_BODY_LEN 0x0026) and layout, until the head vocabulary of the contract states them.
-pub(crate) const H_SEALED_PAIR: u16 = 0x0027;
-pub(crate) const H_SEALED_QUERY: u16 = 0x0028;
-
 /// Reads a sealed record's body: the name and the sealed value's length.
 fn sealed(body: &[u8]) -> Result<(&[u8], u32), Fail> {
     let bad = || invalid("a sealed head record is not a name length, a value length and a name");
@@ -236,14 +229,14 @@ pub(crate) fn read_request_head(bytes: &[u8], drop_host: bool) -> Result<Request
     let mut body_len = None;
     let mut headers = HeaderMap::new();
     let mut sealed_queries = Vec::new();
-    let mut sealed_pairs = 0u32;
+    let mut saw_sealed_pair = false;
     for rec in Records::new(bytes) {
         let rec = rec.map_err(|_| invalid("the head is not well-formed records"))?;
         match rec.tag {
             // The wire carries the target before the lines, and sealed slots are covered in slot order
             // (rule L9): a sealed query after a sealed line could never be covered in order.
-            H_SEALED_QUERY => {
-                if sealed_pairs != 0 {
+            generic::H_SEALED_QUERY => {
+                if saw_sealed_pair {
                     return Err(invalid(
                         "a sealed query value is declared after a sealed header value",
                     ));
@@ -252,7 +245,7 @@ pub(crate) fn read_request_head(bytes: &[u8], drop_host: bool) -> Result<Request
             }
             // The serializer writes lines in the order of their names' first appearance: a sealed line
             // whose name already appeared would be written before the sealed lines declared ahead of it.
-            H_SEALED_PAIR => {
+            generic::H_SEALED_PAIR => {
                 let (name, len) = sealed(rec.body)?;
                 let name = HeaderName::from_bytes(name)
                     .map_err(|_| invalid("a sealed header's name is not a field name"))?;
@@ -270,23 +263,7 @@ pub(crate) fn read_request_head(bytes: &[u8], drop_host: bool) -> Result<Request
                     .map_err(|_| invalid("a sealed value is too long"))?;
                 value.set_sensitive(true);
                 headers.append(name, value);
-                sealed_pairs += 1;
-            }
-            generic::PAIR if sealed_pairs != 0 => {
-                // A plain line after a sealed one: accepted only under a name not yet in the head, for
-                // the same ordering reason.
-                let (name, value) = rec
-                    .pair()
-                    .map_err(|_| invalid("a head line is not a pair"))?;
-                let (n, v) = field(name, value)?;
-                if drop_host && n == http::header::HOST {
-                    host = Some(v);
-                    continue;
-                }
-                if headers.get(&n).is_some_and(HeaderValue::is_sensitive) {
-                    return Err(invalid("a plain line repeats a sealed header's name"));
-                }
-                headers.append(n, v);
+                saw_sealed_pair = true;
             }
             generic::H_METHOD => {
                 let m = rec.text().map_err(|_| invalid("H_METHOD is not text"))?;
@@ -316,6 +293,9 @@ pub(crate) fn read_request_head(bytes: &[u8], drop_host: bool) -> Result<Request
                 if drop_host && n == http::header::HOST {
                     host = Some(v);
                     continue;
+                }
+                if saw_sealed_pair && headers.get(&n).is_some_and(HeaderValue::is_sensitive) {
+                    return Err(invalid("a plain line repeats a sealed header's name"));
                 }
                 headers.append(n, v);
             }

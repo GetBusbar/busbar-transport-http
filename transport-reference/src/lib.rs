@@ -21,7 +21,7 @@ use busbar_plugin_abi::memio::records::Answer;
 use busbar_plugin_abi::memio::reference::{Break, Line};
 use busbar_plugin_abi::need::ChainBytes;
 use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
-use busbar_plugin_abi::records::Out;
+use busbar_plugin_abi::records::{tag as generic, Out};
 use busbar_plugin_abi::transport::{self, ConnInfo};
 use busbar_plugin_abi::types::{Bytes, Slice};
 use busbar_plugin_abi::Transport;
@@ -62,7 +62,10 @@ fn rule(config: &[u8]) -> Result<Option<Break>, Fail> {
 /// The value length of the first sealed record of a head, if it has one.
 fn sealed_len(head: &[u8]) -> Option<u32> {
     Answer::new(head).find_map(|rec| match rec {
-        Ok(busbar_plugin_abi::memio::records::Rec::Other(0x0027 | 0x0028, body)) => {
+        Ok(busbar_plugin_abi::memio::records::Rec::Other(
+            generic::H_SEALED_PAIR | generic::H_SEALED_QUERY,
+            body,
+        )) => {
             let len = body.get(4..8)?;
             Some(u32::from_le_bytes([len[0], len[1], len[2], len[3]]))
         }

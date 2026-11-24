@@ -32,7 +32,7 @@ use busbar_plugin_abi::kinds::transport::transport::{
 };
 use busbar_plugin_abi::memio::records::{
     self, SessionRec, StreamReset, WireEnd, END_FAILED, END_FLUSH, END_NO_BODY, END_SHUTDOWN,
-    WIRE_CONTROL, WIRE_PAYLOAD,
+    S_MULTIPLEX, WIRE_CONTROL, WIRE_PAYLOAD,
 };
 use busbar_plugin_abi::memio::{Ended, MemExec, MemIo, MemLabels, Ran, Shape};
 use busbar_plugin_abi::records::{Full, Reply, Writer};
@@ -42,6 +42,22 @@ use http_body::{Body, Frame, SizeHint};
 use hyper::client::conn::{http1, http2};
 
 use crate::wire;
+
+/// HTTP/2 receive windows for both roles, in bytes. Give hyper the same limits the engine sees.
+pub(crate) const H2_SESSION: SessionRec = SessionRec {
+    flags: S_MULTIPLEX,
+    stream_window: 1 << 20,
+    conn_window: 4 << 20,
+};
+
+/// Keep the current task waker across polls. `Waker::clone_from` reuses it if both wake the same task.
+fn register_waker(slot: &mut Option<Waker>, waker: &Waker) {
+    if let Some(current) = slot {
+        current.clone_from(waker);
+    } else {
+        *slot = Some(waker.clone());
+    }
+}
 
 /// A stream's outbound queue is full (STREAM_FULL) at this many queued bytes.
 pub(crate) const HIGH_WATER: usize = 256 * 1024;
@@ -326,7 +342,7 @@ struct Stream {
     served: Option<Served>,
     /// Accepted side, HTTP/1.1: a head that is complete by itself (204, 304, an answer to HEAD, a stated
     /// length of 0), kept until the engine's END piece (rule L8).
-    held: Option<(Served, http::Response<OutBody>)>,
+    held: Option<http::Response<OutBody>>,
     /// Accepted side: the engine's answer, until hyper's service future takes it.
     answer: Option<http::Response<OutBody>>,
     /// ... and that future while it waits for it.
@@ -588,9 +604,9 @@ impl State {
     }
 
     /// Keeps a head that is complete by itself until the engine's END piece.
-    pub(crate) fn hold(&mut self, stream: u64, served: Served, resp: http::Response<OutBody>) {
+    pub(crate) fn hold(&mut self, stream: u64, resp: http::Response<OutBody>) {
         if let Some(s) = self.streams.get_mut(&stream) {
-            s.held = Some((served, resp));
+            s.held = Some(resp);
         }
     }
 
@@ -634,10 +650,7 @@ impl State {
             s.asker = None;
             return Poll::Ready(Err(Aborted));
         }
-        match &mut s.asker {
-            Some(w) if w.will_wake(waker) => {}
-            w => *w = Some(waker.clone()),
-        }
+        register_waker(&mut s.asker, waker);
         Poll::Pending
     }
 
@@ -670,7 +683,7 @@ impl State {
             s.wire.ended = true;
             self.ends.push(WireEnd { stream, how, arg });
         }
-        let unanswered = held.and_then(|(_served, resp)| {
+        let unanswered = held.and_then(|resp| {
             self.next_message(stream);
             // A request hyper already gave up on takes no answer: the caller drops it.
             self.answer(stream, resp)
@@ -683,12 +696,14 @@ impl State {
     /// abort on the wire), what was told for it and not yet written is taken back, and its tasks are no
     /// longer heard. A message that never reached hyper, or that hyper had already finished, fails here;
     /// one hyper is still writing fails when hyper gives it up (RST_STREAM, or the conn going).
-    pub(crate) fn abort(&mut self, stream: u64) -> Option<Waker> {
+    fn abort(&mut self, stream: u64) -> (Option<Waker>, Option<http::Response<OutBody>>) {
         self.events.retain(|e| e.stream() != stream);
-        let s = self.streams.get_mut(&stream)?;
+        let Some(s) = self.streams.get_mut(&stream) else {
+            return (None, None);
+        };
         s.quiet = true;
         s.served = None;
-        s.held = None;
+        let held = s.held.take();
         // hyper's service future, if it still waits, learns the request will not be answered.
         if let Some(asker) = s.asker.take() {
             asker.wake();
@@ -712,7 +727,7 @@ impl State {
         if let Some(r) = reader {
             r.wake();
         }
-        waker
+        (waker, held)
     }
 
     /// A dialled exchange is over (`reset`: how it failed): what the engine still queues for its request
@@ -929,7 +944,7 @@ impl Hub {
 
     /// The accepted conn's task remembers how to be woken for a goodbye.
     pub(crate) fn conn(&self, waker: &Waker) {
-        self.lock().conn = Some(waker.clone());
+        register_waker(&mut self.lock().conn, waker);
     }
 
     /// The CLOSE piece on an accepted conn: its task says goodbye the next time it runs.
@@ -1011,11 +1026,13 @@ impl Hub {
 
     /// The engine ended the stream ([`State::abort`]).
     pub(crate) fn abort(&self, stream: u64) -> Result<(), Fail> {
-        let waker = {
+        let (waker, held) = {
             let mut st = self.lock();
             st.known(stream)?;
             st.abort(stream)
         };
+        // Dropping the held response's body takes the hub lock.
+        drop(held);
         if let Some(w) = waker {
             w.wake();
         }
@@ -1046,7 +1063,7 @@ impl Hub {
         let mut st = self.lock();
         let s = st.streams.get_mut(&stream).filter(|s| !s.quiet)?;
         let credit = std::mem::take(&mut s.credit);
-        s.reader = Some(waker.clone());
+        register_waker(&mut s.reader, waker);
         Some(credit)
     }
 }
@@ -1200,7 +1217,7 @@ impl Body for OutBody {
             this.done = true;
             return Poll::Ready(trailers.map(|t| Ok(Frame::trailers(t))));
         }
-        q.waker = Some(cx.waker().clone());
+        register_waker(&mut q.waker, cx.waker());
         Poll::Pending
     }
 
@@ -1326,11 +1343,10 @@ pub(crate) fn finish(
         }
     }
     // A dial whose far end takes no new stream says so once, where events may be told.
-    let closed_sender = st.sender.as_ref().is_some_and(Sender::is_closed);
     if call == Call::Ingest
-        && (st.no_new || closed_sender)
         && !st.no_new_told
         && !st.over
+        && (st.no_new || st.sender.as_ref().is_some_and(Sender::is_closed))
         && records::put_no_new_streams(out).is_ok()
     {
         st.no_new_told = true;
