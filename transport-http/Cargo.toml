@@ -31,8 +31,6 @@ hyper = { workspace = true }
 hyper-util = { workspace = true }
 http = { workspace = true }
 http-body = { workspace = true }
-# Finds the end of an upgrade request's head again, to hand over the bytes read after it.
-httparse = { workspace = true }
 serde = { workspace = true }
 sonic-rs = { workspace = true }
 

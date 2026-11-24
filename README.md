@@ -23,6 +23,7 @@ and client over the SDK's in-plugin `MemIo`, and opens no socket of its own.
 * `emit(E_CLOSE)`: hyper's graceful shutdown (an h2 GOAWAY; nothing on HTTP/1.1).
 * UPGRADE is answered only to a `101` head on a stream whose request asked to upgrade; the plugin writes nothing
   for the 101 and hands over the bytes it read after the request's head (first request of the conn only).
+  The plugin retains up to 64 KiB of leftover bytes. If they exceed that limit, it returns `F_LIMIT` before emitting `UPGRADE`.
 * STREAM_FULL / STREAM_WRITABLE bound each stream's outbound queue.
 
 ## Config
