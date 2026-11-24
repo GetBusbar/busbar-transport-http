@@ -674,7 +674,7 @@ impl ServerSession {
         if whole {
             st.body(stream, OutQueue::empty());
         } else if complete_alone && !h2 {
-            // Kept until END; the body pieces of such a message are counted and dropped (`State::given`).
+            // Kept until END; the body pieces of such a message are counted and dropped in `Hub::queue`.
             st.body(stream, OutQueue::empty());
             st.hold(stream, served, resp);
             return Ok(None);
