@@ -31,8 +31,6 @@ bytes = { workspace = true }
 hyper = { workspace = true }
 http = { workspace = true }
 http-body = { workspace = true }
-# Finds the end of an upgrade request's head again, to hand over the bytes read after it.
-httparse = { workspace = true }
 serde = { workspace = true }
 sonic-rs = { workspace = true }
 # Wipes the first bytes of an accepted conn, read to choose its protocol, once hyper has them.

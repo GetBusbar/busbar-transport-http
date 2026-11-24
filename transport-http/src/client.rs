@@ -297,7 +297,6 @@ impl ClientSession {
         };
         let mut mio = MemIo::new();
         let hub = Hub::new(mio.executor(), mio.labels());
-        hub.lock().h2 = h2;
         let (io, exec, timer) = (mio.io(), mio.executor(), mio.timer());
         let sink = Arc::new(Sink { hub: hub.clone() });
         let task_hub = hub.clone();

@@ -468,8 +468,8 @@ pub(crate) struct State {
     next: u64,
     /// The highest stream number ever opened (stream numbers only grow).
     highest: u64,
-    /// The conn speaks HTTP/2 (an accepted conn: known at its first request; a dial: at `begin`).
-    pub(crate) h2: bool,
+    /// An accepted conn speaks HTTP/2, known when its first request arrives.
+    pub(crate) h2_server: bool,
     /// HTTP/1: the streams whose message hyper has not started to encode, in the order it will.
     order: VecDeque<u64>,
     /// HTTP/2 dial: the exchanges handed to hyper and not yet given a wire stream, in order; and the wire
@@ -525,9 +525,11 @@ impl State {
         self.conn = None;
     }
 
-    /// REFUSED R_NOT_FOUND for a stream this conn never opened.
+    /// Validate against the stream watermark without retaining closed-stream history.
+    /// HTTP/1 and dialled IDs are sequential; HTTP/2 requests use odd wire IDs, with lower
+    /// skipped odd IDs intentionally treated as implicitly closed for late operations.
     pub(crate) fn known(&self, stream: u64) -> Result<(), Fail> {
-        if stream != 0 && stream <= self.highest {
+        if stream != 0 && stream <= self.highest && (!self.h2_server || stream % 2 == 1) {
             Ok(())
         } else {
             Err(Fail::refused_because(
@@ -990,7 +992,7 @@ impl Hub {
                 streams: Streams::default(),
                 next: FIRST_STREAM,
                 highest: 0,
-                h2: false,
+                h2_server: false,
                 order: VecDeque::new(),
                 submitted: VecDeque::new(),
                 wires: Vec::new(),

@@ -34,7 +34,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use busbar_plugin_abi::fail::{refused, Fail};
+use busbar_plugin_abi::fail::{failed::F_LIMIT, refused, Fail};
 use busbar_plugin_abi::kinds::transport::transport::{
     tag, StreamFlow, CR_REVOKED, E_REFUSE_HEAD_SENT, SH_END_STREAM,
 };
@@ -57,7 +57,7 @@ use crate::wire;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// The streams an HTTP/2 conn may have open at once: hyper's own server default, stated here once.
 const CONCURRENT_STREAMS: u32 = 200;
-/// The most bytes kept to hand an upgrade's unread bytes over (a head is far smaller).
+/// The most unread bytes kept for an upgrade, excluding the request head.
 const RAW_MAX: usize = 64 * 1024;
 /// What an HTTP/2 connection opens with (RFC 9113 §3.4).
 const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
@@ -76,15 +76,70 @@ pub struct ServerSession {
     multiplex: bool,
     /// TLS selected HTTP/1.1, including before the first request arrives.
     http1_only: bool,
-    /// The bytes read since the conn opened, kept (in a buffer that wipes itself) only while the first request
-    /// might ask to upgrade.
-    raw: Option<Scratch>,
+    /// Only bytes after the first head are kept, while it might ask to upgrade.
+    raw: Option<UpgradeCapture>,
+    /// Capture overflow remains a limit failure until capture is no longer relevant.
+    raw_overflow: bool,
     /// The last four bytes read, the latest lowest (`None`: none yet): whether what was read is whole
     /// messages, for the idle notice.
     tail: Option<u32>,
     /// The idle notice let go of hyper's connection, or a plain conn's `begin` made none: it is made by the
     /// next `ingest` or `timer`.
     retired: Option<Retired>,
+}
+
+/// Finds the first head's empty line without retaining or reparsing its bytes. Hyper owns admission.
+struct UpgradeCapture {
+    leftover: Scratch,
+    started: bool,
+    line_nonempty: bool,
+    complete: bool,
+    preface: Option<usize>,
+}
+
+impl UpgradeCapture {
+    fn new() -> Option<Self> {
+        Some(Self {
+            leftover: Reply::new().into_scratch(RAW_MAX).ok()?,
+            started: false,
+            line_nonempty: false,
+            complete: false,
+            preface: Some(0),
+        })
+    }
+
+    /// `false` means this is the cleartext HTTP/2 preface: discard capture immediately.
+    fn put(&mut self, bytes: &[u8]) -> Result<bool, Fail> {
+        let mut at = 0;
+        while at < bytes.len() && (!self.complete || self.preface.is_some()) {
+            let byte = bytes[at];
+            if let Some(index) = self.preface {
+                if byte != H2_PREFACE[index] {
+                    self.preface = None;
+                } else if index + 1 == H2_PREFACE.len() {
+                    return Ok(false);
+                } else {
+                    self.preface = Some(index + 1);
+                }
+            }
+            if !self.complete {
+                if byte == b'\n' {
+                    if self.started && !self.line_nonempty {
+                        self.complete = true;
+                    }
+                    self.line_nonempty = false;
+                } else if byte != b'\r' {
+                    self.started = true;
+                    self.line_nonempty = true;
+                }
+            }
+            at += 1;
+        }
+        if self.complete && self.preface.is_none() {
+            self.leftover.put(&bytes[at..])?;
+        }
+        Ok(true)
+    }
 }
 
 /// What making hyper's connection again needs ([`ServerSession::again`]).
@@ -399,7 +454,7 @@ impl hyper::service::Service<Request<Incoming>> for Accept {
             // One speaker when a body follows: the task that reads it.
             let id = match wire_stream {
                 Some(wire) => {
-                    st.h2 = true;
+                    st.h2_server = true;
                     let id = u64::from(wire);
                     st.open_at(id, None, Some(served), u32::from(!end));
                     id
@@ -579,7 +634,12 @@ impl ServerSession {
             tls,
             multiplex,
             http1_only,
-            raw: Reply::new().into_scratch(RAW_MAX).ok(),
+            raw: if multiplex {
+                None
+            } else {
+                UpgradeCapture::new()
+            },
+            raw_overflow: false,
             tail: None,
             retired,
         })
@@ -609,7 +669,7 @@ impl ServerSession {
             } else {
                 self.tail.is_none()
             };
-            if st.h2
+            if st.h2_server
                 || !st.quiet()
                 || !whole
                 || self.hub.closing.load(Ordering::Acquire)
@@ -673,16 +733,23 @@ impl ServerSession {
         if !bytes.is_empty() {
             self.tail = Some(tail_after(self.tail.unwrap_or(0), bytes));
         }
-        if let Some(raw) = self.raw.as_mut() {
-            if raw.put(bytes).is_err() || raw.as_bytes().starts_with(H2_PREFACE) {
-                self.raw = None;
-            }
-        }
         self.mio.feed(bytes);
         let answer = finish(&mut self.mio, &self.hub, out, now, Call::Ingest);
-        // The first request asked no upgrade (or a later one arrived): the kept bytes go, wiped, at once.
-        if self.raw.is_some() && !self.hub.lock().recording {
-            self.raw = None;
+        if self.raw.is_some() || self.raw_overflow {
+            // Ordinary requests need no capture, including bytes delivered in this very call.
+            if !self.hub.lock().recording {
+                self.raw = None;
+                self.raw_overflow = false;
+            } else if let Some(raw) = self.raw.as_mut() {
+                match raw.put(bytes) {
+                    Ok(true) => {}
+                    Ok(false) => self.raw = None,
+                    Err(_) => {
+                        self.raw = None;
+                        self.raw_overflow = true;
+                    }
+                }
+            }
         }
         answer
     }
@@ -811,7 +878,7 @@ impl ServerSession {
             http::header::CONTENT_TYPE,
             HeaderValue::from_static("text/plain; charset=utf-8"),
         );
-        if st.h2 {
+        if st.h2_server {
             st.handed(stream);
         } else {
             st.next_message(stream);
@@ -867,7 +934,7 @@ impl ServerSession {
                 "this stream's head was already sent",
             ));
         };
-        let h2 = st.h2;
+        let h2 = st.h2_server;
         let empty = head
             .headers
             .get(http::header::CONTENT_LENGTH)
@@ -903,18 +970,21 @@ impl ServerSession {
     /// another transport, which serves the upgraded exchange as its stream 1 and writes the 101; this session
     /// writes nothing for it and states no end (the stream's delivery entry moves with the conn).
     fn hand_over(&mut self, protocol: &str, out: &mut impl Writer) -> Result<(), Fail> {
+        if self.raw_overflow {
+            return Err(Fail::failed_because(
+                F_LIMIT,
+                "upgrade leftover exceeds 64 KiB",
+            ));
+        }
         let raw = self
             .raw
             .take()
             .ok_or_else(|| invalid("an upgrade is taken only on a conn's first request"))?;
-        let mut headers = [httparse::EMPTY_HEADER; 256];
-        let Ok(httparse::Status::Complete(head_len)) =
-            httparse::Request::new(&mut headers).parse(raw.as_bytes())
-        else {
-            return Err(invalid("the upgrade request's head cannot be found again"));
-        };
+        if !raw.complete {
+            return Err(invalid("the upgrade request's head is incomplete"));
+        }
         out.put_text(tag::UPGRADE, protocol)?;
-        let leftover = &raw.as_bytes()[head_len..];
+        let leftover = raw.leftover.as_bytes();
         if !leftover.is_empty() {
             out.put(tag::LEFTOVER, leftover)?;
         }
