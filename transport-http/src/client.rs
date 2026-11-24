@@ -38,9 +38,7 @@ use std::time::Duration;
 
 use busbar_plugin_abi::fail::{failed::F_LIMIT, refused, Fail};
 use busbar_plugin_abi::kinds::transport::transport::{tag, StreamFlow, CR_REVOKED, SH_END_STREAM};
-use busbar_plugin_abi::memio::records::{
-    self, piece, SessionRec, RESET_NOT_PROCESSED, S_MULTIPLEX,
-};
+use busbar_plugin_abi::memio::records::{self, piece, SessionRec, RESET_NOT_PROCESSED};
 use busbar_plugin_abi::memio::{MemIo, MemTimer};
 use busbar_plugin_abi::records::Writer;
 use bytes::Bytes;
@@ -52,18 +50,13 @@ use hyper::rt::Timer as _;
 use hyper::serialization::{SealedSpan, SealedTarget};
 
 use crate::hub::{
-    finish, Call, Event, Hub, Live, OutBody, OutQueue, Sender, Sink, RESET_PROTOCOL, RESET_REFUSED,
-    RESET_TIMEOUT,
+    finish, Call, Event, Hub, Live, OutBody, OutQueue, Sender, Sink, H2_SESSION, RESET_PROTOCOL,
+    RESET_REFUSED, RESET_TIMEOUT,
 };
 use crate::server::pump;
 use crate::settings::Settings;
 use crate::{target, wire};
 
-/// HTTP/2 flow-control windows a dial declares, in bytes: `SETTINGS_INITIAL_WINDOW_SIZE` per stream and the
-/// connection window (1.5.5's egress client). The SESSION record states both: they bound what the engine can
-/// be made to hold of one response body, and of all of them, before it gives credit.
-const H2_STREAM_WINDOW: u32 = 1 << 20;
-const H2_CONN_WINDOW: u32 = 4 << 20;
 /// HTTP/2 keep-alive ping interval and how long a ping may go unanswered.
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(30);
 const KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -293,8 +286,8 @@ impl ClientSession {
                 b.timer(timer)
                     .labels(sink)
                     .adaptive_window(false)
-                    .initial_stream_window_size(H2_STREAM_WINDOW)
-                    .initial_connection_window_size(H2_CONN_WINDOW)
+                    .initial_stream_window_size(H2_SESSION.stream_window)
+                    .initial_connection_window_size(H2_SESSION.conn_window)
                     .keep_alive_interval(KEEP_ALIVE_INTERVAL)
                     .keep_alive_timeout(KEEP_ALIVE_TIMEOUT);
                 if let Ok((sender, conn)) = b.handshake::<_, OutBody>(io).await {
@@ -315,11 +308,7 @@ impl ClientSession {
             });
         }
         let session = if h2 {
-            SessionRec {
-                flags: S_MULTIPLEX,
-                stream_window: H2_STREAM_WINDOW,
-                conn_window: H2_CONN_WINDOW,
-            }
+            H2_SESSION
         } else {
             SessionRec::default()
         };
