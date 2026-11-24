@@ -266,7 +266,7 @@ pub(crate) fn read_request_head(bytes: &[u8], drop_host: bool) -> Result<Request
                     usize::try_from(len)
                         .map_err(|_| invalid("a sealed value is too long"))?
                 ];
-                let mut value = HeaderValue::from_bytes(&filler)
+                let mut value = HeaderValue::from_maybe_shared(bytes::Bytes::from(filler))
                     .map_err(|_| invalid("a sealed value is too long"))?;
                 value.set_sensitive(true);
                 headers.append(name, value);
@@ -338,6 +338,9 @@ pub(crate) fn read_request_head(bytes: &[u8], drop_host: bool) -> Result<Request
 /// Appends the sealed query pairs to an encoded target, each as `name=` and a filler of the value's
 /// length, and returns where each filler sits (offset and length in the target), in slot order.
 pub(crate) fn seal_target(target: &mut Vec<u8>, queries: &[(&[u8], u32)]) -> Vec<(u32, u32)> {
+    if queries.is_empty() {
+        return Vec::new();
+    }
     let mut spans = Vec::with_capacity(queries.len());
     let mut has_query = target.contains(&b'?');
     for (name, len) in queries {

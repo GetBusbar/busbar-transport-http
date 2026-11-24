@@ -706,18 +706,6 @@ impl State {
         unanswered
     }
 
-    /// The engine gave `len` body bytes for `stream`. `true`: they are queued for hyper; `false`: the
-    /// message carries no body (its head is held as complete), so they are counted and dropped.
-    fn given(&mut self, stream: u64, len: usize) -> bool {
-        match self.streams.get_mut(&stream) {
-            Some(s) => {
-                s.wire.body_given = s.wire.body_given.saturating_add(len as u64);
-                s.held.is_none()
-            }
-            None => false,
-        }
-    }
-
     /// The numbers of the streams this conn holds a record for.
     pub(crate) fn stream_ids(&self) -> impl Iterator<Item = u64> + '_ {
         self.streams.ids()
@@ -826,10 +814,11 @@ impl State {
         if !translate || label == 0 {
             return label;
         }
+        // Hyper assigns HTTP/2 wire numbers in increasing order. Removing a finished
+        // exchange keeps that order even when responses complete out of order.
         self.wires
-            .iter()
-            .find(|(wire, _)| u64::from(*wire) == label)
-            .map_or(0, |(_, id)| *id)
+            .binary_search_by_key(&label, |(wire, _)| u64::from(*wire))
+            .map_or(0, |i| self.wires[i].1)
     }
 
     /// The session ends by the engine's decision: every stream still open ends failed.
@@ -873,16 +862,17 @@ impl Shape for Leaving<'_> {
     }
 
     fn wrote(&mut self, stream: u64, class: u32, len: usize) {
+        if class != WIRE_PAYLOAD {
+            return;
+        }
         let id = self.st.named(stream, self.translate);
         if let Some(s) = self
             .st
             .streams
             .get_mut(&id)
-            .filter(|s| s.wire.told && !s.wire.ended)
+            .filter(|s| s.wire.told && !s.wire.ended && !s.wire.refusal)
         {
-            if class == WIRE_PAYLOAD && !s.wire.refusal {
-                s.wire.payload_out = s.wire.payload_out.saturating_add(len as u64);
-            }
+            s.wire.payload_out = s.wire.payload_out.saturating_add(len as u64);
         }
     }
 
@@ -1015,10 +1005,14 @@ impl Hub {
         let (waker, full) = {
             let mut st = self.lock();
             st.known(stream)?;
-            if !st.given(stream, bytes.len()) {
+            let Some(s) = st.streams.get_mut(&stream) else {
+                return Ok(false);
+            };
+            s.wire.body_given = s.wire.body_given.saturating_add(bytes.len() as u64);
+            if s.held.is_some() {
                 return Ok(false);
             }
-            let Some(q) = st.out(stream).filter(|q| !q.ended && q.reset.is_none()) else {
+            let Some(q) = s.out.as_mut().filter(|q| !q.ended && q.reset.is_none()) else {
                 return Ok(false);
             };
             let over = if q.streaming {

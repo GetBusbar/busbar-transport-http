@@ -39,6 +39,16 @@ fn is_dot_dot(seg: &[u8]) -> bool {
 ///
 /// [`REFUSED`]: the target holds CR, LF or NUL.
 pub fn encode_target(target: &[u8]) -> Result<Vec<u8>, &'static str> {
+    // These bytes are literal in both path and query and cannot form a dot segment.
+    // Copy an already encoded origin-form target directly into its final allocation.
+    if target.starts_with(b"/")
+        && target.iter().all(|&b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b'/' | b'?' | b'&' | b'=' | b'-' | b'_' | b'~' | b':')
+        })
+    {
+        return Ok(target.to_vec());
+    }
     if target.iter().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
         return Err(REFUSED);
     }
