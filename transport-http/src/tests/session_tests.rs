@@ -1577,3 +1577,124 @@ fn dialled_drain_close_lets_a_held_answer_finish() {
         "the answer did not complete: {answer:?}"
     );
 }
+
+// A body-less dial: the head and the end as ONE HEAD|END set (a whole request), or HEAD and then END. The set
+// is what the engine emits for a request with no body; its wire is pinned here so only the engine's change
+// of set moves it.
+
+/// A dialled request head of `method` to `/up` at `peer.test`, with no body length and no `content-length`.
+fn bodyless_head(method: &str) -> Reply {
+    let mut head = Reply::new();
+    head.put_text(generic::H_METHOD, method).expect("fits");
+    head.put_text(generic::H_PATH, "/up").expect("fits");
+    head.put_text(generic::H_AUTHORITY, "peer.test")
+        .expect("fits");
+    head
+}
+
+/// Everything a dialled conn of `alpn` writes for `method`'s body-less request: as one HEAD|END set when
+/// `one_set`, else HEAD and then END.
+fn bodyless_wire(alpn: &str, method: &str, one_set: bool) -> Vec<u8> {
+    let head = bodyless_head(method);
+    let mut out = Reply::new();
+    let mut s = ClientSession::begin(alpn, true, Settings::default(), 1, &mut out).expect("begin");
+    let mut wire = written(&read(&out));
+    let mut out = Reply::new();
+    if one_set {
+        s.emit(2, 0, E_HEAD | E_END, (0, 0), &[head.as_bytes()], &mut out)
+            .expect("a whole request opens an exchange");
+    } else {
+        s.emit(2, 0, E_HEAD, (0, 0), &[head.as_bytes()], &mut out)
+            .expect("the head opens an exchange");
+    }
+    wire.extend(written(&read(&out)));
+    if !one_set {
+        let mut out = Reply::new();
+        s.emit(2, 1, E_END, (0, 0), &[], &mut out).expect("end");
+        wire.extend(written(&read(&out)));
+    }
+    let mut out = Reply::new();
+    s.timer(3, &mut out).expect("timer");
+    wire.extend(written(&read(&out)));
+    wire
+}
+
+/// The `(type, flags, length)` of each HTTP/2 frame after the preface, SETTINGS and window update.
+fn h2_request_frames(wire: &[u8]) -> Vec<(u8, u8, usize)> {
+    let mut frames = Vec::new();
+    let mut at = 24;
+    while at + 9 <= wire.len() {
+        let len = usize::from(wire[at]) << 16
+            | usize::from(wire[at + 1]) << 8
+            | usize::from(wire[at + 2]);
+        frames.push((wire[at + 3], wire[at + 4], len));
+        at += 9 + len;
+    }
+    assert_eq!(at, wire.len(), "frames end on the wire's end");
+    frames.retain(|(kind, _, _)| *kind == 0 || *kind == 1);
+    frames
+}
+
+/// h2, HEAD|END: HEADERS with END_HEADERS|END_STREAM and no DATA frame; byte for byte the head alone under
+/// SH_END_STREAM (pinned in `a_dialled_h2_request_is_pinned`).
+#[test]
+fn an_h2_head_end_set_is_headers_with_end_stream_and_no_data() {
+    for method in ["GET", "POST", "PUT", "PATCH"] {
+        let wire = bodyless_wire("h2", method, true);
+        assert_eq!(
+            h2_request_frames(&wire),
+            [(1, 0x05, h2_request_frames(&wire)[0].2)],
+            "{method}"
+        );
+    }
+    let alone = {
+        let head = bodyless_head("GET");
+        dialled("h2", true, SH_END_STREAM, &head).1
+    };
+    assert_eq!(bodyless_wire("h2", "GET", true), alone);
+}
+
+/// h2, HEAD then END (today's core): HEADERS without END_STREAM, then an empty DATA frame with END_STREAM.
+#[test]
+fn an_h2_head_then_end_is_headers_then_an_empty_data_end_stream() {
+    for method in ["GET", "POST"] {
+        let wire = bodyless_wire("h2", method, false);
+        let frames = h2_request_frames(&wire);
+        assert_eq!(frames.len(), 2, "{method}: {frames:?}");
+        assert_eq!((frames[0].0, frames[0].1), (1, 0x04), "{method}");
+        assert_eq!(frames[1], (0, 0x01, 0), "{method}");
+    }
+}
+
+/// h1, HEAD|END: a GET writes no body header at all.
+#[test]
+fn an_h1_get_head_end_set_writes_no_body_headers() {
+    assert_eq!(
+        String::from_utf8_lossy(&bodyless_wire("http/1.1", "GET", true)),
+        "GET /up HTTP/1.1\r\nhost: peer.test\r\n\r\n"
+    );
+}
+
+/// h1, HEAD|END: POST, PUT and PATCH state `content-length: 0` (as 1.5.5 did) and write no body.
+#[test]
+fn an_h1_head_end_set_states_an_empty_content_length_for_post_put_patch() {
+    for method in ["POST", "PUT", "PATCH"] {
+        assert_eq!(
+            String::from_utf8_lossy(&bodyless_wire("http/1.1", method, true)),
+            format!("{method} /up HTTP/1.1\r\nhost: peer.test\r\ncontent-length: 0\r\n\r\n")
+        );
+    }
+}
+
+/// h1, HEAD then END (today's core): a POST is chunked and ends with the last chunk; a GET has no body.
+#[test]
+fn an_h1_head_then_end_wire_is_unchanged() {
+    assert_eq!(
+        String::from_utf8_lossy(&bodyless_wire("http/1.1", "POST", false)),
+        "POST /up HTTP/1.1\r\nhost: peer.test\r\ntransfer-encoding: chunked\r\n\r\n0\r\n\r\n"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&bodyless_wire("http/1.1", "GET", false)),
+        "GET /up HTTP/1.1\r\nhost: peer.test\r\n\r\n"
+    );
+}
