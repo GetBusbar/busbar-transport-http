@@ -3,7 +3,7 @@
 # RENDERED by `busbar-release plugin heal`, in part: only the block between the BEGIN and END RENDERED
 # markers in [patch.crates-io], and core's git rows. That block is core's root [patch.crates-io]
 # (GetBusbar/busbar Cargo.toml at the `.busbar-ref` revision), the rows this Cargo.lock reaches; core's
-# crates are named https://github.com/GetBusbar/busbar, pinned by rev c7d7883cd987e0611ae46d14ce8242a9f06325e0 (CI fetches it from the forge
+# crates are named https://github.com/GetBusbar/busbar, pinned by rev dea1fdd801876ed70cea2cd198c06117755b4c81 (CI fetches it from the forge
 # and builds that rev). Heal rewrites both, so a hand edit is overwritten.
 # Everything else in this file is this repository's own.
 #
@@ -63,8 +63,8 @@ large_stack_arrays = "deny"
 large_futures = "deny"
 
 [workspace.dependencies]
-busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "02ccafbfa09d8624f382574798868a8d6e7e27fd" }
-busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "02ccafbfa09d8624f382574798868a8d6e7e27fd" }
+busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "dea1fdd801876ed70cea2cd198c06117755b4c81" }
+busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "dea1fdd801876ed70cea2cd198c06117755b4c81" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"
@@ -189,4 +189,4 @@ olpc-cjson = { git = "https://github.com/MattJackson/olpc-cjson", rev = "0a96a65
 # END RENDERED by `busbar-release plugin heal`
 # The one crypto backend: busbar-crypto names it by the GitHub URL; point it at the pinned core's tree.
 [patch.'https://github.com/GetBusbar/busbar']
-busbar-crypto-backend = { git = "https://github.com/GetBusbar/busbar.git", rev = "02ccafbfa09d8624f382574798868a8d6e7e27fd", version = "=1.6.0" }
+busbar-crypto-backend = { git = "https://github.com/GetBusbar/busbar.git", rev = "dea1fdd801876ed70cea2cd198c06117755b4c81", version = "=1.6.0" }
