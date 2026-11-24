@@ -446,7 +446,6 @@ dependencies = [
  "h2",
  "http",
  "http-body",
- "httparse",
  "hyper",
  "serde",
  "serde_json",
