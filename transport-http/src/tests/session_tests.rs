@@ -1698,3 +1698,111 @@ fn an_h1_head_then_end_wire_is_unchanged() {
         "GET /up HTTP/1.1\r\nhost: peer.test\r\n\r\n"
     );
 }
+
+// ROW 18 (interface move): every `ingest` and `timer` answer states exactly one TAKEN, the bytes of its input
+// the session consumed. Both roles hand every byte to hyper, so an `ingest` takes its whole input and a
+// `timer` (no input) takes 0.
+
+/// The TAKEN values an answer states, in order.
+fn taken(answer: &Answer) -> Vec<u32> {
+    answer
+        .iter()
+        .filter(|(t, _)| *t == tag::TAKEN)
+        .map(|(_, body)| {
+            assert_eq!(body.len(), 8, "TAKEN is a U32Rec");
+            assert_eq!(&body[4..], &[0; 4], "TAKEN's reserved word is 0");
+            u32::from_le_bytes(body[..4].try_into().expect("value"))
+        })
+        .collect()
+}
+
+fn len32(bytes: &[u8]) -> u32 {
+    u32::try_from(bytes.len()).expect("a test input fits")
+}
+
+/// One complete request: TAKEN of all of it, once.
+#[test]
+fn an_accepted_conn_takes_a_whole_request() {
+    let mut s = accepted(1);
+    let answer = ingest(&mut s, 2, GET);
+    assert_eq!(heads(&answer), [(1, true)]);
+    assert_eq!(taken(&answer), [len32(GET)]);
+}
+
+/// A pipelined pair in one read: hyper keeps the second request, so the first `ingest` takes both (nothing is
+/// left for core to offer again), and the second is served from what the session holds, with no new input.
+#[test]
+fn an_accepted_conn_takes_a_pipelined_pair_whole_and_serves_the_second_from_it() {
+    let mut s = accepted(1);
+    let mut both = GET_A.to_vec();
+    both.extend_from_slice(GET_B);
+    let first = ingest(&mut s, 2, &both);
+    assert_eq!(heads(&first), [(1, true)]);
+    assert_eq!(taken(&first), [len32(&both)]);
+    emit(
+        &mut s,
+        3,
+        1,
+        E_HEAD,
+        SH_END_STREAM,
+        status(200, &[]).as_bytes(),
+    );
+    let mut out = Reply::new();
+    s.timer(4, &mut out).expect("timer");
+    let second = read(&out);
+    assert_eq!(heads(&second), [(2, true)]);
+    assert_eq!(taken(&second), [0], "a timer takes nothing");
+}
+
+/// A timer on either role states TAKEN 0, once.
+#[test]
+fn a_timer_takes_nothing_on_either_role() {
+    let mut s = accepted(1);
+    let mut out = Reply::new();
+    s.timer(2, &mut out).expect("timer");
+    assert_eq!(taken(&read(&out)), [0]);
+    let (mut d, _) = dialled("http/1.1", false, SH_END_STREAM, &dial_head("/"));
+    let mut out = Reply::new();
+    d.timer(4, &mut out).expect("timer");
+    assert_eq!(taken(&read(&out)), [0]);
+}
+
+/// A dialled conn takes a whole response, once.
+#[test]
+fn a_dialled_conn_takes_a_whole_response() {
+    let (mut s, _) = dialled("http/1.1", false, SH_END_STREAM, &dial_head("/"));
+    let response: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok";
+    let mut out = Reply::new();
+    s.ingest(4, response, &mut out).expect("ingest");
+    let answer = read(&out);
+    assert_eq!(count(&answer, tag::STREAM_END), 1, "{answer:?}");
+    assert_eq!(taken(&answer), [len32(response)]);
+}
+
+/// THE DESYNC CLASS ON A DIAL. A second response hidden behind the first, with no request in flight for it:
+/// the session takes every byte (it holds them all), so it is the session that must end the conn. hyper's
+/// HTTP/1.1 client reads a byte past a complete response on an idle conn as an unexpected message and ends
+/// the conn: the first answer stands, the hidden one never reaches a stream, and the conn closes.
+#[test]
+fn a_dialled_conn_closes_on_a_second_response_hidden_behind_the_first() {
+    let (mut s, _) = dialled("http/1.1", false, SH_END_STREAM, &dial_head("/"));
+    let first: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok";
+    let hidden: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nevil";
+    let mut both = first.to_vec();
+    both.extend_from_slice(hidden);
+    let mut out = Reply::new();
+    s.ingest(4, &both, &mut out).expect("ingest");
+    let mut answer = read(&out);
+    assert_eq!(taken(&answer), [len32(&both)]);
+    let mut out = Reply::new();
+    s.timer(5, &mut out).expect("timer");
+    answer.extend(read(&out));
+    assert_eq!(heads(&answer), [(1, false)], "{answer:?}");
+    let bodies: Vec<&[u8]> = answer
+        .iter()
+        .filter(|(t, _)| *t == tag::STREAM_BODY)
+        .map(|(_, b)| &b[16..])
+        .collect();
+    assert_eq!(bodies, [b"ok"], "the hidden answer never reaches a stream");
+    assert!(count(&answer, tag::CLOSE) >= 1, "{answer:?}");
+}
