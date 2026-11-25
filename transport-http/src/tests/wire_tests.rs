@@ -228,6 +228,21 @@ fn a_sealed_order_the_wire_cannot_keep_is_refused() {
     assert!(read_request_head(zero.as_bytes(), false).is_err());
 }
 
+/// A plain line that comes after a sealed line of the same name is refused, with the reason stated.
+#[test]
+fn a_plain_line_repeating_an_earlier_sealed_name_is_refused() {
+    let mut head = sealed_head(&[(generic::H_SEALED_PAIR, sealed_record(b"authorization", 9))]);
+    head.put_pair(generic::PAIR, "authorization", b"plain")
+        .expect("fits");
+    let refusal = read_request_head(head.as_bytes(), false)
+        .err()
+        .expect("a plain line repeating a sealed name is refused");
+    assert_eq!(
+        refusal.text(),
+        "a plain line repeats a sealed header's name"
+    );
+}
+
 /// HTTP/2 states the authority itself: a `host` line is kept aside when the head is read, so no line is
 /// removed afterwards (a removal would move the last line, and with it a sealed slot's place).
 #[test]
