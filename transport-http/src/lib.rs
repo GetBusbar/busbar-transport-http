@@ -52,6 +52,7 @@ use busbar_plugin_abi::types::{Bytes, Slice};
 use busbar_plugin_abi::{transport, Transport};
 
 use crate::client::ClientSession;
+use crate::hub::put_taken;
 use crate::server::ServerSession;
 use crate::settings::Settings;
 
@@ -95,7 +96,7 @@ impl Transport for Http {
         }
     }
 
-    /// Row 18: each role's session states the answer's one TAKEN (all of `bytes`: hyper reads every byte).
+    /// Row 18: the answer's one TAKEN, stated here and nowhere else, first (all of `bytes`: hyper reads every byte).
     fn ingest(
         &self,
         h: &Host,
@@ -103,6 +104,7 @@ impl Transport for Http {
         bytes: Bytes<'_>,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
+        put_taken(out, bytes.get().len())?;
         let now = h.mono_ns();
         match s {
             Session::Server(s) => s.ingest(now, bytes.get(), out),
@@ -138,8 +140,9 @@ impl Transport for Http {
         }
     }
 
-    /// Row 18: each role's session states the answer's one TAKEN, 0.
+    /// Row 18: a timer has no input: the answer's one TAKEN is 0, stated here, first.
     fn timer(&self, h: &Host, s: &mut Session, out: &mut Out<'_>) -> Result<(), Fail> {
+        put_taken(out, 0)?;
         let now = h.mono_ns();
         match s {
             Session::Server(s) => s.timer(now, out),
