@@ -955,6 +955,10 @@ impl ServerSession {
             st.body(stream, OutQueue::empty());
             st.hold(stream, resp);
             return Ok(None);
+        } else if h2 && (bodiless(status) || served.head_method) {
+            // HTTP/2 writes no DATA for a message that has no content (RFC 9113 §8.1.1): its body pieces
+            // are counted and dropped, as on HTTP/1.1, and END_STREAM still waits for the engine's END.
+            st.body(stream, OutQueue::bodiless());
         } else {
             st.body(stream, OutQueue::new(None));
         }

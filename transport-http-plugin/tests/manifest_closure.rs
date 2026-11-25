@@ -9,19 +9,52 @@
 use std::fs;
 use std::path::Path;
 
-/// Every `git = "<url>"` value in one manifest.
+/// Every `git = "<url>"` value in one manifest: the key `git`, spaces or none around `=`, and a double or a
+/// single quote. A key that merely ends in `git` (`xgit`) is not this key.
 fn git_urls(text: &str) -> Vec<String> {
     let mut urls = Vec::new();
     for line in text.lines() {
-        let mut rest = line;
-        while let Some(at) = rest.find("git = \"") {
-            let after = &rest[at + "git = \"".len()..];
-            let Some(end) = after.find('"') else { break };
+        let mut from = 0;
+        while let Some(found) = line[from..].find("git") {
+            let at = from + found;
+            from = at + "git".len();
+            let before = line[..at].chars().next_back();
+            if before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+                continue;
+            }
+            let Some(rest) = line[from..].trim_start().strip_prefix('=') else {
+                continue;
+            };
+            let rest = rest.trim_start();
+            let Some(quote) = rest.chars().next().filter(|c| *c == '"' || *c == '\'') else {
+                continue;
+            };
+            let after = &rest[1..];
+            let Some(end) = after.find(quote) else { break };
             urls.push(after[..end].to_owned());
-            rest = &after[end..];
+            from = line.len() - after.len() + end;
         }
     }
     urls
+}
+
+#[test]
+fn a_git_url_is_found_in_every_spelling_of_the_key() {
+    let text = "a = { git = \"https://h/a.git\" }\n\
+        b = { git=\"https://h/b.git\", rev = \"1\" }\n\
+        c = { git = 'https://h/c.git' }\n\
+        d = { git='https://h/d.git' }\n\
+        e = { xgit = \"https://h/e.git\" }\n\
+        f = { my-git = \"https://h/f.git\" }\n";
+    assert_eq!(
+        git_urls(text),
+        [
+            "https://h/a.git",
+            "https://h/b.git",
+            "https://h/c.git",
+            "https://h/d.git"
+        ]
+    );
 }
 
 /// The repository name of a git url: its last path segment without `.git`.

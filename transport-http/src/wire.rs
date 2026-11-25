@@ -147,7 +147,7 @@ pub(crate) fn read_pairs(bytes: &[u8]) -> Result<HeaderMap, Fail> {
 }
 
 /// The head core wrote for a response to an accepted request (`emit(E_HEAD)`, ROLE_SERVER): H_STATUS and the
-/// the response lines core supplied.
+/// response lines core supplied.
 pub(crate) struct ResponseHead {
     pub(crate) status: u16,
     pub(crate) headers: HeaderMap,
@@ -237,7 +237,11 @@ pub(crate) fn read_request_head(bytes: &[u8], drop_host: bool) -> Result<Request
     let mut headers = HeaderMap::new();
     let mut sealed_queries = Vec::new();
     let mut saw_sealed_pair = false;
-    for rec in Records::new(bytes) {
+    // The head is copied once, and every plain line's value is a view of that one copy (as in
+    // `read_response_head`); the path, authority and scheme stay lent from `bytes`. Both walks read the
+    // same records in the same order.
+    let copy = bytes::Bytes::copy_from_slice(bytes);
+    for (rec, kept) in Records::new(bytes).zip(Records::new(&copy)) {
         let rec = rec.map_err(|_| invalid("the head is not well-formed records"))?;
         match rec.tag {
             // The wire carries the target before the lines, and sealed slots are covered in slot order
@@ -296,7 +300,15 @@ pub(crate) fn read_request_head(bytes: &[u8], drop_host: bool) -> Result<Request
                 let (name, value) = rec
                     .pair()
                     .map_err(|_| invalid("a head line is not a pair"))?;
-                let (n, v) = field(name, value)?;
+                let n = HeaderName::from_bytes(name.as_bytes())
+                    .map_err(|_| invalid("a head line's name is not an HTTP field name"))?;
+                let shared = match kept.as_ref().ok().and_then(|k| k.pair().ok()) {
+                    Some((_, kept)) => copy.slice_ref(kept),
+                    None => bytes::Bytes::copy_from_slice(value),
+                };
+                let v = HeaderValue::from_maybe_shared(shared).map_err(|_| {
+                    invalid("a head line's value holds a byte an HTTP field cannot carry")
+                })?;
                 if drop_host && n == http::header::HOST {
                     host = Some(v);
                     continue;

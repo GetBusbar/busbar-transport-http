@@ -380,6 +380,18 @@ impl ClientSession {
             if pieces & !piece::TOGETHER != 0 {
                 return Err(refuse("RESET, REFUSE, CONSUMED and CLOSE each come alone"));
             }
+            // A body piece that travels with the head and is over the ceiling is refused before the
+            // exchange opens: once it is open, a failed answer would never name it to the engine.
+            if pieces & (piece::HEAD | piece::BODY) == piece::HEAD | piece::BODY
+                && blobs
+                    .get(1)
+                    .is_some_and(|body| body.len() as u64 > self.settings.body_max)
+            {
+                return Err(Fail::failed_because(
+                    F_LIMIT,
+                    "the request body is over limits.request_body_max_bytes",
+                ));
+            }
             let mut blobs = blobs.iter().copied();
             let mut next = || {
                 blobs
