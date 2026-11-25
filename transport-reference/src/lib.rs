@@ -21,7 +21,7 @@ use busbar_plugin_abi::memio::records::Answer;
 use busbar_plugin_abi::memio::reference::{Break, Line};
 use busbar_plugin_abi::need::ChainBytes;
 use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
-use busbar_plugin_abi::records::{tag as generic, Out};
+use busbar_plugin_abi::records::{tag as generic, Out, U32Rec, Writer};
 use busbar_plugin_abi::transport::{self, ConnInfo};
 use busbar_plugin_abi::types::{Bytes, Slice};
 use busbar_plugin_abi::Transport;
@@ -57,6 +57,15 @@ fn rule(config: &[u8]) -> Result<Option<Break>, Fail> {
         ));
     }
     Ok(named)
+}
+
+/// Row 18 (interface move): the one TAKEN of an `ingest` or `timer` answer, the bytes of its input the
+/// session consumed.
+fn taken(out: &mut Out<'_>, n: usize) -> Result<(), Fail> {
+    let value = u32::try_from(n)
+        .map_err(|_| Fail::refused_because(R_INVALID, "an input longer than TAKEN can state"))?;
+    out.put_pod(transport::tag::TAKEN, &U32Rec { value, _r: 0 })?;
+    Ok(())
 }
 
 /// The value length of the first sealed record of a head, if it has one.
@@ -95,6 +104,9 @@ impl Transport for Reference {
         bytes: Bytes<'_>,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
+        // Row 18: `Line` keeps every byte (a line not yet ended waits in it), so the answer states TAKEN of
+        // the whole input, first.
+        taken(out, bytes.get().len())?;
         s.ingest(bytes.get(), out)?;
         Ok(())
     }
@@ -124,8 +136,9 @@ impl Transport for Reference {
         Ok(())
     }
 
-    fn timer(&self, _h: &Host, _s: &mut Line, _out: &mut Out<'_>) -> Result<(), Fail> {
-        Ok(())
+    /// Row 18: a timer has no input; its answer states TAKEN 0.
+    fn timer(&self, _h: &Host, _s: &mut Line, out: &mut Out<'_>) -> Result<(), Fail> {
+        taken(out, 0)
     }
 
     fn offer(&self, _h: &Host, _role: u32, _out: &mut Out<'_>) -> Result<(), Fail> {

@@ -95,6 +95,7 @@ impl Transport for Http {
         }
     }
 
+    /// Row 18: each role's session states the answer's one TAKEN (all of `bytes`: hyper reads every byte).
     fn ingest(
         &self,
         h: &Host,
@@ -137,6 +138,7 @@ impl Transport for Http {
         }
     }
 
+    /// Row 18: each role's session states the answer's one TAKEN, 0.
     fn timer(&self, h: &Host, s: &mut Session, out: &mut Out<'_>) -> Result<(), Fail> {
         let now = h.mono_ns();
         match s {

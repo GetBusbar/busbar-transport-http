@@ -48,8 +48,8 @@ use hyper::rt::{Read as _, Write as _};
 use zeroize::Zeroize;
 
 use crate::hub::{
-    finish, Aborted, Call, Event, Hub, OutBody, OutQueue, Served, Sink, FIRST_STREAM, H2_SESSION,
-    RESET_PROTOCOL, RUN_BUDGET,
+    finish, put_taken, Aborted, Call, Event, Hub, OutBody, OutQueue, Served, Sink, FIRST_STREAM,
+    H2_SESSION, RESET_PROTOCOL, RUN_BUDGET,
 };
 use crate::wire;
 
@@ -726,8 +726,10 @@ impl ServerSession {
         Arc::strong_count(&self.hub)
     }
 
-    /// Bytes from the conn (empty = EOF).
+    /// Bytes from the conn (empty = EOF). The answer states TAKEN of all of them (row 18, `hub::put_taken`):
+    /// hyper reads every byte, and pipelined requests are its to serve in turn.
     pub fn ingest(&mut self, now: u64, bytes: &[u8], out: &mut impl Writer) -> Result<(), Fail> {
+        put_taken(out, bytes.len())?;
         if let Some(retired) = self.retired.take() {
             self.again(retired);
         }
@@ -758,6 +760,8 @@ impl ServerSession {
     /// The conn's own timer. A conn the idle notice let go of makes hyper's connection again first: the
     /// call is the next head's deadline, which that connection then reaches as hyper would have.
     pub fn timer(&mut self, now: u64, out: &mut impl Writer) -> Result<(), Fail> {
+        // Row 18: a timer has no input.
+        put_taken(out, 0)?;
         if let Some(retired) = self.retired.take() {
             self.again(retired);
         }
