@@ -1699,9 +1699,10 @@ fn an_h1_head_then_end_wire_is_unchanged() {
     );
 }
 
-// ROW 18 (interface move): every `ingest` and `timer` answer states exactly one TAKEN, the bytes of its input
-// the session consumed. Both roles hand every byte to hyper, so an `ingest` takes its whole input and a
-// `timer` (no input) takes 0.
+// ROW 18 (interface move): every `ingest` and `timer` answer states exactly one TAKEN, written by the trait
+// methods in lib.rs (`hub::put_taken`) and by no session: a session answer carries none (a second one would be a
+// grammar fault on every read). Both roles hand every byte to hyper, so the trait method takes the whole input and
+// a `timer` (no input) takes 0.
 
 /// The TAKEN values an answer states, in order.
 fn taken(answer: &Answer) -> Vec<u32> {
@@ -1720,25 +1721,35 @@ fn len32(bytes: &[u8]) -> u32 {
     u32::try_from(bytes.len()).expect("a test input fits")
 }
 
+#[test]
+fn put_taken_states_the_input_length_as_one_record() {
+    let mut out = Reply::new();
+    crate::hub::put_taken(&mut out, len32(GET) as usize).expect("fits");
+    assert_eq!(taken(&read(&out)), [len32(GET)]);
+    let mut out = Reply::new();
+    crate::hub::put_taken(&mut out, u32::MAX as usize + 1).expect_err("too long");
+    assert!(taken(&read(&out)).is_empty(), "an error owes no TAKEN");
+}
+
 /// One complete request: TAKEN of all of it, once.
 #[test]
-fn an_accepted_conn_takes_a_whole_request() {
+fn an_accepted_session_states_no_taken() {
     let mut s = accepted(1);
     let answer = ingest(&mut s, 2, GET);
     assert_eq!(heads(&answer), [(1, true)]);
-    assert_eq!(taken(&answer), [len32(GET)]);
+    assert!(taken(&answer).is_empty(), "TAKEN is the trait method's");
 }
 
 /// A pipelined pair in one read: hyper keeps the second request, so the first `ingest` takes both (nothing is
 /// left for core to offer again), and the second is served from what the session holds, with no new input.
 #[test]
-fn an_accepted_conn_takes_a_pipelined_pair_whole_and_serves_the_second_from_it() {
+fn an_accepted_session_serves_a_pipelined_pair_from_what_it_holds_and_states_no_taken() {
     let mut s = accepted(1);
     let mut both = GET_A.to_vec();
     both.extend_from_slice(GET_B);
     let first = ingest(&mut s, 2, &both);
     assert_eq!(heads(&first), [(1, true)]);
-    assert_eq!(taken(&first), [len32(&both)]);
+    assert!(taken(&first).is_empty(), "TAKEN is the trait method's");
     emit(
         &mut s,
         3,
@@ -1751,32 +1762,32 @@ fn an_accepted_conn_takes_a_pipelined_pair_whole_and_serves_the_second_from_it()
     s.timer(4, &mut out).expect("timer");
     let second = read(&out);
     assert_eq!(heads(&second), [(2, true)]);
-    assert_eq!(taken(&second), [0], "a timer takes nothing");
+    assert!(taken(&second).is_empty(), "TAKEN is the trait method's");
 }
 
 /// A timer on either role states TAKEN 0, once.
 #[test]
-fn a_timer_takes_nothing_on_either_role() {
+fn a_session_timer_states_no_taken_on_either_role() {
     let mut s = accepted(1);
     let mut out = Reply::new();
     s.timer(2, &mut out).expect("timer");
-    assert_eq!(taken(&read(&out)), [0]);
+    assert!(taken(&read(&out)).is_empty());
     let (mut d, _) = dialled("http/1.1", false, SH_END_STREAM, &dial_head("/"));
     let mut out = Reply::new();
     d.timer(4, &mut out).expect("timer");
-    assert_eq!(taken(&read(&out)), [0]);
+    assert!(taken(&read(&out)).is_empty());
 }
 
 /// A dialled conn takes a whole response, once.
 #[test]
-fn a_dialled_conn_takes_a_whole_response() {
+fn a_dialled_session_states_no_taken_for_a_whole_response() {
     let (mut s, _) = dialled("http/1.1", false, SH_END_STREAM, &dial_head("/"));
     let response: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok";
     let mut out = Reply::new();
     s.ingest(4, response, &mut out).expect("ingest");
     let answer = read(&out);
     assert_eq!(count(&answer, tag::STREAM_END), 1, "{answer:?}");
-    assert_eq!(taken(&answer), [len32(response)]);
+    assert!(taken(&answer).is_empty());
 }
 
 /// THE DESYNC CLASS ON A DIAL. A second response hidden behind the first, with no request in flight for it:
@@ -1793,7 +1804,7 @@ fn a_dialled_conn_closes_on_a_second_response_hidden_behind_the_first() {
     let mut out = Reply::new();
     s.ingest(4, &both, &mut out).expect("ingest");
     let mut answer = read(&out);
-    assert_eq!(taken(&answer), [len32(&both)]);
+    assert!(taken(&answer).is_empty());
     let mut out = Reply::new();
     s.timer(5, &mut out).expect("timer");
     answer.extend(read(&out));

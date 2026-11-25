@@ -50,8 +50,8 @@ use hyper::rt::Timer as _;
 use hyper::serialization::{SealedSpan, SealedTarget};
 
 use crate::hub::{
-    finish, put_taken, Call, Event, Hub, Live, OutBody, OutQueue, Sender, Sink, H2_SESSION,
-    RESET_PROTOCOL, RESET_REFUSED, RESET_TIMEOUT,
+    finish, Call, Event, Hub, Live, OutBody, OutQueue, Sender, Sink, H2_SESSION, RESET_PROTOCOL,
+    RESET_REFUSED, RESET_TIMEOUT,
 };
 use crate::server::{drain_credit, pump};
 use crate::settings::Settings;
@@ -348,17 +348,14 @@ impl ClientSession {
         })
     }
 
-    /// Bytes from the conn (empty = EOF). The answer states TAKEN of all of them (row 18, `hub::put_taken`): hyper
-    /// reads every byte; one past a complete HTTP/1.1 response with no request in flight ends the conn.
+    /// Bytes from the conn (empty = EOF). Row 18: TAKEN is stated by the trait method (lib.rs), not here.
     pub fn ingest(&mut self, now: u64, bytes: &[u8], out: &mut impl Writer) -> Result<(), Fail> {
-        put_taken(out, bytes.len())?;
         self.mio.feed(bytes);
         finish(&mut self.mio, &self.hub, out, now, Call::Ingest)
     }
 
-    /// The conn's own timer. Row 18: it has no input, so its answer states TAKEN 0.
+    /// The conn's own timer.
     pub fn timer(&mut self, now: u64, out: &mut impl Writer) -> Result<(), Fail> {
-        put_taken(out, 0)?;
         finish(&mut self.mio, &self.hub, out, now, Call::Ingest)
     }
 
