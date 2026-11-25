@@ -66,6 +66,10 @@ pub(crate) const HIGH_WATER: usize = 256 * 1024;
 const LOW_WATER: usize = 64 * 1024;
 /// The most bytes one STREAM_BODY record carries.
 const PIECE: usize = 16 * 1024;
+/// A body piece shorter than this, told right after another short piece of the same stream, is joined to
+/// it (up to PIECE): a peer that sends its body a few bytes per frame or chunk makes one record per PIECE,
+/// not one queued event and one record per frame.
+const JOIN_BELOW: usize = 1024;
 /// The polls one trait call may spend inside the conn's tasks (`MemIo::run`'s budget; the rest is a WAKE_AT).
 pub(crate) const RUN_BUDGET: u32 = 256;
 
@@ -96,6 +100,9 @@ pub(crate) enum Event {
     },
     /// STREAM_BODY.
     Body { stream: u64, bytes: Bytes },
+    /// STREAM_BODY: short body pieces of one stream, joined in order ([`State::tell`]); at most PIECE bytes,
+    /// so one record.
+    Joined { stream: u64, buf: Vec<u8> },
     /// STREAM_TRAILERS: `pairs` is PAIR records.
     Trailers { stream: u64, pairs: Reply },
     /// STREAM_END.
@@ -112,6 +119,7 @@ impl Event {
             Event::Head { stream, .. }
             | Event::Request { stream, .. }
             | Event::Body { stream, .. }
+            | Event::Joined { stream, .. }
             | Event::Trailers { stream, .. }
             | Event::Reset { stream, .. } => *stream,
             Event::End(stream) | Event::Writable(stream) => *stream,
@@ -161,6 +169,15 @@ impl Event {
                 }
                 Ok(())
             }
+            Event::Joined { stream, buf } => w.put_pod_tail(
+                tag::STREAM_BODY,
+                &StreamBody {
+                    stream: *stream,
+                    flags: 0,
+                    _r: 0,
+                },
+                &buf[..],
+            ),
             Event::Trailers { stream, pairs } => w.put_pod_tail(
                 tag::STREAM_TRAILERS,
                 &StreamFlow { stream: *stream },
@@ -204,6 +221,9 @@ pub(crate) struct OutQueue {
     total: u64,
     /// An open request body (no length stated, no end yet): the ceiling holds per piece, not over the sum.
     streaming: bool,
+    /// A message that has no content (an HTTP/2 answer to HEAD, a 204 or a 304): its body pieces are counted
+    /// and dropped ([`Hub::queue`]).
+    discard: bool,
 }
 
 impl OutQueue {
@@ -228,7 +248,15 @@ impl OutQueue {
             taken: 0,
             total: 0,
             streaming: false,
+            discard: false,
         }
+    }
+
+    /// The body of a message that has no content: open until the engine's END, every byte given dropped.
+    pub(crate) fn bodiless() -> Self {
+        let mut q = OutQueue::new(None);
+        q.discard = true;
+        q
     }
 
     /// A body that is `bytes` and then over (a refusal's text).
@@ -630,7 +658,45 @@ impl State {
                 s.reset_reported = true;
             }
         }
+        if let Event::Body { stream, bytes } = &event {
+            if self.join(*stream, bytes) {
+                return;
+            }
+        }
         self.events.push_back(event);
+    }
+
+    /// Joins a short body piece to the short body piece of the same stream told just before it, while
+    /// both fit one record. `false`: it is queued as an event of its own.
+    fn join(&mut self, stream: u64, bytes: &[u8]) -> bool {
+        if bytes.len() >= JOIN_BELOW {
+            return false;
+        }
+        let joined = match self.events.back_mut() {
+            Some(Event::Joined { stream: last, buf })
+                if *last == stream && buf.len() + bytes.len() <= PIECE =>
+            {
+                buf.extend_from_slice(bytes);
+                return true;
+            }
+            Some(Event::Body {
+                stream: last,
+                bytes: queued,
+            }) if *last == stream && queued.len() < JOIN_BELOW => {
+                let mut buf = Vec::with_capacity(queued.len() + bytes.len());
+                buf.extend_from_slice(&queued[..]);
+                buf.extend_from_slice(bytes);
+                buf
+            }
+            _ => return false,
+        };
+        if let Some(back) = self.events.back_mut() {
+            *back = Event::Joined {
+                stream,
+                buf: joined,
+            };
+        }
+        true
     }
 
     /// The answer slot of a request the engine has not answered.
@@ -725,8 +791,9 @@ impl State {
         if let Some(reader) = s.reader.take() {
             reader.wake();
         }
-        // Answered calls this only before it yields the response to hyper. No response bytes
-        // can be pending and any HTTP/1 label reserved for that response can be removed.
+        // Only the `Answered` future calls this, and only before it has yielded the response to
+        // hyper: no byte of the response can be pending, and any HTTP/1 label reserved for it
+        // can be removed.
         if !s.wire.ended {
             s.wire.finished = true;
             if s.wire.told {
@@ -832,8 +899,20 @@ impl State {
         }
         if let Some(s) = self.streams.get_mut(&stream) {
             // HTTP/2 is full duplex. A completed response leaves its request body with the
-            // engine until END or RESET, including a cut after an upstream refusal.
-            if !self.h2 || reset.is_some() {
+            // engine until END or RESET, including a cut after an upstream refusal. A failed
+            // exchange errors its request body out instead of dropping it: a body found gone
+            // reads as a clean end, and a pipe polled before hyper's own cancel would then
+            // close a cut request with END_STREAM.
+            if reset.is_some() {
+                if let Some(q) = s.out.as_mut() {
+                    if q.reset.is_none() {
+                        q.reset = Some(h2::Reason::CANCEL);
+                    }
+                    if let Some(w) = q.waker.take() {
+                        w.wake();
+                    }
+                }
+            } else if !self.h2 {
                 s.out = None;
             }
             if !s.wire.ended && !s.wire.handed {
@@ -1098,6 +1177,9 @@ impl Hub {
             let Some(q) = s.out.as_mut().filter(|q| !q.ended && q.reset.is_none()) else {
                 return Ok(false);
             };
+            if q.discard {
+                return Ok(false);
+            }
             let over = if q.streaming {
                 bytes.len() as u64 > ceiling
             } else {

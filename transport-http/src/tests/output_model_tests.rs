@@ -991,3 +991,78 @@ fn first_upgrade_finds_leading_empty_lines_and_split_lf_or_crlf_separators() {
         assert_first_upgrade_leftover(&out, b"frame");
     }
 }
+
+/// A HEADERS frame (END_STREAM, END_HEADERS) for `HEAD https://test/` on wire stream `stream`: `:method` is
+/// a literal over the static name 2, as HEAD is not in the static table.
+fn h2_head(stream: u32) -> Vec<u8> {
+    h2_frame(1, 5, stream, b"\x42\x04HEAD\x86\x84\x41\x04test")
+}
+
+/// An accepted HTTP/2 conn's `request` (stream 1), answered `status` with a non-empty body and END in one
+/// emit: no payload part, END_NO_BODY, and no DATA frame that carries a byte.
+fn assert_h2_answer_carries_no_content(request: Vec<u8>, status_code: u32) {
+    let mut s = Served::begin("h2");
+    let mut opening = H2_OPENING.to_vec();
+    opening.extend(request);
+    s.ingest(&opening);
+    let head = status(status_code, &[]);
+    let answer = s.emit(
+        1,
+        piece::HEAD | piece::BODY | piece::END,
+        0,
+        &[head.as_bytes(), b"hello"],
+    );
+    assert!(
+        parts(&answer, 1)
+            .iter()
+            .all(|(class, _)| *class != WIRE_PAYLOAD),
+        "no payload part for a message that has no content"
+    );
+    let end = s.host.ending(1).expect("the stream's output ended");
+    assert_ne!(end.how, END_FAILED);
+    assert_eq!(end.arg, END_NO_BODY);
+    assert!(
+        frame_payloads(s.host.wire(), 0, 1)
+            .iter()
+            .all(|data| data.is_empty()),
+        "no DATA frame carries a byte"
+    );
+}
+
+/// An HTTP/2 answer to HEAD writes no DATA, whatever body the engine hands over.
+#[test]
+fn an_h2_answer_to_head_writes_no_body() {
+    assert_h2_answer_carries_no_content(h2_head(1), 200);
+}
+
+/// An HTTP/2 204 writes no DATA, whatever body the engine hands over.
+#[test]
+fn an_h2_204_writes_no_body() {
+    assert_h2_answer_carries_no_content(h2_get(1), 204);
+}
+
+/// A dialled exchange that fails with a reset errors its request body out: a body found gone would read as a
+/// clean end, and the pipe would close a cut request with END_STREAM.
+#[test]
+fn a_failed_exchange_errors_its_request_body_out() {
+    use crate::hub::{Hub, OutBody, OutQueue, RESET_TIMEOUT};
+    use std::task::{Context, Poll, Waker};
+
+    let mio = busbar_plugin_abi::memio::MemIo::new();
+    let hub = Hub::new(mio.executor(), mio.labels());
+    let id = {
+        let mut st = hub.lock();
+        st.h2 = true;
+        st.active = 1;
+        let id = st.open(Some(OutQueue::new(None)), None, 2);
+        st.exchanged(id, Some((RESET_TIMEOUT, 0)));
+        id
+    };
+    let mut body = OutBody::new(hub.clone(), id, false);
+    let mut cx = Context::from_waker(Waker::noop());
+    let polled = http_body::Body::poll_frame(std::pin::Pin::new(&mut body), &mut cx);
+    assert!(
+        matches!(polled, Poll::Ready(Some(Err(_)))),
+        "the request body errors, it does not end"
+    );
+}

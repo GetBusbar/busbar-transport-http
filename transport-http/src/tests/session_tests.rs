@@ -1698,3 +1698,75 @@ fn an_h1_head_then_end_wire_is_unchanged() {
         "GET /up HTTP/1.1\r\nhost: peer.test\r\n\r\n"
     );
 }
+
+/// Many short pieces of one body, taken in one ingest, are told as a few records, not one each.
+#[test]
+fn a_hundred_one_byte_chunks_in_one_ingest_are_joined_into_few_body_records() {
+    let mut s = accepted(1);
+    let head = ingest(
+        &mut s,
+        2,
+        b"POST /xx/echo HTTP/1.1\r\nhost: peer.test\r\ntransfer-encoding: chunked\r\n\r\n",
+    );
+    assert_eq!(heads(&head), [(1, false)]);
+    let mut chunks = Vec::new();
+    let mut want = Vec::new();
+    for at in 0..100u8 {
+        let byte = b'a' + at % 26;
+        chunks.extend_from_slice(&[b'1', b'\r', b'\n', byte, b'\r', b'\n']);
+        want.push(byte);
+    }
+    chunks.extend_from_slice(b"0\r\n\r\n");
+    let body = ingest(&mut s, 3, &chunks);
+    let records: Vec<&[u8]> = body
+        .iter()
+        .filter(|(t, _)| *t == tag::STREAM_BODY)
+        .map(|(_, b)| &b[16..])
+        .collect();
+    assert!(records.len() <= 2, "{} records", records.len());
+    assert_eq!(records.concat(), want);
+    assert_eq!(count(&body, tag::STREAM_END), 1);
+}
+
+/// A body piece that travels with the head and is over the ceiling fails the emit with F_LIMIT before any
+/// exchange opens, so the next request on the HTTP/1.1 session is not busy.
+#[test]
+fn an_over_ceiling_body_with_the_head_fails_without_opening_an_exchange() {
+    let mut head = Reply::new();
+    head.put_text(generic::H_METHOD, "POST").expect("fits");
+    head.put_text(generic::H_PATH, "/up").expect("fits");
+    head.put_text(generic::H_AUTHORITY, "peer.test")
+        .expect("fits");
+    let settings = Settings {
+        body_max: 4,
+        ..Settings::default()
+    };
+    let mut out = Reply::new();
+    let mut s = ClientSession::begin("http/1.1", false, settings, 1, &mut out).expect("begin");
+    let mut out = Reply::new();
+    let fail = s
+        .emit(
+            2,
+            0,
+            E_HEAD | E_BODY,
+            (0, 0),
+            &[head.as_bytes(), b"abcde"],
+            &mut out,
+        )
+        .expect_err("a body over the ceiling is refused");
+    assert_eq!(fail.code(), busbar_plugin_abi::fail::failed::F_LIMIT);
+
+    let mut out = Reply::new();
+    s.emit(
+        3,
+        0,
+        E_HEAD | E_END,
+        (0, 0),
+        &[dial_head("/next").as_bytes()],
+        &mut out,
+    )
+    .expect("the next request opens");
+    let answer = read(&out);
+    assert_eq!(count(&answer, tag::STREAM_OPENED), 1);
+    assert_eq!(count(&answer, tag::STREAM_BUSY), 0);
+}
