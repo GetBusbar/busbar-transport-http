@@ -46,11 +46,13 @@ fn rule(config: &[u8]) -> Result<Option<Break>, Fail> {
         (b"\"L7\"", Break::L7),
         (b"\"L9\"", Break::L9),
     ];
+    /// The one key a breaking bag names.
+    const KEY: &[u8] = b"\"break\"";
     let named = RULES
         .iter()
         .find(|(name, _)| config.windows(name.len()).any(|w| w == *name))
         .map(|(_, rule)| *rule);
-    if named.is_none() && config.windows(7).any(|w| w == b"\"break\"") {
+    if named.is_none() && config.windows(KEY.len()).any(|w| w == KEY) {
         return Err(Fail::refused_because(
             R_INVALID,
             "the reference transport breaks one of L1..L7, L9",

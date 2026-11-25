@@ -58,6 +58,8 @@ fn the_target_encoder_matches_the_url_parser_1_5_5_used() {
         "/v1/ctl\u{1}",
         "/v1/x?",
         "/v1/x??y",
+        "/v1/x ",
+        "/v1/x?q=a \u{1}",
     ];
     for t in table {
         let absolute = if t.starts_with('/') || t.starts_with('\\') {
