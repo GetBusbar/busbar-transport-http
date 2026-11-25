@@ -1731,7 +1731,7 @@ fn put_taken_states_the_input_length_as_one_record() {
     assert!(taken(&read(&out)).is_empty(), "an error owes no TAKEN");
 }
 
-/// One complete request: TAKEN of all of it, once.
+/// One complete request: the session answers its head and states no TAKEN (the trait method states it).
 #[test]
 fn an_accepted_session_states_no_taken() {
     let mut s = accepted(1);
@@ -1765,7 +1765,7 @@ fn an_accepted_session_serves_a_pipelined_pair_from_what_it_holds_and_states_no_
     assert!(taken(&second).is_empty(), "TAKEN is the trait method's");
 }
 
-/// A timer on either role states TAKEN 0, once.
+/// A timer on either role: the session states no TAKEN (the trait method states TAKEN 0).
 #[test]
 fn a_session_timer_states_no_taken_on_either_role() {
     let mut s = accepted(1);
@@ -1778,7 +1778,7 @@ fn a_session_timer_states_no_taken_on_either_role() {
     assert!(taken(&read(&out)).is_empty());
 }
 
-/// A dialled conn takes a whole response, once.
+/// A dialled conn takes a whole response: the session ends its stream and states no TAKEN.
 #[test]
 fn a_dialled_session_states_no_taken_for_a_whole_response() {
     let (mut s, _) = dialled("http/1.1", false, SH_END_STREAM, &dial_head("/"));
