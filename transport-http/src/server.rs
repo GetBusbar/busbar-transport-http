@@ -939,7 +939,10 @@ impl ServerSession {
         let empty = head
             .headers
             .get(http::header::CONTENT_LENGTH)
-            .is_some_and(|v| v.as_bytes() == b"0");
+            .is_some_and(|v| {
+                let bytes = v.as_bytes();
+                !bytes.is_empty() && bytes.iter().all(|byte| *byte == b'0')
+            });
         let complete_alone = bodiless(status) || served.head_method || empty;
         let mut resp = Response::new(OutBody::new(self.hub.clone(), stream, true));
         *resp.status_mut() = status;
