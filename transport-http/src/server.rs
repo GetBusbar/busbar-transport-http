@@ -544,10 +544,14 @@ pub(crate) async fn pump(
                     }
                 }
             },
-            Some(Err(_)) => {
+            Some(Err(error)) => {
+                let code = std::error::Error::source(&error)
+                    .and_then(|source| source.downcast_ref::<h2::Error>())
+                    .and_then(h2::Error::reason)
+                    .map_or(RESET_PROTOCOL, u32::from);
                 hub.tell(Event::Reset {
                     stream: id,
-                    code: RESET_PROTOCOL,
+                    code,
                     flags: 0,
                 });
                 return None;
