@@ -2237,3 +2237,26 @@ fn golden_negotiated_protocols_the_fast_path_never_takes() {
         }
     }
 }
+
+/// hyper's read buffer bound (`DEFAULT_MAX_BUFFER_SIZE`: 8192 + 4096 * 100): what hyper's connection reads
+/// of a conn at most before it gives up on a head.
+const HYPER_READ_MAX: usize = 8192 + 4096 * 100;
+
+/// SECURITY (SR6 review): bytes that arrive while a fast stream is open are held for the next message, but
+/// never more than hyper would read: past hyper's bound the conn's own byte pipe keeps them, in order, as it
+/// does on hyper's path, and the fast path's own block stays bounded.
+#[test]
+fn bytes_held_while_a_fast_stream_is_open_stay_within_hypers_read_bound() {
+    let mut out = Reply::new();
+    let mut s = ServerSession::begin("", false, 1, &mut out).expect("begin");
+    let flood = vec![b'F'; 600 * 1024];
+    for (now, c) in [(2, ingest(GET)), (3, ingest(&flood)), (4, ingest(&flood))] {
+        let answer = call(&mut s, now, &c);
+        assert!(!answer.starts_with("FAIL"), "{answer}");
+    }
+    assert!(
+        s.fast_held() <= HYPER_READ_MAX,
+        "bytes the fast path holds while a stream is open: {} (hyper reads at most {HYPER_READ_MAX})",
+        s.fast_held()
+    );
+}
