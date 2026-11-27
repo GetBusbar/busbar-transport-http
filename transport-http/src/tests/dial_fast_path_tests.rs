@@ -1139,3 +1139,87 @@ fn golden_a_request_while_the_last_ones_bytes_still_wait() {
         }
     }
 }
+
+/// THE REQUEST CEILING AGAINST LATE BYTES. Bytes that arrive at or after the deadline with no timer call
+/// between: hyper's timer and the bytes meet in one run, where hyper's connection reads them first and
+/// hands its exchange the head and ONE body frame, and the exchange's sleep then ends it (RESET_TIMEOUT)
+/// unless that frame completed the answer (or the bytes failed it first).
+#[test]
+fn golden_bytes_that_arrive_after_the_request_ceiling() {
+    let tight_ceiling = Settings {
+        request_timeout: std::time::Duration::from_secs(1),
+        ..Settings::default()
+    };
+    let get = req("GET", "/late");
+    let two_chunks: &[u8] =
+        b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n4\r\npart\r\n5\r\nmore!\r\n";
+    let big_cl = {
+        let mut b = b"HTTP/1.1 200 OK\r\ncontent-length: 20000\r\n\r\n".to_vec();
+        b.resize(b.len() + 20000, b'z');
+        b
+    };
+    let answers: Vec<(&str, Vec<u8>)> = vec![
+        ("a length answer", OK.to_vec()),
+        ("half a length answer", OK[..OK.len() - 1].to_vec()),
+        ("a head alone", OK[..OK.len() - 2].to_vec()),
+        ("half a head", OK[..10].to_vec()),
+        ("a chunked answer", CHUNKED.to_vec()),
+        ("two chunks, no end", two_chunks.to_vec()),
+        ("trailers", TRAILED.to_vec()),
+        (
+            "an empty chunked answer",
+            b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n0\r\n\r\n".to_vec(),
+        ),
+        ("a 204", b"HTTP/1.1 204 No Content\r\n\r\n".to_vec()),
+        ("close-delimited", b"HTTP/1.1 200 OK\r\n\r\nsome".to_vec()),
+        ("not http", b"\x01\x02 junk\r\n\r\n".to_vec()),
+        (
+            "a bad chunk",
+            b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\nzz\r\n".to_vec(),
+        ),
+        ("a big length answer", big_cl),
+    ];
+    for (name, answer) in &answers {
+        for at in [SECOND + 2, 5 * SECOND] {
+            golden_with(
+                &format!("{name} at {at}"),
+                "",
+                false,
+                tight_ceiling,
+                &[
+                    (2, whole(&get)),
+                    (at, ingest(answer)),
+                    (at + 1, Call::Timer),
+                    (at + 2, whole(&get)),
+                    (at + 3, Call::Timer),
+                ],
+            );
+        }
+        // Part before the deadline, the rest after it.
+        let cut = answer.len() / 2;
+        golden_with(
+            &format!("{name} across the deadline"),
+            "",
+            false,
+            tight_ceiling,
+            &[
+                (2, whole(&get)),
+                (3, ingest(&answer[..cut])),
+                (SECOND + 2, ingest(&answer[cut..])),
+                (SECOND + 3, Call::Timer),
+            ],
+        );
+        golden_with(
+            &format!("{name} then the end, late"),
+            "",
+            false,
+            tight_ceiling,
+            &[
+                (2, whole(&get)),
+                (3, ingest(answer)),
+                (SECOND + 2, Call::Eof),
+                (SECOND + 3, Call::Timer),
+            ],
+        );
+    }
+}
