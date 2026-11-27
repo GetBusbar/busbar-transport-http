@@ -36,6 +36,8 @@
 #![deny(missing_docs)]
 
 mod client;
+mod fast;
+mod h1;
 mod hub;
 mod server;
 pub mod settings;

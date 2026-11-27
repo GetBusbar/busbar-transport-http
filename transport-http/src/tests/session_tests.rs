@@ -833,7 +833,8 @@ fn served_once(s: &mut ServerSession) {
 /// and the next request is served from a connection made again, as the conn's stream 2.
 #[test]
 fn an_idle_h1_conn_lets_go_of_hyper_and_serves_the_next_request() {
-    let mut s = accepted(1);
+    // hyper's path (SR6: the fast path would serve these requests with no hyper connection to let go).
+    let mut s = accepted(1).hyper_only();
     served_once(&mut s);
     assert!(
         s.holders() > 1,
@@ -899,7 +900,12 @@ fn an_accepted_plain_conn_holds_no_hyper_connection_until_its_first_byte() {
         1,
         "begin made hyper's connection before the conn's first byte"
     );
+    // SR6: a request read whole is served by the fast path, which makes no hyper connection at all.
     assert_eq!(heads(&ingest(&mut s, 2, GET)), [(1, true)]);
+    assert_eq!(s.holders(), 1, "a whole request made a hyper connection");
+    // A head that is not whole is hyper's: its first byte makes the connection.
+    let mut s = accepted(1);
+    assert_eq!(heads(&ingest(&mut s, 2, &GET[..3])), []);
     assert!(s.holders() > 1, "the first byte made no hyper connection");
 
     let mut s = accepted(1);
