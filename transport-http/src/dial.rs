@@ -575,16 +575,17 @@ fn consume(v: &mut Vec<u8>, n: usize) {
     v.truncate(left);
 }
 
-/// The image's say on each labelled record as it leaves: the hub's `Leaving`, for the one fast request.
+/// The image's say on each labelled record as it leaves: the hub's `Leaving`, for the fast requests whose
+/// output has not ended.
 struct Leaving<'a> {
-    req: &'a mut Option<(u64, Wire)>,
+    reqs: &'a mut Vec<(u64, Wire)>,
 }
 
 impl Leaving<'_> {
     fn open(&self, stream: u64) -> Option<&Wire> {
-        self.req
-            .as_ref()
-            .filter(|(id, w)| *id == stream && w.told && !w.ended)
+        self.reqs
+            .iter()
+            .find(|(id, w)| *id == stream && w.told && !w.ended)
             .map(|(_, w)| w)
     }
 }
@@ -603,9 +604,9 @@ impl Shape for Leaving<'_> {
             return;
         }
         if let Some((_, w)) = self
-            .req
-            .as_mut()
-            .filter(|(id, w)| *id == stream && w.told && !w.ended && !w.refusal)
+            .reqs
+            .iter_mut()
+            .find(|(id, w)| *id == stream && w.told && !w.ended && !w.refusal)
         {
             w.payload_out = w.payload_out.saturating_add(len as u64);
         }
@@ -616,10 +617,10 @@ impl Shape for Leaving<'_> {
     }
 
     fn end(&mut self, stream: u64, how: Ended) -> Option<(u64, u32, u32)> {
-        let (id, w) = self.req.as_mut()?;
-        if *id != stream || w.ended {
-            return None;
-        }
+        let (_, w) = self
+            .reqs
+            .iter_mut()
+            .find(|(id, w)| *id == stream && !w.ended)?;
         // A successful end is stated only after the engine's END piece (rule L5): until then it waits.
         if !w.told || (!matches!(how, Ended::Failed(_)) && !w.engine_ended) {
             w.serializer = Some(how);
@@ -638,8 +639,9 @@ pub(crate) struct Dial {
     /// The highest stream number given (hyper's numbering continues after it).
     pub(crate) highest: u64,
     ex: Option<Exchange>,
-    /// The last request's output, until its end mark has left.
-    req: Option<(u64, Wire)>,
+    /// The output of each request whose end mark has not left yet (an answer with no room for its parts
+    /// keeps them in the pipe; the next request's follow them), in stream order.
+    reqs: Vec<(u64, Wire)>,
     /// The far end's bytes read and not yet consumed (wiped as they are).
     rbuf: Vec<u8>,
     /// The far end shut its side.
@@ -673,7 +675,7 @@ impl Dial {
             labels,
             highest: 0,
             ex: None,
-            req: None,
+            reqs: Vec::new(),
             rbuf: Vec::new(),
             eof: false,
             over: false,
@@ -691,11 +693,14 @@ impl Dial {
         }
     }
 
-    /// What the fast path still owes, for the hub when hyper's connection takes the conn.
-    pub(crate) fn hand_over(&mut self) -> (Reply, Vec<WireEnd>) {
+    /// What the fast path still owes, for the hub when hyper's connection takes the conn: the records no
+    /// answer had room for, its own end marks, and the output state of each request whose bytes are still
+    /// in the pipe (their labels are named for those streams).
+    pub(crate) fn hand_over(&mut self) -> (Reply, Vec<WireEnd>, Vec<(u64, Wire)>) {
         (
             std::mem::take(&mut self.events),
             std::mem::take(&mut self.ends),
+            std::mem::take(&mut self.reqs),
         )
     }
 
@@ -787,15 +792,10 @@ impl Dial {
                     None
                 };
                 let taken = match body {
-                    Some(body) if self.req.is_none() => self.take(now, head, body, whole, settings),
+                    Some(body) => self.take(now, head, body, whole, settings),
                     _ => None,
                 };
                 let Some(id) = taken else {
-                    if self.req.is_some() {
-                        // The last request's bytes are still leaving: its labels are this path's.
-                        records::put_stream_busy(out)?;
-                        return Ok(true);
-                    }
                     return Ok(false);
                 };
                 out.put_pod(tag::STREAM_OPENED, &StreamFlow { stream: id })?;
@@ -1000,7 +1000,7 @@ impl Dial {
         let sent = if whole { &[][..] } else { body };
         put(&mut self.io, &self.labels, id, true, sent);
         self.labels.end(id, Ended::Flush);
-        self.req = Some((
+        self.reqs.push((
             id,
             Wire {
                 told: true,
@@ -1412,7 +1412,9 @@ impl Dial {
         call: Call,
     ) -> Result<(), Fail> {
         let left = {
-            let mut leaving = Leaving { req: &mut self.req };
+            let mut leaving = Leaving {
+                reqs: &mut self.reqs,
+            };
             mio.flush(out, &mut leaving)
         };
         if left.fault {
@@ -1422,7 +1424,7 @@ impl Dial {
             ));
         }
         if call == Call::Goodbye {
-            if let Some((id, w)) = self.req.as_mut() {
+            for (id, w) in self.reqs.iter_mut() {
                 if !w.ended {
                     w.ended = true;
                     self.ends.push(WireEnd {
@@ -1433,9 +1435,7 @@ impl Dial {
                 }
             }
         }
-        if self.req.as_ref().is_some_and(|(_, w)| w.ended) {
-            self.req = None;
-        }
+        self.reqs.retain(|(_, w)| !w.ended);
         let mut ends_left = false;
         while let Some(end) = self.ends.pop() {
             if end.put(out).is_err() {

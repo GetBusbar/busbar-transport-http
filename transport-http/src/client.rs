@@ -391,13 +391,14 @@ impl ClientSession {
     /// handed to the hub. It serves the conn from here on.
     fn make_hyper(&mut self) {
         self.hyper = true;
-        let (events, ends) = self.dial.hand_over();
+        let (events, ends, wires) = self.dial.hand_over();
         self.hub.lock().adopt_dial(
             self.dial.highest,
             self.dial.no_new,
             self.dial.no_new_told,
             events,
             ends,
+            wires,
         );
         spawn_h1(&mut self.mio, &self.hub);
     }
