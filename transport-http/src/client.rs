@@ -49,6 +49,7 @@ use hyper::client::conn::{http1, http2};
 use hyper::rt::Timer as _;
 use hyper::serialization::{SealedSpan, SealedTarget};
 
+use crate::dial::Dial;
 use crate::hub::{
     finish, Call, Event, Hub, Live, OutBody, OutQueue, Sender, Sink, H2_SESSION, RESET_PROTOCOL,
     RESET_REFUSED, RESET_TIMEOUT,
@@ -68,6 +69,29 @@ pub struct ClientSession {
     h2: bool,
     tls: bool,
     settings: Settings,
+    /// hyper's client connection is up: HTTP/2 from `begin`; HTTP/1.1 once a request the fast path does
+    /// not take needs it, and from then on for the conn's life.
+    hyper: bool,
+    /// The HTTP/1.1 keep-alive fast path (SR6): it serves the conn while no hyper connection is up.
+    dial: Dial,
+}
+
+/// Spawns hyper's HTTP/1.1 client connection for the conn: its handshake hands the sender to the hub.
+fn spawn_h1(mio: &mut MemIo, hub: &Arc<Hub>) {
+    let io = mio.io();
+    let sink = Arc::new(Sink { hub: hub.clone() });
+    let task_hub = hub.clone();
+    #[cfg(test)]
+    crate::hub::cost::spawned();
+    mio.spawn(async move {
+        let mut b = http1::Builder::new();
+        b.labels(sink);
+        if let Ok((sender, conn)) = b.handshake::<_, OutBody>(io).await {
+            handshaken(&task_hub, Some(Sender::H1(sender)));
+            let _ = conn.await;
+        }
+        handshaken(&task_hub, None);
+    });
 }
 
 fn refuse(text: &'static str) -> Fail {
@@ -283,12 +307,26 @@ impl ClientSession {
     /// `begin` for a conn the engine dialled. The answer is the SESSION record and the handshake's preface
     /// (an h2 SETTINGS frame) as parts on stream 0. `alpn` is what the dial's TLS negotiated (empty on a
     /// cleartext dial).
+    ///
+    /// An HTTP/1.1 dial makes no hyper connection here: the fast path serves it until a request needs
+    /// one ([`ClientSession::make_hyper`]).
     pub fn begin(
         alpn: &str,
         tls: bool,
         settings: Settings,
         now: u64,
         out: &mut impl Writer,
+    ) -> Result<ClientSession, Fail> {
+        Self::begin_with(alpn, tls, settings, now, out, false)
+    }
+
+    fn begin_with(
+        alpn: &str,
+        tls: bool,
+        settings: Settings,
+        now: u64,
+        out: &mut impl Writer,
+        hyper_only: bool,
     ) -> Result<ClientSession, Fail> {
         let h2 = match alpn {
             "h2" => true,
@@ -303,10 +341,11 @@ impl ClientSession {
         let mut mio = MemIo::new();
         let hub = Hub::new(mio.executor(), mio.labels());
         hub.lock().h2 = h2;
-        let (io, exec, timer) = (mio.io(), mio.executor(), mio.timer());
-        let sink = Arc::new(Sink { hub: hub.clone() });
-        let task_hub = hub.clone();
+        let dial = Dial::new(mio.io(), mio.labels());
         if h2 {
+            let (io, exec, timer) = (mio.io(), mio.executor(), mio.timer());
+            let sink = Arc::new(Sink { hub: hub.clone() });
+            let task_hub = hub.clone();
             // hyper labels an HTTP/2 request by its wire stream, which is not the number the engine knows.
             hub.translates();
             #[cfg(test)]
@@ -327,18 +366,8 @@ impl ClientSession {
                 }
                 handshaken(&task_hub, None);
             });
-        } else {
-            #[cfg(test)]
-            crate::hub::cost::spawned();
-            mio.spawn(async move {
-                let mut b = http1::Builder::new();
-                b.labels(sink);
-                if let Ok((sender, conn)) = b.handshake::<_, OutBody>(io).await {
-                    handshaken(&task_hub, Some(Sender::H1(sender)));
-                    let _ = conn.await;
-                }
-                handshaken(&task_hub, None);
-            });
+        } else if hyper_only {
+            spawn_h1(&mut mio, &hub);
         }
         let session = if h2 {
             H2_SESSION
@@ -352,7 +381,25 @@ impl ClientSession {
             h2,
             tls,
             settings,
+            hyper: h2 || hyper_only,
+            dial,
         })
+    }
+
+    /// hyper's HTTP/1.1 client connection takes the conn from the fast path, as `begin` made it before the
+    /// fast path: numbered after the fast path's streams, with what the fast path still owes the engine
+    /// handed to the hub. It serves the conn from here on.
+    fn make_hyper(&mut self) {
+        self.hyper = true;
+        let (events, ends) = self.dial.hand_over();
+        self.hub.lock().adopt_dial(
+            self.dial.highest,
+            self.dial.no_new,
+            self.dial.no_new_told,
+            events,
+            ends,
+        );
+        spawn_h1(&mut self.mio, &self.hub);
     }
 
     /// Test knob: a dial served by hyper alone, as every dial was before the fast path (the SR6 goldens).
@@ -364,17 +411,23 @@ impl ClientSession {
         now: u64,
         out: &mut impl Writer,
     ) -> Result<ClientSession, Fail> {
-        Self::begin(alpn, tls, settings, now, out)
+        Self::begin_with(alpn, tls, settings, now, out, true)
     }
 
     /// Bytes from the conn (empty = EOF). Row 18: TAKEN is stated by the trait method (lib.rs), not here.
     pub fn ingest(&mut self, now: u64, bytes: &[u8], out: &mut impl Writer) -> Result<(), Fail> {
+        if !self.hyper {
+            return self.dial.ingest(now, bytes, &mut self.mio, out);
+        }
         self.mio.feed(bytes);
         finish(&mut self.mio, &self.hub, out, now, Call::Ingest)
     }
 
     /// The conn's own timer.
     pub fn timer(&mut self, now: u64, out: &mut impl Writer) -> Result<(), Fail> {
+        if !self.hyper {
+            return self.dial.timer(now, &mut self.mio, out);
+        }
         finish(&mut self.mio, &self.hub, out, now, Call::Ingest)
     }
 
@@ -391,6 +444,23 @@ impl ClientSession {
     ) -> Result<(), Fail> {
         if pieces == 0 {
             return Err(refuse("an emit names no piece"));
+        }
+        if !self.hyper {
+            let settings = self.settings;
+            if self.dial.emit(
+                now,
+                stream,
+                pieces,
+                arg,
+                blobs,
+                &settings,
+                &mut self.mio,
+                out,
+            )? {
+                return Ok(());
+            }
+            // A request the fast path does not take: hyper's client takes the set, and the conn.
+            self.make_hyper();
         }
         if pieces & piece::TOGETHER != 0 {
             if pieces & !piece::TOGETHER != 0 {

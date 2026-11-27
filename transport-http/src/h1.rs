@@ -63,29 +63,29 @@ fn ascii(bytes: &[u8]) -> &str {
 }
 
 /// A byte `HeaderValue::to_str` takes.
-fn visible(bytes: &[u8]) -> bool {
+pub(crate) fn visible(bytes: &[u8]) -> bool {
     bytes.iter().all(|&b| b == b'\t' || (32..127).contains(&b))
 }
 
 /// `HeaderValue::to_str`.
-fn to_str(bytes: &[u8]) -> Option<&str> {
+pub(crate) fn to_str(bytes: &[u8]) -> Option<&str> {
     visible(bytes).then(|| ascii(bytes))
 }
 
 /// hyper's `connection_has`: one of the value's comma-separated tokens is `needle`.
-fn has_token(value: &[u8], needle: &str) -> bool {
+pub(crate) fn has_token(value: &[u8], needle: &str) -> bool {
     to_str(value).is_some_and(|s| s.split(',').any(|t| t.trim().eq_ignore_ascii_case(needle)))
 }
 
 /// hyper's `is_chunked_`: the last encoding is `chunked`.
-fn is_chunked(value: &[u8]) -> bool {
+pub(crate) fn is_chunked(value: &[u8]) -> bool {
     to_str(value)
         .and_then(|s| s.rsplit(',').next())
         .is_some_and(|e| e.trim().eq_ignore_ascii_case("chunked"))
 }
 
 /// hyper's `from_digits`: a content length, digits only.
-fn from_digits(bytes: &[u8]) -> Option<u64> {
+pub(crate) fn from_digits(bytes: &[u8]) -> Option<u64> {
     if bytes.is_empty() {
         return None;
     }
@@ -105,18 +105,18 @@ fn tchar(b: u8) -> bool {
 }
 
 /// `HeaderName::from_bytes` takes `name`.
-fn field_name(name: &[u8]) -> bool {
+pub(crate) fn field_name(name: &[u8]) -> bool {
     !name.is_empty() && name.len() <= NAME_LEN_MAX && name.iter().all(|&b| tchar(b))
 }
 
 /// `HeaderValue::from_bytes` takes `value`.
-fn field_value(value: &[u8]) -> bool {
+pub(crate) fn field_value(value: &[u8]) -> bool {
     value.iter().all(|&b| (b >= 32 && b != 127) || b == b'\t')
 }
 
 /// A request target the fast path takes as written: origin form, and only bytes `http::uri::PathAndQuery`
 /// keeps as they are (no fragment, nothing it would refuse or re-encode).
-fn plain_target(path: &[u8]) -> bool {
+pub(crate) fn plain_target(path: &[u8]) -> bool {
     path.first() == Some(&b'/')
         && path
             .iter()
