@@ -80,7 +80,7 @@ pub(crate) const RESET_PROTOCOL: u32 = 1;
 /// The reset code of a stream the far end refused before acting on it (h2 REFUSED_STREAM's value).
 pub(crate) const RESET_REFUSED: u32 = 7;
 /// The reset code of a stream the far end cancelled (h2 CANCEL's value).
-const RESET_CANCEL: u32 = 8;
+pub(crate) const RESET_CANCEL: u32 = 8;
 /// The reset code of an exchange that outran `limits.upstream_request_timeout_secs` (outside every wire's space).
 pub(crate) const RESET_TIMEOUT: u32 = 0xFFFF_0002;
 
@@ -345,29 +345,29 @@ pub(crate) struct Served {
 pub(crate) struct Wire {
     /// The engine knows the stream (its STREAM_HEAD or STREAM_OPENED is written): a record may name it
     /// (rule L2). Until then its bytes are the connection's and an end waits in `serializer`.
-    told: bool,
+    pub(crate) told: bool,
     /// A message for this stream was handed to hyper (bytes may be labelled with it from now on).
-    handed: bool,
+    pub(crate) handed: bool,
     /// The engine's END (or REFUSE) piece arrived: a successful end may be stated.
-    engine_ended: bool,
+    pub(crate) engine_ended: bool,
     /// The message is a refusal the engine asked for: its text is not a body the engine gave (rule L6).
-    refusal: bool,
+    pub(crate) refusal: bool,
     /// Bytes of the BODY pieces the engine emitted on the stream.
-    body_given: u64,
+    pub(crate) body_given: u64,
     /// PAYLOAD bytes of the stream that left the plugin.
-    payload_out: u64,
+    pub(crate) payload_out: u64,
     /// The serializer ended the message before the engine's END piece: the end mark waits for it.
-    serializer: Option<Ended>,
+    pub(crate) serializer: Option<Ended>,
     /// The stream's WIRE_END is written (or queued in `State::ends`).
-    ended: bool,
+    pub(crate) ended: bool,
     /// The serializer stated an end for the message (it is in the label queue, or already out): a body
     /// hyper drops from here on finished, it was not cut.
-    finished: bool,
+    pub(crate) finished: bool,
 }
 
 impl Wire {
     /// The end mark of a stream the serializer finished as `how`, by rules L5 and L6.
-    fn verdict(&self, how: Ended) -> (u32, u32) {
+    pub(crate) fn verdict(&self, how: Ended) -> (u32, u32) {
         let ok = match how {
             Ended::Failed(code) => return (END_FAILED, code),
             Ended::Shutdown => END_SHUTDOWN,
@@ -540,6 +540,17 @@ impl State {
     /// The conn has carried a request (an accepted conn's protocol is then chosen).
     pub(crate) fn carried(&self) -> bool {
         self.highest > 0
+    }
+
+    /// The highest stream number this session has given (0: none yet).
+    pub(crate) fn highest(&self) -> u64 {
+        self.highest
+    }
+
+    /// The fast path gave stream numbers up to `highest` (SR6): hyper's next request continues after them.
+    pub(crate) fn resume(&mut self, highest: u64) {
+        self.highest = self.highest.max(highest);
+        self.next = self.next.max(self.highest + 1);
     }
 
     /// The idle notice: the tables give back the storage they grew to (each is empty: [`State::quiet`]), and

@@ -29,6 +29,10 @@ bytes = { workspace = true }
 # preface); the dial is hyper's client conn. Neither takes the `tokio` runtime: the executor, the timer and
 # the byte pipes are the SDK's `MemIo`.
 hyper = { workspace = true }
+# The HTTP/1.1 fast path (SR6, `h1.rs`): hyper's own request parser and its `date:` rendering, the same
+# crates (and versions) hyper frames with, so the fast path reads and writes what hyper does.
+httparse = { workspace = true }
+httpdate = { workspace = true }
 http = { workspace = true }
 http-body = { workspace = true }
 serde = { workspace = true }

@@ -98,9 +98,7 @@ fn records(answer: &[u8]) -> Vec<(u16, Vec<u8>)> {
             {
                 let from = i + needle.len();
                 let to = (from + 29).min(body.len());
-                for b in &mut body[from..to] {
-                    *b = b'X';
-                }
+                body[from..to].fill(b'X');
                 at = to;
             }
             (rec.tag, body)
@@ -138,12 +136,11 @@ fn golden(name: &str, alpn: &str, tls: bool, script: &[(u64, Call)]) {
     let mut b = Reply::new();
     let hyper = ServerSession::begin(alpn, tls, 1, &mut a);
     let fast = ServerSession::begin(alpn, tls, 1, &mut b);
-    let (Ok(hyper), Ok(fast)) = (hyper, fast) else {
+    let (Ok(hyper), Ok(mut fast)) = (hyper, fast) else {
         panic!("{name}: a session did not begin");
     };
     assert_eq!(answered(Ok(()), &b), answered(Ok(()), &a), "{name}: begin");
     let mut hyper = hyper.hyper_only();
-    let mut fast = fast;
     for (i, (now, c)) in script.iter().enumerate() {
         let want = call(&mut hyper, *now, c);
         let got = call(&mut fast, *now, c);
