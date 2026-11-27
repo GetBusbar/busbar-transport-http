@@ -1101,6 +1101,8 @@ impl Hub {
     }
 
     pub(crate) fn lock(&self) -> MutexGuard<'_, State> {
+        #[cfg(test)]
+        cost::locked();
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -1646,6 +1648,66 @@ pub(crate) fn finish(
         }
     }
     Ok(())
+}
+
+/// TEST-ONLY COST COUNTERS (SR6): what one request makes the session do, counted on the calling thread. A
+/// hub lock take, a task spawned on the conn's executor, and a walk of a message head (its bytes or its
+/// records) in each direction: `inbound` is the request an accepted conn reads (or the response a dial
+/// reads), `outbound` the head the engine gave that leaves as bytes.
+#[cfg(test)]
+pub(crate) mod cost {
+    use std::cell::Cell;
+
+    thread_local! {
+        static LOCKS: Cell<u64> = const { Cell::new(0) };
+        static SPAWNS: Cell<u64> = const { Cell::new(0) };
+        static INBOUND: Cell<u64> = const { Cell::new(0) };
+        static OUTBOUND: Cell<u64> = const { Cell::new(0) };
+    }
+
+    fn add(c: &'static std::thread::LocalKey<Cell<u64>>, n: u64) {
+        c.with(|c| c.set(c.get() + n));
+    }
+
+    /// The hub's lock was taken.
+    pub(crate) fn locked() {
+        add(&LOCKS, 1);
+    }
+
+    /// A task was spawned on the conn's executor.
+    pub(crate) fn spawned() {
+        add(&SPAWNS, 1);
+    }
+
+    /// `n` walks of an inbound head.
+    pub(crate) fn walked_in(n: u64) {
+        add(&INBOUND, n);
+    }
+
+    /// `n` walks of an outbound head.
+    pub(crate) fn walked_out(n: u64) {
+        add(&OUTBOUND, n);
+    }
+
+    /// What was counted since the last call, on this thread.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(crate) struct Cost {
+        pub(crate) hub_locks: u64,
+        pub(crate) spawned_tasks: u64,
+        pub(crate) inbound_head_walks: u64,
+        pub(crate) outbound_head_walks: u64,
+    }
+
+    /// Reads and clears the counters.
+    pub(crate) fn take() -> Cost {
+        let read = |c: &'static std::thread::LocalKey<Cell<u64>>| c.with(|c| c.replace(0));
+        Cost {
+            hub_locks: read(&LOCKS),
+            spawned_tasks: read(&SPAWNS),
+            inbound_head_walks: read(&INBOUND),
+            outbound_head_walks: read(&OUTBOUND),
+        }
+    }
 }
 
 /// Row 18 (interface move): the one TAKEN of an `ingest` or `timer` answer, the bytes of the call's input

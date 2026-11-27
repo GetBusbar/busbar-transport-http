@@ -217,6 +217,9 @@ impl Open for Http {
 busbar_plugin_abi::plugin!(Transport, Http, former_names: "http");
 
 #[cfg(test)]
+#[path = "tests/fast_path_tests.rs"]
+mod fast_path_tests;
+#[cfg(test)]
 #[path = "tests/output_model_tests.rs"]
 mod output_model_tests;
 #[cfg(test)]

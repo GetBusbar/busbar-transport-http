@@ -86,6 +86,9 @@ pub struct ServerSession {
     /// The idle notice let go of hyper's connection, or a plain conn's `begin` made none: it is made by the
     /// next `ingest` or `timer`.
     retired: Option<Retired>,
+    /// Test knob: every request goes to hyper (the golden every other path is compared with).
+    #[cfg(test)]
+    force_hyper: bool,
 }
 
 /// Finds the first head's empty line without retaining or reparsing its bytes. Hyper owns admission.
@@ -181,6 +184,8 @@ fn serve(mio: &mut MemIo, hub: &Arc<Hub>, tls: bool, multiplex: bool, http1_only
     let mut pipe = mio.io();
     let sink = Arc::new(Sink { hub: hub.clone() });
     let task_hub = hub.clone();
+    #[cfg(test)]
+    crate::hub::cost::spawned();
     mio.spawn(async move {
         let accept = Accept {
             hub: task_hub.clone(),
@@ -446,6 +451,9 @@ impl hyper::service::Service<Request<Incoming>> for Accept {
             upgrade,
             head_method: parts.method == Method::HEAD,
         };
+        // Two walks of the head: hyper parsed its bytes into parts, and the parts are written as records.
+        #[cfg(test)]
+        crate::hub::cost::walked_in(2);
         let parts = Box::new(parts);
         let wire_stream = body.wire_stream();
         let id = {
@@ -476,6 +484,8 @@ impl hyper::service::Service<Request<Incoming>> for Accept {
         if !end {
             let live = self.hub.live(id);
             let credit = self.multiplex && wire_stream.is_some();
+            #[cfg(test)]
+            crate::hub::cost::spawned();
             hyper::rt::Executor::execute(&self.hub.exec, async move {
                 if let Some((body, owed)) = pump(&live.hub, live.id, body, credit).await {
                     drain_credit(&live.hub, live.id, body, owed).await;
@@ -643,7 +653,16 @@ impl ServerSession {
             raw_overflow: false,
             tail: None,
             retired,
+            #[cfg(test)]
+            force_hyper: false,
         })
+    }
+
+    /// Test knob: this session serves every request with hyper, as every session did before the fast path.
+    #[cfg(test)]
+    pub(crate) fn hyper_only(mut self) -> Self {
+        self.force_hyper = true;
+        self
     }
 
     /// The idle notice (E_IDLE): an HTTP/1.1 conn between messages lets go of hyper's connection (the
@@ -904,6 +923,9 @@ impl ServerSession {
         let mut st = self.hub.lock();
         st.known(stream)?;
         let head = wire::read_response_head(bytes)?;
+        // Two walks of the head: its records read into a map, and the map encoded by hyper.
+        #[cfg(test)]
+        crate::hub::cost::walked_out(2);
         if head.status == 101 {
             // The kept bytes start at the first request's head: a later request's 101 would hand the
             // next owner that request itself as LEFTOVER.
@@ -1005,7 +1027,10 @@ mod abandonment_tests {
     #[test]
     fn dropping_accepted_session_releases_held_204_hub() {
         let mut out = Reply::new();
-        let mut session = ServerSession::begin("", false, 1, &mut out).expect("begin");
+        // The held head lives in hyper's path: the fast path keeps no response object.
+        let mut session = ServerSession::begin("", false, 1, &mut out)
+            .expect("begin")
+            .hyper_only();
         session
             .ingest(2, b"GET / HTTP/1.1\r\nhost: example.test\r\n\r\n", &mut out)
             .expect("request");

@@ -206,6 +206,9 @@ async fn run(
         .into_parts();
     let end = body.is_end_stream();
     let head = wire::response_head(&parts).map_err(|_| unsent)?;
+    // Two walks of the head: hyper parsed its bytes into parts, and the parts are written as records.
+    #[cfg(test)]
+    crate::hub::cost::walked_in(2);
     // An HTTP/1.1 answer that says `connection: close` is the far end taking no further request.
     let closing = keep.sender.is_some()
         && parts
@@ -306,6 +309,8 @@ impl ClientSession {
         if h2 {
             // hyper labels an HTTP/2 request by its wire stream, which is not the number the engine knows.
             hub.translates();
+            #[cfg(test)]
+            crate::hub::cost::spawned();
             mio.spawn(async move {
                 let mut b = http2::Builder::new(exec);
                 // `adaptive_window(false)` first: `adaptive_window(true)` after the sizes would reset both.
@@ -323,6 +328,8 @@ impl ClientSession {
                 handshaken(&task_hub, None);
             });
         } else {
+            #[cfg(test)]
+            crate::hub::cost::spawned();
             mio.spawn(async move {
                 let mut b = http1::Builder::new();
                 b.labels(sink);
@@ -501,6 +508,9 @@ impl ClientSession {
             }
         }
         let mut head = wire::read_request_head(bytes, self.h2)?;
+        // Two walks of the head: its records read into a map, and the map encoded by hyper.
+        #[cfg(test)]
+        crate::hub::cost::walked_out(2);
         if head.body_len.is_some_and(|n| n > self.settings.body_max) {
             return Err(Fail::failed_because(
                 F_LIMIT,
@@ -571,6 +581,8 @@ impl ClientSession {
         if self.h2 {
             *req.version_mut() = http::Version::HTTP_2;
         }
+        #[cfg(test)]
+        crate::hub::cost::spawned();
         self.mio.spawn(exchange(
             self.hub.live(id),
             req,
