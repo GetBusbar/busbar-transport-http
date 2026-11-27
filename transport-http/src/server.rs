@@ -89,6 +89,11 @@ pub struct ServerSession {
     retired: Option<Retired>,
     /// The HTTP/1.1 keep-alive fast path (SR6): it serves the conn while no hyper connection is up.
     fast: Fast,
+    /// hyper's connection may have grown its read size (a read that filled it: an input of `FIRST_READ`
+    /// bytes or more, or bytes that waited while a stream was open). Such a connection is let go only by
+    /// the idle notice, as on hyper's path: one made again reads `FIRST_READ` first, and would split the
+    /// next big request where the grown one does not.
+    hyper_grows: bool,
     /// Test knob: every request goes to hyper (the golden every other path is compared with).
     #[cfg(test)]
     force_hyper: bool,
@@ -667,6 +672,7 @@ impl ServerSession {
             tail: None,
             retired,
             fast,
+            hyper_grows: false,
             #[cfg(test)]
             force_hyper: false,
         })
@@ -762,6 +768,7 @@ impl ServerSession {
     /// for the next head since the time hyper began to. hyper states that deadline from its timer's now at
     /// its first poll, so that poll is run at that time: the notice moves no deadline.
     fn again(&mut self, retired: Retired) {
+        self.hyper_grows = false;
         serve(
             &mut self.mio,
             &self.hub,
@@ -802,7 +809,7 @@ impl ServerSession {
             // hyper serves the conn. Between messages, a request the fast path takes whole lets hyper's
             // connection go first, on the idle notice's conditions, and is served without it.
             if let Some(req) = h1::parse_request(bytes) {
-                if self.retire() {
+                if !self.hyper_grows && self.retire() {
                     self.read_tail(bytes);
                     return self.fast_take(now, bytes, &req, out);
                 }
@@ -930,6 +937,9 @@ impl ServerSession {
         }
         if tail {
             self.read_tail(bytes);
+        }
+        if fed || bytes.len() >= h1::FIRST_READ || !self.hub.lock().quiet() {
+            self.hyper_grows = true;
         }
         if !fed {
             self.mio.feed(bytes);
