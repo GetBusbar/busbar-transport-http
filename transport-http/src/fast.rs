@@ -676,10 +676,8 @@ impl Fast {
                     BodyLen::Unknown
                 };
                 let src = if held { &self.held[..] } else { head };
-                grow_wiped(
-                    &mut self.buf,
-                    (src.len() + HEAD_ROOM).saturating_sub(self.buf.len()),
-                );
+                let more = (src.len() + HEAD_ROOM).saturating_sub(self.buf.len());
+                grow_wiped(&mut self.buf, more);
                 let (spans, seen) = self.lines.split();
                 Some((
                     h1::encode_head(
@@ -700,7 +698,8 @@ impl Fast {
                     BodyLen::Known(text.len() as u64)
                 };
                 body = (!text.is_empty()).then_some(text);
-                grow_wiped(&mut self.buf, HEAD_ROOM.saturating_sub(self.buf.len()));
+                let more = HEAD_ROOM.saturating_sub(self.buf.len());
+                grow_wiped(&mut self.buf, more);
                 let (_, seen) = self.lines.split();
                 Some((
                     h1::encode_head(
