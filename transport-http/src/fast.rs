@@ -37,6 +37,10 @@ use crate::wire;
 /// hyper's bound on the next head's arrival (`server::HEADER_READ_TIMEOUT`), in nanoseconds.
 const HEAD_TIMEOUT_NS: u64 = 30_000_000_000;
 
+/// hyper's read buffer bound (`DEFAULT_MAX_BUFFER_SIZE`): the most bytes the fast path holds while a stream
+/// is open. hyper's connection never reads more than this of a head it is waiting for.
+pub(crate) const HOLD_MAX: usize = 8192 + 4096 * 100;
+
 fn invalid(text: &'static str) -> Fail {
     Fail::refused_because(refused::R_INVALID, text)
 }
@@ -93,6 +97,8 @@ pub(crate) struct Fast {
     ends: Vec<WireEnd>,
     /// Bytes that arrived while a stream was open: read once it is over. Wiped when read.
     pending: Vec<u8>,
+    /// The waiting bytes went past [`HOLD_MAX`]: they (and every byte after them) are in the conn's byte pipe.
+    piped: bool,
     /// The far end shut its side.
     pub(crate) eof: bool,
     /// Nothing reads or writes this conn again: the next answer that may say CLOSE says it.
@@ -186,6 +192,7 @@ impl Fast {
             told_later: None,
             ends: Vec::new(),
             pending: Vec::new(),
+            piped: false,
             eof: false,
             over: false,
             since: None,
@@ -207,14 +214,50 @@ impl Fast {
         self.pending.len()
     }
 
-    /// Bytes wait to be read.
+    /// Bytes wait to be read (held here, or kept in the conn's byte pipe past hyper's bound).
     pub(crate) fn has_pending(&self) -> bool {
-        !self.pending.is_empty()
+        !self.pending.is_empty() || self.piped
     }
 
-    /// Holds `bytes` (read later, [`Fast::take_pending`]).
-    pub(crate) fn hold(&mut self, bytes: &[u8]) {
-        self.pending.extend_from_slice(bytes);
+    /// Holds `bytes` (read later, [`Fast::take_pending`]). Past hyper's read bound ([`HOLD_MAX`]) nothing
+    /// more is held here: what was held and everything after it goes to the conn's byte pipe, in order,
+    /// where hyper's connection (made once the stream is over) reads it, as it would have on hyper's path.
+    pub(crate) fn hold(&mut self, mio: &mut MemIo, bytes: &[u8]) {
+        if !self.piped && self.pending.len().saturating_add(bytes.len()) <= HOLD_MAX {
+            self.pending.extend_from_slice(bytes);
+            return;
+        }
+        if !self.piped {
+            self.piped = true;
+            if !self.pending.is_empty() {
+                mio.feed(&self.pending);
+            }
+            self.pending.zeroize();
+            self.pending = Vec::new();
+        }
+        // An empty feed is the end of the conn: only bytes are fed here.
+        if !bytes.is_empty() {
+            mio.feed(bytes);
+        }
+    }
+
+    /// The far end shut its side while bytes wait: once they are in the pipe, the end follows them there.
+    pub(crate) fn hold_eof(&mut self, mio: &mut MemIo) {
+        if self.piped && !self.eof {
+            mio.feed(&[]);
+        }
+        self.eof = true;
+    }
+
+    /// The waiting bytes are in the conn's byte pipe (and the end, if it came): `true` once, for the
+    /// hand-over to hyper.
+    pub(crate) fn take_piped(&mut self) -> bool {
+        std::mem::take(&mut self.piped)
+    }
+
+    /// The hand-over could not happen in this answer: the bytes stay in the pipe.
+    pub(crate) fn keep_piped(&mut self) {
+        self.piped = true;
     }
 
     /// The held bytes, for the caller to read; give them back with [`Fast::wipe_pending`].
@@ -252,7 +295,7 @@ impl Fast {
             .stream
             .as_ref()
             .is_none_or(|s| matches!(s.phase, Phase::Done));
-        if !self.over && self.armed && between && self.pending.is_empty() {
+        if !self.over && self.armed && between && !self.has_pending() {
             if let Some(since) = self.since {
                 if now >= since.saturating_add(HEAD_TIMEOUT_NS) {
                     self.over = true;
@@ -265,7 +308,7 @@ impl Fast {
     /// The idle notice. A conn between messages holds no timer (hyper's connection is let go) and gives back
     /// the storage its tables grew to.
     pub(crate) fn idle(&mut self) {
-        if self.stream.is_some() || !self.pending.is_empty() || self.over {
+        if self.stream.is_some() || self.has_pending() || self.over {
             return;
         }
         self.armed = false;
@@ -573,7 +616,7 @@ impl Fast {
         };
         s.phase = Phase::Done;
         s.queue = false;
-        if s.last || (self.eof && self.pending.is_empty()) {
+        if s.last || (self.eof && !self.has_pending()) {
             self.over = true;
         } else {
             self.since = Some(now);
@@ -820,7 +863,7 @@ impl Fast {
             .stream
             .as_ref()
             .is_none_or(|s| matches!(s.phase, Phase::Done));
-        if self.over || !self.armed || !between || !self.pending.is_empty() {
+        if self.over || !self.armed || !between || self.has_pending() {
             return None;
         }
         self.since.map(|t| t.saturating_add(HEAD_TIMEOUT_NS))
@@ -873,7 +916,7 @@ impl Fast {
         }
         self.settle();
         let waiting = !self.events.as_bytes().is_empty()
-            || (self.stream.is_none() && !self.pending.is_empty() && !self.over);
+            || (self.stream.is_none() && self.has_pending() && !self.over);
         let unfinished = waiting || left.full || ends_left;
         let closed = self.over && !unfinished && left.held == 0;
         match call {
