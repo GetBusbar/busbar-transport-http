@@ -18,7 +18,7 @@
 
 use busbar_plugin_abi::kinds::transport::transport::{CR_DRAIN, CR_REVOKED, SH_END_STREAM};
 use busbar_plugin_abi::memio::records::piece;
-use busbar_plugin_abi::records::{tag as generic, Records, Reply, U64Rec, Writer};
+use busbar_plugin_abi::records::{tag as generic, Fixed, Records, Reply, U64Rec, Writer};
 use busbar_plugin_abi::transport::tag;
 
 use crate::client::ClientSession;
@@ -103,12 +103,15 @@ fn post(path: &str, len: u64) -> Vec<u8> {
 }
 
 /// One call as core makes it.
+#[derive(Clone)]
 enum Call {
     Ingest(Vec<u8>),
     Eof,
     Timer,
     /// `(stream, pieces, arg, blobs)`.
     Emit(u64, u32, u32, Vec<Vec<u8>>),
+    /// The call, answered into a room of this many bytes (an answer the engine funded tight).
+    Tight(usize, Box<Call>),
 }
 
 fn ingest(bytes: &[u8]) -> Call {
@@ -149,24 +152,44 @@ fn records(answer: &[u8]) -> Vec<(u16, Vec<u8>)> {
 
 /// What one call answered: its records, or the failure's code and text.
 fn answered(result: Result<(), busbar_plugin_abi::fail::Fail>, out: &Reply) -> String {
+    answered_bytes(result, out.as_bytes())
+}
+
+fn answered_bytes(result: Result<(), busbar_plugin_abi::fail::Fail>, out: &[u8]) -> String {
     match result {
-        Ok(()) => format!("{:?}", records(out.as_bytes())),
+        Ok(()) => format!("{:?}", records(out)),
         Err(fail) => format!("FAIL {} {fail:?}", fail.code()),
     }
 }
 
 fn call(s: &mut ClientSession, now: u64, c: &Call) -> String {
+    if let Call::Tight(room, c) = c {
+        let mut room = vec![0u8; *room];
+        let mut out = Fixed::new(&mut room);
+        let result = call_into(s, now, c, &mut out);
+        return answered_bytes(result, out.as_bytes());
+    }
     let mut out = Reply::new();
-    let result = match c {
-        Call::Ingest(bytes) => s.ingest(now, bytes, &mut out),
-        Call::Eof => s.ingest(now, &[], &mut out),
-        Call::Timer => s.timer(now, &mut out),
+    let result = call_into(s, now, c, &mut out);
+    answered(result, &out)
+}
+
+fn call_into(
+    s: &mut ClientSession,
+    now: u64,
+    c: &Call,
+    out: &mut impl Writer,
+) -> Result<(), busbar_plugin_abi::fail::Fail> {
+    match c {
+        Call::Ingest(bytes) => s.ingest(now, bytes, out),
+        Call::Eof => s.ingest(now, &[], out),
+        Call::Timer => s.timer(now, out),
         Call::Emit(stream, pieces, arg, blobs) => {
             let lent: Vec<&[u8]> = blobs.iter().map(Vec::as_slice).collect();
-            s.emit(now, *stream, *pieces, (*arg, 0), &lent, &mut out)
+            s.emit(now, *stream, *pieces, (*arg, 0), &lent, out)
         }
-    };
-    answered(result, &out)
+        Call::Tight(_, c) => call_into(s, now, c, out),
+    }
 }
 
 /// Drives `script` (each call at its stated time) on a dial served by hyper alone and on an ordinary one,
@@ -715,20 +738,7 @@ fn golden_resets_refusals_and_closes_in_every_position() {
             ("a head on stream 1", emit(1, HEAD | END, 0, &[&get])),
             ("busy", whole(&get)),
         ] {
-            let mut script: Vec<(u64, Call)> = steps
-                .iter()
-                .map(|(t, c)| {
-                    (
-                        *t,
-                        match c {
-                            Call::Ingest(b) => Call::Ingest(b.clone()),
-                            Call::Eof => Call::Eof,
-                            Call::Timer => Call::Timer,
-                            Call::Emit(s, p, a, b) => Call::Emit(*s, *p, *a, b.clone()),
-                        },
-                    )
-                })
-                .collect();
+            let mut script: Vec<(u64, Call)> = steps.clone();
             script.extend([
                 (10, c),
                 (11, Call::Timer),
@@ -1078,4 +1088,54 @@ fn golden_a_large_answer() {
             (5, Call::Timer),
         ],
     );
+}
+
+fn tight(room: usize, c: Call) -> Call {
+    Call::Tight(room, Box::new(c))
+}
+
+/// A request that arrives while the last request's bytes still wait to leave (the answers it went out in
+/// had no room for them) is opened as hyper opens it, in order after them: never BUSY. Whether the fast
+/// path takes it or hands the conn to hyper, the waiting bytes leave first under their own stream.
+#[test]
+fn golden_a_request_while_the_last_ones_bytes_still_wait() {
+    let get = req("GET", "/w/first");
+    let next_fast = req("GET", "/w/next");
+    let next_hyper = head(&[
+        P::Method("GET"),
+        P::Path("/w/hyper"),
+        P::Authority("peer.test"),
+        P::Line("connection", "keep-alive"),
+    ]);
+    for room in [40usize, 48, 56, 64, 80] {
+        for (which, next) in [("fast", &next_fast), ("hyper", &next_hyper)] {
+            golden(
+                &format!("room {room}, next {which}"),
+                &[
+                    (2, tight(room, whole(&get))),
+                    (3, tight(room, ingest(OK))),
+                    (4, whole(next)),
+                    (5, Call::Timer),
+                    (6, ingest(OK)),
+                    (7, Call::Timer),
+                ],
+            );
+            golden(
+                &format!("room {room}, a post, next {which}"),
+                &[
+                    (
+                        2,
+                        tight(
+                            room,
+                            emit(0, HEAD | BODY | END, 0, &[&post("/p", 5), b"hello"]),
+                        ),
+                    ),
+                    (3, tight(room, ingest(CHUNKED))),
+                    (4, whole(next)),
+                    (5, ingest(TRAILED)),
+                    (6, Call::Timer),
+                ],
+            );
+        }
+    }
 }
