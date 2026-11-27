@@ -36,6 +36,7 @@
 #![deny(missing_docs)]
 
 mod client;
+mod dial;
 mod fast;
 mod h1;
 mod hub;

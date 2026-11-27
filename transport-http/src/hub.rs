@@ -111,6 +111,9 @@ pub(crate) enum Event {
     Reset { stream: u64, code: u32, flags: u32 },
     /// STREAM_WRITABLE.
     Writable(u64),
+    /// Records the dial's fast path owed the engine when hyper's connection took the conn (SR6): written
+    /// as they are, first.
+    Raw(Reply),
 }
 
 impl Event {
@@ -123,6 +126,7 @@ impl Event {
             | Event::Trailers { stream, .. }
             | Event::Reset { stream, .. } => *stream,
             Event::End(stream) | Event::Writable(stream) => *stream,
+            Event::Raw(_) => 0,
         }
     }
 
@@ -197,6 +201,7 @@ impl Event {
             Event::Writable(stream) => {
                 w.put_pod(tag::STREAM_WRITABLE, &StreamFlow { stream: *stream })
             }
+            Event::Raw(records) => w.put_records(records),
         }
     }
 }
@@ -551,6 +556,25 @@ impl State {
     pub(crate) fn resume(&mut self, highest: u64) {
         self.highest = self.highest.max(highest);
         self.next = self.next.max(self.highest + 1);
+    }
+
+    /// hyper's dial connection takes the conn from the fast path (SR6): it numbers after the fast path's
+    /// streams, knows what the far end said of new streams, and tells what the fast path still owed first.
+    pub(crate) fn adopt_dial(
+        &mut self,
+        highest: u64,
+        no_new: bool,
+        no_new_told: bool,
+        events: Reply,
+        ends: Vec<WireEnd>,
+    ) {
+        self.resume(highest);
+        self.no_new |= no_new;
+        self.no_new_told |= no_new_told;
+        if !events.as_bytes().is_empty() {
+            self.events.push_front(Event::Raw(events));
+        }
+        self.ends.extend(ends);
     }
 
     /// The idle notice: the tables give back the storage they grew to (each is empty: [`State::quiet`]), and

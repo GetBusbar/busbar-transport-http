@@ -171,7 +171,13 @@ impl Shape for Leaving<'_> {
 }
 
 /// Writes `bytes` for `stream` under one label, stated first (every byte in the pipe is under a label).
-fn put(io: &mut MemStream, labels: &MemLabels, stream: u64, payload: bool, bytes: &[u8]) {
+pub(crate) fn put(
+    io: &mut MemStream,
+    labels: &MemLabels,
+    stream: u64,
+    payload: bool,
+    bytes: &[u8],
+) {
     if bytes.is_empty() {
         return;
     }
@@ -183,7 +189,7 @@ fn put(io: &mut MemStream, labels: &MemLabels, stream: u64, payload: bool, bytes
 
 /// Room for `more` bytes past `v`'s length. A block that must grow is copied into a new one and wiped
 /// before it is freed (hyper's wiping reserve): no freed block keeps a byte of what it held.
-fn grow_wiped(v: &mut Vec<u8>, more: usize) {
+pub(crate) fn grow_wiped(v: &mut Vec<u8>, more: usize) {
     if v.capacity() - v.len() >= more {
         return;
     }
@@ -194,7 +200,7 @@ fn grow_wiped(v: &mut Vec<u8>, more: usize) {
 }
 
 /// Wipes `v` and gives its block back.
-fn wipe_free(v: &mut Vec<u8>) {
+pub(crate) fn wipe_free(v: &mut Vec<u8>) {
     v.zeroize();
     *v = Vec::new();
 }
