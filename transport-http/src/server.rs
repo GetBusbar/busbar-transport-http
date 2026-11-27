@@ -808,7 +808,7 @@ impl ServerSession {
                 }
             }
         }
-        self.hyper_ingest(now, bytes, false, true, out)
+        self.hyper_ingest(now, bytes, false, true, false, out)
     }
 
     /// The last four bytes read, after `bytes`.
@@ -821,22 +821,22 @@ impl ServerSession {
     /// The fast path's `ingest`: one message at a time ([`crate::fast`]).
     fn fast_ingest(&mut self, now: u64, bytes: &[u8], out: &mut impl Writer) -> Result<(), Fail> {
         self.read_tail(bytes);
-        let f = &mut self.fast;
-        if f.over {
-            return f.finish(&mut self.mio, out, now, Call::Ingest);
+        if self.fast.over {
+            return self.fast.finish(&mut self.mio, out, now, Call::Ingest);
         }
-        if f.is_open() || f.has_pending() {
+        if self.fast.is_open() || self.fast.has_pending() {
             // Read once the open stream is over (the pipelining refusal).
             if bytes.is_empty() {
-                f.eof = true;
+                self.fast.hold_eof(&mut self.mio);
             } else {
-                f.hold(bytes);
+                self.fast.hold(&mut self.mio, bytes);
             }
-            if f.is_open() {
-                return f.finish(&mut self.mio, out, now, Call::Ingest);
+            if self.fast.is_open() {
+                return self.fast.finish(&mut self.mio, out, now, Call::Ingest);
             }
             return self.fast_next(now, out);
         }
+        let f = &mut self.fast;
         if bytes.is_empty() {
             // The far end shut between messages: hyper reads the end, and the conn is over.
             f.eof = true;
@@ -845,7 +845,7 @@ impl ServerSession {
         }
         match h1::parse_request(bytes) {
             Some(req) => self.fast_take(now, bytes, &req, out),
-            None => self.fall_back(now, bytes, false, out),
+            None => self.fall_back(now, bytes, false, false, out),
         }
     }
 
@@ -866,29 +866,41 @@ impl ServerSession {
 
     /// Reads what arrived while the last stream was open: a request the fast path takes, or hyper's.
     fn fast_next(&mut self, now: u64, out: &mut impl Writer) -> Result<(), Fail> {
-        let read = self.fast.take_pending();
         let eof = self.fast.eof;
+        if self.fast.take_piped() {
+            // Past hyper's read bound: the bytes (and the end, if it came) are in the pipe, for hyper.
+            return self.fall_back(now, &[], eof, true, out);
+        }
+        let read = self.fast.take_pending();
         let answer = match h1::parse_request(&read) {
             Some(req) => self.fast_take(now, &read, &req, out),
-            None => self.fall_back(now, &read, eof, out),
+            None => self.fall_back(now, &read, eof, false, out),
         };
         self.fast.wipe_pending(read);
         answer
     }
 
     /// The conn goes to hyper, made as the idle notice's next byte makes it: numbered after the fast
-    /// path's streams, and waiting for its next head since the fast path began to.
+    /// path's streams, and waiting for its next head since the fast path began to. `fed`: the bytes (and
+    /// the end, if it came) are in the conn's byte pipe already ([`Fast::hold`] past hyper's bound).
     fn fall_back(
         &mut self,
         now: u64,
         bytes: &[u8],
         eof: bool,
+        fed: bool,
         out: &mut impl Writer,
     ) -> Result<(), Fail> {
         if !self.fast.drained(&mut self.mio, out)? {
             // What the fast path owes has no room in this answer: the bytes are read once it has left.
-            self.fast.hold(bytes);
-            self.fast.eof |= eof;
+            if fed {
+                self.fast.keep_piped();
+            } else {
+                self.fast.hold(&mut self.mio, bytes);
+                if eof {
+                    self.fast.hold_eof(&mut self.mio);
+                }
+            }
             return self.fast.finish(&mut self.mio, out, now, Call::Ingest);
         }
         let highest = self.fast.highest;
@@ -899,16 +911,18 @@ impl ServerSession {
         self.hub.lock().resume(highest);
         self.fast.hand_over();
         // The bytes were counted into the tail as they arrived.
-        self.hyper_ingest(now, bytes, eof, false, out)
+        self.hyper_ingest(now, bytes, eof, false, fed, out)
     }
 
-    /// hyper's `ingest`: `eof` follows `bytes`; `tail`: they are counted into the last bytes read here.
+    /// hyper's `ingest`: `eof` follows `bytes`; `tail`: they are counted into the last bytes read here;
+    /// `fed`: they are in the conn's byte pipe already.
     fn hyper_ingest(
         &mut self,
         now: u64,
         bytes: &[u8],
         eof: bool,
         tail: bool,
+        fed: bool,
         out: &mut impl Writer,
     ) -> Result<(), Fail> {
         if let Some(retired) = self.retired.take() {
@@ -917,9 +931,11 @@ impl ServerSession {
         if tail {
             self.read_tail(bytes);
         }
-        self.mio.feed(bytes);
-        if eof && !bytes.is_empty() {
-            self.mio.feed(&[]);
+        if !fed {
+            self.mio.feed(bytes);
+            if eof && !bytes.is_empty() {
+                self.mio.feed(&[]);
+            }
         }
         let answer = finish(&mut self.mio, &self.hub, out, now, Call::Ingest);
         if self.raw.is_some() || self.raw_overflow {
