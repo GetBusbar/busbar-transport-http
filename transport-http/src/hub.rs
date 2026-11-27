@@ -567,8 +567,17 @@ impl State {
         no_new_told: bool,
         events: Reply,
         ends: Vec<WireEnd>,
+        wires: Vec<(u64, Wire)>,
     ) {
         self.resume(highest);
+        // A request whose bytes are still in the pipe: its stream is known here until its end mark leaves
+        // (nothing else speaks for it, so it settles then).
+        for (id, wire) in wires {
+            self.open_at(id, None, None, 0);
+            if let Some(s) = self.streams.get_mut(&id) {
+                s.wire = wire;
+            }
+        }
         self.no_new |= no_new;
         self.no_new_told |= no_new_told;
         if !events.as_bytes().is_empty() {
