@@ -781,3 +781,1459 @@ fn golden_a_body_over_the_high_water_mark() {
         ],
     );
 }
+
+// ---------------------------------------------------------------------------------------------------------
+// CONFORMANCE ADDITIONS (SR6 conformance partner): the framing cases of RFC 9112 the goldens above do not
+// reach, each driven on hyper and on the fast path with byte equality required.
+// ---------------------------------------------------------------------------------------------------------
+
+const HEAD_REQ: &[u8] = b"HEAD /x HTTP/1.1\r\nhost: peer.test\r\n\r\n";
+const TRAILERS_REQ: &[u8] = b"GET /t HTTP/1.1\r\nhost: t\r\nte: trailers\r\n\r\n";
+
+/// What follows a scenario: the conn's next requests, served (when the conn lives) or refused alike.
+fn then_next() -> Vec<(u64, Call)> {
+    vec![
+        (20, ingest(GET)),
+        (
+            21,
+            emit(2, HEAD | BODY | END, 0, &[&status(200, &[]), b"z"]),
+        ),
+        (22, Call::Timer),
+        (23, Call::Idle),
+        (24, ingest(GET)),
+        (25, emit(3, HEAD | END, 0, &[&status(200, &[])])),
+        (26, Call::Timer),
+    ]
+}
+
+/// One answer given in every shape the engine gives one: whole in one call, by piece, the head with the end
+/// (alone, or held until END), the head and then the body with the end.
+fn every_shape(name: &str, request: &[u8], head: &[u8], body: &[u8]) {
+    let shapes: Vec<(&str, Vec<(u64, Call)>)> = vec![
+        (
+            "whole",
+            vec![
+                (2, ingest(request)),
+                (3, emit(1, HEAD | BODY | END, 0, &[head, body])),
+            ],
+        ),
+        (
+            "by piece",
+            vec![
+                (2, ingest(request)),
+                (3, emit(1, HEAD, 0, &[head])),
+                (4, emit(1, BODY, 0, &[body])),
+                (5, emit(1, END, 0, &[])),
+            ],
+        ),
+        (
+            "head and end",
+            vec![(2, ingest(request)), (3, emit(1, HEAD | END, 0, &[head]))],
+        ),
+        (
+            "head, then end",
+            vec![
+                (2, ingest(request)),
+                (3, emit(1, HEAD, 0, &[head])),
+                (4, emit(1, END, 0, &[])),
+            ],
+        ),
+        (
+            "head, then body and end",
+            vec![
+                (2, ingest(request)),
+                (3, emit(1, HEAD, 0, &[head])),
+                (4, emit(1, BODY | END, 0, &[body])),
+            ],
+        ),
+        (
+            "head and body, then end",
+            vec![
+                (2, ingest(request)),
+                (3, emit(1, HEAD | BODY, 0, &[head, body])),
+                (4, emit(1, END, 0, &[])),
+            ],
+        ),
+    ];
+    for (shape, mut script) in shapes {
+        script.extend(then_next());
+        golden(&format!("{name} ({shape})"), "", false, &script);
+    }
+}
+
+/// Engine heads whose framing is the point: statuses, bodiless ones, `connection`, `transfer-encoding`,
+/// `content-length`, `trailer`, `date`, line order and bytes.
+fn framing_heads() -> Vec<(&'static str, Vec<u8>)> {
+    let mut many: Vec<(String, String)> = Vec::new();
+    for i in 0..40 {
+        many.push((format!("x-n{}", (i * 7) % 40), format!("v{i}")));
+        if i % 3 == 0 {
+            many.push((format!("X-N{}", (i * 7 + 14) % 40), format!("w{i}")));
+        }
+    }
+    let many_lines: Vec<(&str, &str)> =
+        many.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
+    vec![
+        ("205", status(205, &[("content-length", "2")])),
+        ("205 plain", status(205, &[])),
+        ("299 no reason", status(299, &[])),
+        ("418", status(418, &[("x-a", "1")])),
+        ("226", status(226, &[("content-length", "2")])),
+        ("200 empty lines", status(200, &[])),
+        ("304 with length", status(304, &[("content-length", "5")])),
+        (
+            "304 with coding",
+            status(304, &[("transfer-encoding", "chunked"), ("etag", "\"a\"")]),
+        ),
+        (
+            "204 with coding and length",
+            status(
+                204,
+                &[("transfer-encoding", "chunked"), ("content-length", "2")],
+            ),
+        ),
+        ("204 with trailer", status(204, &[("trailer", "x-sum")])),
+        ("204 plain", status(204, &[])),
+        ("close", status(200, &[("connection", "close")])),
+        ("Close mixed", status(200, &[("Connection", "Close")])),
+        (
+            "close token list",
+            status(200, &[("connection", "keep-alive, close")]),
+        ),
+        (
+            "close second line",
+            status(
+                200,
+                &[("connection", "keep-alive"), ("connection", "close")],
+            ),
+        ),
+        ("keep-alive", status(200, &[("connection", "keep-alive")])),
+        (
+            "closed is no token",
+            status(200, &[("connection", "closed")]),
+        ),
+        ("upgrade token", status(200, &[("connection", "upgrade")])),
+        (
+            "close with length",
+            status(200, &[("connection", "close"), ("content-length", "2")]),
+        ),
+        (
+            "close with chunked",
+            status(
+                200,
+                &[("connection", "close"), ("transfer-encoding", "chunked")],
+            ),
+        ),
+        ("close on 204", status(204, &[("connection", "close")])),
+        ("close on 500", status(500, &[("connection", "close")])),
+        (
+            "te chunked",
+            status(200, &[("transfer-encoding", "chunked")]),
+        ),
+        (
+            "te Chunked mixed",
+            status(200, &[("Transfer-Encoding", "Chunked")]),
+        ),
+        (
+            "te gzip then chunked",
+            status(200, &[("transfer-encoding", "gzip, chunked")]),
+        ),
+        (
+            "te two lines gzip chunked",
+            status(
+                200,
+                &[
+                    ("transfer-encoding", "gzip"),
+                    ("transfer-encoding", "chunked"),
+                ],
+            ),
+        ),
+        (
+            "te two lines chunked gzip",
+            status(
+                200,
+                &[
+                    ("transfer-encoding", "chunked"),
+                    ("transfer-encoding", "gzip"),
+                ],
+            ),
+        ),
+        (
+            "te identity",
+            status(200, &[("transfer-encoding", "identity")]),
+        ),
+        ("te empty", status(200, &[("transfer-encoding", "")])),
+        (
+            "length after te",
+            status(
+                200,
+                &[("transfer-encoding", "chunked"), ("content-length", "2")],
+            ),
+        ),
+        (
+            "te after length",
+            status(
+                200,
+                &[("content-length", "2"), ("transfer-encoding", "chunked")],
+            ),
+        ),
+        (
+            "te between others",
+            status(
+                200,
+                &[
+                    ("x-a", "1"),
+                    ("transfer-encoding", "gzip"),
+                    ("x-b", "2"),
+                    ("transfer-encoding", "chunked"),
+                ],
+            ),
+        ),
+        ("length 02", status(200, &[("content-length", "02")])),
+        ("length +2", status(200, &[("content-length", "+2")])),
+        ("length space 2", status(200, &[("content-length", " 2")])),
+        ("length 2 space", status(200, &[("content-length", "2 ")])),
+        ("length list", status(200, &[("content-length", "2, 2")])),
+        ("length empty", status(200, &[("content-length", "")])),
+        (
+            "length u64 max",
+            status(200, &[("content-length", "18446744073709551615")]),
+        ),
+        (
+            "length past u64",
+            status(200, &[("content-length", "18446744073709551616")]),
+        ),
+        ("length 0", status(200, &[("content-length", "0")])),
+        ("length 1", status(200, &[("content-length", "1")])),
+        ("length 5", status(200, &[("content-length", "5")])),
+        (
+            "length Mixed",
+            status(200, &[("Content-Length", "5"), ("x-a", "1")]),
+        ),
+        (
+            "equal lengths",
+            status(
+                200,
+                &[
+                    ("content-length", "5"),
+                    ("x-a", "1"),
+                    ("content-length", "5"),
+                ],
+            ),
+        ),
+        (
+            "differing lengths apart",
+            status(
+                200,
+                &[
+                    ("content-length", "5"),
+                    ("x-a", "1"),
+                    ("content-length", "6"),
+                ],
+            ),
+        ),
+        (
+            "length 0 and 5",
+            status(200, &[("content-length", "0"), ("content-length", "5")]),
+        ),
+        (
+            "trailer with length",
+            status(200, &[("trailer", "x-sum"), ("content-length", "5")]),
+        ),
+        ("trailer alone", status(200, &[("trailer", "x-sum")])),
+        (
+            "trailer two lines",
+            status(
+                200,
+                &[
+                    ("trailer", "x-sum"),
+                    ("x-a", "1"),
+                    ("Trailer", "X-Other, bad name"),
+                ],
+            ),
+        ),
+        ("trailer empty", status(200, &[("trailer", "")])),
+        (
+            "trailer forbidden names",
+            status(200, &[("trailer", "content-length, x-sum, set-cookie, te")]),
+        ),
+        (
+            "trailer with coding",
+            status(
+                200,
+                &[("transfer-encoding", "chunked"), ("trailer", "x-sum")],
+            ),
+        ),
+        (
+            "date given",
+            status(200, &[("date", "Mon, 01 Jan 2024 00:00:00 GMT")]),
+        ),
+        ("Date mixed", status(200, &[("Date", "x")])),
+        ("date empty", status(200, &[("date", "")])),
+        (
+            "date twice",
+            status(200, &[("date", "a"), ("x-a", "1"), ("date", "b")]),
+        ),
+        (
+            "names and bytes",
+            status(
+                200,
+                &[
+                    ("x.y", "1"),
+                    ("x_y", "2"),
+                    ("X!#$%&'*+-.^_`|~", "3"),
+                    ("x-tab", "a\tb"),
+                    ("x-pad", "  padded  "),
+                    ("x-obs", "caf\u{e9}"),
+                    ("x-empty", ""),
+                    ("x-quote", "\"q\"; a=b"),
+                ],
+            ),
+        ),
+        (
+            "interleaved",
+            status(
+                200,
+                &[
+                    ("b", "1"),
+                    ("a", "2"),
+                    ("B", "3"),
+                    ("c", "4"),
+                    ("a", "5"),
+                    ("c", "6"),
+                    ("b", "7"),
+                ],
+            ),
+        ),
+        ("forty names", status(200, &many_lines)),
+        ("status 100", status(100, &[])),
+        ("status 102", status(102, &[])),
+        ("status 199", status(199, &[])),
+        ("status 600", status(600, &[])),
+        ("status 999", status(999, &[])),
+        ("status 0", status(0, &[])),
+        ("status 1000", status(1000, &[])),
+        ("status past u16", status(65_536, &[])),
+        ("status 599", status(599, &[("content-length", "5")])),
+        ("status 200 repeated record", {
+            let mut w = Reply::new();
+            for code in [500u32, 200] {
+                w.put_pod(generic::H_STATUS, &U32Rec { value: code, _r: 0 })
+                    .expect("status");
+            }
+            w.as_bytes().to_vec()
+        }),
+    ]
+}
+
+#[test]
+fn golden_framing_of_every_engine_head_on_a_get() {
+    for (name, head) in framing_heads() {
+        every_shape(name, GET, &head, b"hello");
+    }
+}
+
+#[test]
+fn golden_framing_of_every_engine_head_on_a_head() {
+    for (name, head) in framing_heads() {
+        every_shape(&format!("HEAD {name}"), HEAD_REQ, &head, b"hello");
+    }
+}
+
+#[test]
+fn golden_framing_of_every_engine_head_on_a_request_that_takes_trailers() {
+    for (name, head) in framing_heads() {
+        every_shape(&format!("TE {name}"), TRAILERS_REQ, &head, b"hello");
+    }
+}
+
+#[test]
+fn golden_framing_with_an_empty_or_a_larger_body() {
+    let big = vec![b'q'; 70_000];
+    for (name, head) in framing_heads() {
+        every_shape(&format!("empty {name}"), GET, &head, b"");
+        every_shape(&format!("big {name}"), GET, &head, &big);
+    }
+}
+
+#[test]
+fn golden_trailers_in_every_shape() {
+    let announced = status(200, &[("trailer", "x-sum, X-Two")]);
+    let with_length = status(200, &[("trailer", "x-sum"), ("content-length", "3")]);
+    let sums = pairs(&[
+        ("x-sum", "7"),
+        ("X-Two", "2"),
+        ("x-sum", "8"),
+        ("x-other", "1"),
+    ]);
+    let none_kept = pairs(&[("x-other", "1"), ("content-type", "no")]);
+    let empty = pairs(&[]);
+    let requests: [(&str, &[u8]); 6] = [
+        ("takes", TRAILERS_REQ),
+        (
+            "Trailers",
+            b"GET /t HTTP/1.1\r\nhost: t\r\nte: Trailers\r\n\r\n",
+        ),
+        (
+            "list",
+            b"GET /t HTTP/1.1\r\nhost: t\r\nte: gzip, trailers\r\n\r\n",
+        ),
+        (
+            "two lines",
+            b"GET /t HTTP/1.1\r\nhost: t\r\nte: gzip\r\nte: trailers\r\n\r\n",
+        ),
+        (
+            "parameter",
+            b"GET /t HTTP/1.1\r\nhost: t\r\nte: trailers;q=1\r\n\r\n",
+        ),
+        (
+            "deflate only",
+            b"GET /t HTTP/1.1\r\nhost: t\r\nte: deflate\r\n\r\n",
+        ),
+    ];
+    for (name, request) in requests {
+        golden(
+            &format!("trailers, te {name}"),
+            "",
+            false,
+            &[
+                (2, ingest(request)),
+                (3, emit(1, HEAD | BODY, 0, &[&announced, b"abc"])),
+                (4, emit(1, TRAILERS | END, 0, &[&sums])),
+                (5, ingest(request)),
+                (6, emit(2, HEAD | BODY, 0, &[&announced, b"abc"])),
+                (7, emit(2, TRAILERS | END, 0, &[&none_kept])),
+                (8, ingest(request)),
+                (9, emit(3, HEAD | BODY, 0, &[&announced, b"abc"])),
+                (10, emit(3, TRAILERS | END, 0, &[&empty])),
+                (11, ingest(request)),
+                (12, emit(4, HEAD | BODY, 0, &[&with_length, b"abc"])),
+                (13, emit(4, TRAILERS | END, 0, &[&sums])),
+                (14, ingest(request)),
+                (15, emit(5, HEAD, 0, &[&announced])),
+                (16, emit(5, BODY, 0, &[b"a"])),
+                (17, emit(5, TRAILERS, 0, &[&sums])),
+                (18, emit(5, TRAILERS, 0, &[&none_kept])),
+                (19, emit(5, END, 0, &[])),
+                (20, ingest(request)),
+                (21, emit(6, HEAD, 0, &[&announced])),
+                (22, emit(6, TRAILERS, 0, &[&sums])),
+                (23, emit(6, BODY, 0, &[b"late"])),
+                (24, emit(6, END, 0, &[])),
+                (25, Call::Timer),
+            ],
+        );
+    }
+    golden(
+        "trailers on a HEAD and a 204",
+        "",
+        false,
+        &[
+            (
+                2,
+                ingest(b"HEAD /t HTTP/1.1\r\nhost: t\r\nte: trailers\r\n\r\n"),
+            ),
+            (3, emit(1, HEAD | TRAILERS | END, 0, &[&announced, &sums])),
+            (4, ingest(TRAILERS_REQ)),
+            (
+                5,
+                emit(
+                    2,
+                    HEAD | TRAILERS | END,
+                    0,
+                    &[&status(204, &[("trailer", "x-sum")]), &sums],
+                ),
+            ),
+            (6, Call::Timer),
+        ],
+    );
+}
+
+#[test]
+fn golden_a_body_that_misses_or_passes_its_length_in_every_shape() {
+    for (name, lines, body) in [
+        ("over", "2", b"okay".as_slice()),
+        ("short", "4", b"ok".as_slice()),
+        ("none", "4", b"".as_slice()),
+        ("zero with body", "0", b"x".as_slice()),
+        ("exact", "2", b"ok".as_slice()),
+    ] {
+        let head = status(200, &[("content-length", lines)]);
+        every_shape(&format!("length {name}"), GET, &head, body);
+        every_shape(&format!("HEAD length {name}"), HEAD_REQ, &head, body);
+    }
+    // A body sent in several pieces over its length, and over a length the first piece meets.
+    let two = status(200, &[("content-length", "4")]);
+    golden(
+        "pieces over a length",
+        "",
+        false,
+        &[
+            (2, ingest(GET)),
+            (3, emit(1, HEAD | BODY, 0, &[&two, b"ab"])),
+            (4, emit(1, BODY, 0, &[b"cd"])),
+            (5, emit(1, BODY, 0, &[b"ef"])),
+            (6, emit(1, END, 0, &[])),
+            (7, Call::Timer),
+            (8, ingest(GET)),
+            (9, emit(2, HEAD | BODY, 0, &[&two, b"abcdef"])),
+            (10, emit(2, END, 0, &[])),
+            (11, Call::Timer),
+        ],
+    );
+    let chunked = status(200, &[]);
+    golden(
+        "many chunks",
+        "",
+        false,
+        &[
+            (2, ingest(GET)),
+            (3, emit(1, HEAD | BODY, 0, &[&chunked, &vec![b'a'; 255]])),
+            (4, emit(1, BODY, 0, &[&vec![b'b'; 256]])),
+            (5, emit(1, BODY, 0, &[&vec![b'c'; 4095]])),
+            (6, emit(1, BODY, 0, &[&vec![b'd'; 4096]])),
+            (7, emit(1, BODY, 0, &[&vec![b'e'; 65_535]])),
+            (8, emit(1, BODY, 0, &[b"f"])),
+            (9, emit(1, END, 0, &[])),
+            (10, Call::Timer),
+        ],
+    );
+}
+
+/// A request the fast path may or may not take, answered whole; then the conn's next requests.
+fn serves(name: &str, request: &[u8]) {
+    let ok = status(200, &[("content-length", "2")]);
+    let mut script = vec![
+        (2, ingest(request)),
+        (3, emit(1, HEAD | BODY | END, 0, &[&ok, b"ok"])),
+        (4, Call::Timer),
+    ];
+    script.extend(then_next());
+    golden(name, "", false, &script);
+    // The same request on a conn that has served one, and one whose answer comes by piece.
+    let mut script = vec![
+        (2, ingest(GET)),
+        (3, emit(1, HEAD | BODY | END, 0, &[&ok, b"ok"])),
+        (4, ingest(request)),
+        (5, emit(2, HEAD, 0, &[&status(200, &[])])),
+        (6, emit(2, BODY, 0, &[b"ok"])),
+        (7, emit(2, END, 0, &[])),
+        (8, Call::Timer),
+    ];
+    script.extend(then_next());
+    golden(&format!("{name} (second)"), "", false, &script);
+}
+
+#[test]
+fn golden_request_lines_and_hosts() {
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        ("no host", b"GET /x HTTP/1.1\r\n\r\n".to_vec()),
+        ("two hosts", b"GET /x HTTP/1.1\r\nhost: a\r\nhost: b\r\n\r\n".to_vec()),
+        ("Host mixed", b"GET /x HTTP/1.1\r\nHOST: a\r\n\r\n".to_vec()),
+        ("host empty", b"GET /x HTTP/1.1\r\nhost:\r\n\r\n".to_vec()),
+        ("host obs-text", b"GET /x HTTP/1.1\r\nhost: caf\xe9\r\n\r\n".to_vec()),
+        ("host then obs-text host", b"GET /x HTTP/1.1\r\nhost: a\r\nhost: caf\xe9\r\n\r\n".to_vec()),
+        ("obs-text host then host", b"GET /x HTTP/1.1\r\nhost: caf\xe9\r\nhost: a\r\n\r\n".to_vec()),
+        ("host with a tab", b"GET /x HTTP/1.1\r\nhost: a\tb\r\n\r\n".to_vec()),
+        ("host port and path chars", b"GET /x HTTP/1.1\r\nhost: [::1]:8080\r\n\r\n".to_vec()),
+        ("host between lines", b"GET /x HTTP/1.1\r\nx-a: 1\r\nhost: h\r\nx-a: 2\r\nx-b: 3\r\n\r\n".to_vec()),
+        ("bare LF", b"GET /x HTTP/1.1\nhost: t\n\n".to_vec()),
+        ("bare LF then CRLF", b"GET /x HTTP/1.1\nhost: t\r\n\r\n".to_vec()),
+        ("space before colon", b"GET /x HTTP/1.1\r\nhost : t\r\n\r\n".to_vec()),
+        ("obs fold", b"GET /x HTTP/1.1\r\nhost: t\r\nx-a: 1\r\n  2\r\n\r\n".to_vec()),
+        ("empty value", b"GET /x HTTP/1.1\r\nhost: t\r\nx-e:\r\n\r\n".to_vec()),
+        ("blank value", b"GET /x HTTP/1.1\r\nhost: t\r\nx-e:   \r\n\r\n".to_vec()),
+        ("padded value", b"GET /x HTTP/1.1\r\nhost: t\r\nx-e:  a b \t \r\n\r\n".to_vec()),
+        ("tab in value", b"GET /x HTTP/1.1\r\nhost: t\r\nx-e: a\tb\r\n\r\n".to_vec()),
+        ("obs-text value", b"GET /x HTTP/1.1\r\nhost: t\r\nx-e: caf\xe9\r\n\r\n".to_vec()),
+        ("NUL in value", b"GET /x HTTP/1.1\r\nhost: t\r\nx-e: a\x00b\r\n\r\n".to_vec()),
+        ("DEL in value", b"GET /x HTTP/1.1\r\nhost: t\r\nx-e: a\x7fb\r\n\r\n".to_vec()),
+        ("CTL in value", b"GET /x HTTP/1.1\r\nhost: t\r\nx-e: a\x01b\r\n\r\n".to_vec()),
+        ("lone CR in value", b"GET /x HTTP/1.1\r\nhost: t\r\nx-e: a\rb\r\n\r\n".to_vec()),
+        ("underscore name", b"GET /x HTTP/1.1\r\nhost: t\r\nx_e: 1\r\n\r\n".to_vec()),
+        ("dotted name", b"GET /x HTTP/1.1\r\nhost: t\r\nx.e: 1\r\n\r\n".to_vec()),
+        ("symbol name", b"GET /x HTTP/1.1\r\nhost: t\r\nx!e: 1\r\n\r\n".to_vec()),
+        ("mixed-case names", b"GET /x HTTP/1.1\r\nhost: t\r\nX-Mixed-CASE: 1\r\nx-mixed-case: 2\r\nX-MIXED-case: 3\r\n\r\n".to_vec()),
+        ("interleaved names", b"GET /x HTTP/1.1\r\nb: 1\r\nhost: t\r\na: 2\r\nB: 3\r\nc: 4\r\na: 5\r\n\r\n".to_vec()),
+        ("keep-alive", b"GET /x HTTP/1.1\r\nhost: t\r\nconnection: keep-alive\r\n\r\n".to_vec()),
+        ("connection upgrade alone", b"GET /x HTTP/1.1\r\nhost: t\r\nconnection: upgrade\r\n\r\n".to_vec()),
+        ("upgrade alone", b"GET /x HTTP/1.1\r\nhost: t\r\nupgrade: websocket\r\n\r\n".to_vec()),
+        ("h2c upgrade", b"GET /x HTTP/1.1\r\nhost: t\r\nconnection: upgrade, http2-settings\r\nupgrade: h2c\r\nhttp2-settings: AAMAAABkAAQAAP__\r\n\r\n".to_vec()),
+        ("Close mixed", b"GET /x HTTP/1.1\r\nhost: t\r\nConnection: Close\r\n\r\n".to_vec()),
+        ("close in a list", b"GET /x HTTP/1.1\r\nhost: t\r\nconnection: keep-alive, close\r\n\r\n".to_vec()),
+        ("close on a second line", b"GET /x HTTP/1.1\r\nhost: t\r\nconnection: keep-alive\r\nconnection: close\r\n\r\n".to_vec()),
+        ("closed is no token", b"GET /x HTTP/1.1\r\nhost: t\r\nconnection: closed\r\n\r\n".to_vec()),
+        ("close with a body", b"POST /x HTTP/1.1\r\nhost: t\r\nconnection: close\r\ncontent-length: 2\r\n\r\nhi".to_vec()),
+        ("expect 100", b"POST /x HTTP/1.1\r\nhost: t\r\nexpect: 100-continue\r\ncontent-length: 2\r\n\r\nhi".to_vec()),
+        ("expect 100 head only", b"POST /x HTTP/1.1\r\nhost: t\r\nexpect: 100-continue\r\ncontent-length: 2\r\n\r\n".to_vec()),
+        ("Expect mixed", b"POST /x HTTP/1.1\r\nhost: t\r\nExpect: 100-Continue\r\ncontent-length: 2\r\n\r\nhi".to_vec()),
+        ("expect other", b"POST /x HTTP/1.1\r\nhost: t\r\nexpect: other\r\ncontent-length: 2\r\n\r\nhi".to_vec()),
+        ("expect on a get", b"GET /x HTTP/1.1\r\nhost: t\r\nexpect: 100-continue\r\n\r\n".to_vec()),
+        ("te chunked then length", b"POST /x HTTP/1.1\r\nhost: t\r\ntransfer-encoding: chunked\r\ncontent-length: 2\r\n\r\n2\r\nhi\r\n0\r\n\r\n".to_vec()),
+        ("length then te chunked", b"POST /x HTTP/1.1\r\nhost: t\r\ncontent-length: 2\r\ntransfer-encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\n\r\n".to_vec()),
+        ("te gzip", b"POST /x HTTP/1.1\r\nhost: t\r\ntransfer-encoding: gzip\r\n\r\n".to_vec()),
+        ("chunked with trailers", b"POST /x HTTP/1.1\r\nhost: t\r\ntransfer-encoding: chunked\r\ntrailer: x-t\r\n\r\n2\r\nhi\r\n0\r\nx-t: 1\r\n\r\n".to_vec()),
+        ("chunked with extension", b"POST /x HTTP/1.1\r\nhost: t\r\ntransfer-encoding: chunked\r\n\r\n2;ext=1\r\nhi\r\n0\r\n\r\n".to_vec()),
+        ("chunked head only", b"POST /x HTTP/1.1\r\nhost: t\r\ntransfer-encoding: chunked\r\n\r\n".to_vec()),
+    ];
+    for (name, request) in &cases {
+        serves(&format!("request: {name}"), request);
+    }
+}
+
+#[test]
+fn golden_request_content_lengths() {
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        ("05", b"POST /x HTTP/1.1\r\nhost: t\r\ncontent-length: 05\r\n\r\nhello".to_vec()),
+        ("plus", b"POST /x HTTP/1.1\r\nhost: t\r\ncontent-length: +5\r\n\r\nhello".to_vec()),
+        ("trailing space", b"POST /x HTTP/1.1\r\nhost: t\r\ncontent-length: 5 \r\n\r\nhello".to_vec()),
+        ("two digits spaced", b"POST /x HTTP/1.1\r\nhost: t\r\ncontent-length: 5 5\r\n\r\nhello".to_vec()),
+        ("list", b"POST /x HTTP/1.1\r\nhost: t\r\ncontent-length: 5, 5\r\n\r\nhello".to_vec()),
+        ("empty", b"POST /x HTTP/1.1\r\nhost: t\r\ncontent-length:\r\n\r\nhello".to_vec()),
+        ("equal twice", b"POST /x HTTP/1.1\r\nhost: t\r\ncontent-length: 5\r\ncontent-length: 5\r\n\r\nhello".to_vec()),
+        ("differing", b"POST /x HTTP/1.1\r\nhost: t\r\ncontent-length: 5\r\ncontent-length: 6\r\n\r\nhello".to_vec()),
+        ("past u64", b"POST /x HTTP/1.1\r\nhost: t\r\ncontent-length: 18446744073709551616\r\n\r\nhello".to_vec()),
+        ("huge", b"POST /x HTTP/1.1\r\nhost: t\r\ncontent-length: 18446744073709551615\r\n\r\nhello".to_vec()),
+        ("mixed case name", b"POST /x HTTP/1.1\r\nhost: t\r\nContent-LENGTH: 5\r\n\r\nhello".to_vec()),
+        ("zero on a post", b"POST /x HTTP/1.1\r\nhost: t\r\ncontent-length: 0\r\n\r\n".to_vec()),
+        ("zero with bytes after", b"POST /x HTTP/1.1\r\nhost: t\r\ncontent-length: 0\r\n\r\nGET /y HTTP/1.1\r\nhost: t\r\n\r\n".to_vec()),
+        ("short body", b"POST /x HTTP/1.1\r\nhost: t\r\ncontent-length: 9\r\n\r\nhello".to_vec()),
+        ("long body", b"POST /x HTTP/1.1\r\nhost: t\r\ncontent-length: 3\r\n\r\nhello".to_vec()),
+        ("body on a get", b"GET /x HTTP/1.1\r\nhost: t\r\ncontent-length: 5\r\n\r\nhello".to_vec()),
+        ("body on a head", b"HEAD /x HTTP/1.1\r\nhost: t\r\ncontent-length: 5\r\n\r\nhello".to_vec()),
+        ("no length, bytes after", b"GET /x HTTP/1.1\r\nhost: t\r\n\r\nhello".to_vec()),
+        ("binary body", b"POST /x HTTP/1.1\r\nhost: t\r\ncontent-length: 6\r\n\r\n\x00\r\n\xff\r\n".to_vec()),
+        ("body that looks like a request", b"POST /x HTTP/1.1\r\nhost: t\r\ncontent-length: 36\r\n\r\nGET /y HTTP/1.1\r\nhost: t\r\n\r\nxxxx".to_vec()),
+    ];
+    for (name, request) in cases {
+        serves(&format!("length {name}"), &request);
+    }
+}
+
+#[test]
+fn golden_request_methods_targets_and_versions() {
+    let mut cases: Vec<(String, Vec<u8>)> = Vec::new();
+    for method in [
+        "GET",
+        "HEAD",
+        "POST",
+        "PUT",
+        "DELETE",
+        "PATCH",
+        "OPTIONS",
+        "TRACE",
+        "CONNECT",
+        "PURGE",
+        "get",
+        "Get",
+        "M-SEARCH",
+        "G.T",
+        "X!#$%&'*+-.^_`|~",
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    ] {
+        cases.push((
+            format!("method {method}"),
+            format!("{method} /x HTTP/1.1\r\nhost: t\r\n\r\n").into_bytes(),
+        ));
+    }
+    for target in [
+        "/",
+        "//",
+        "//x",
+        "/a//b",
+        "/a/../b",
+        "/a/./b",
+        "/%zz",
+        "/%",
+        "/a%2Fb",
+        "/?",
+        "/??",
+        "/a?b?c",
+        "/a?",
+        "/?a=1&b=2;c=3",
+        "/a:b@c",
+        "/a;b=c",
+        "/a,b",
+        "/a=b",
+        "/a+b",
+        "/a(b)",
+        "/a'b'",
+        "/a*b",
+        "/a!b",
+        "/a$b",
+        "/a&b",
+        "/_-.~",
+        "/~user",
+        "*",
+        "x",
+        "",
+        "http://h/x",
+        "http://h",
+        "h:80",
+        "/a b",
+        "/a#f",
+        "/a[b]",
+        "/a|b",
+        "/a{b}",
+        "/a\"b",
+        "/a<b>",
+        "/a\\b",
+        "/a`b",
+        "/a^b",
+        "/caf\u{e9}",
+        "/a\tb",
+    ] {
+        cases.push((
+            format!("target {target:?}"),
+            format!("GET {target} HTTP/1.1\r\nhost: t\r\n\r\n").into_bytes(),
+        ));
+    }
+    cases.push((
+        "options star".into(),
+        b"OPTIONS * HTTP/1.1\r\nhost: t\r\n\r\n".to_vec(),
+    ));
+    cases.push((
+        "connect authority".into(),
+        b"CONNECT h:443 HTTP/1.1\r\nhost: h:443\r\n\r\n".to_vec(),
+    ));
+    cases.push((
+        "absolute form".into(),
+        b"GET http://other.test/x?y=1 HTTP/1.1\r\nhost: t\r\n\r\n".to_vec(),
+    ));
+    cases.push((
+        "long target".into(),
+        format!("GET /{} HTTP/1.1\r\nhost: t\r\n\r\n", "a".repeat(8000)).into_bytes(),
+    ));
+    cases.push((
+        "target past a read".into(),
+        format!("GET /{} HTTP/1.1\r\nhost: t\r\n\r\n", "a".repeat(8300)).into_bytes(),
+    ));
+    cases.push((
+        "target past hyper's limit".into(),
+        format!("GET /{} HTTP/1.1\r\nhost: t\r\n\r\n", "a".repeat(70_000)).into_bytes(),
+    ));
+    for version in [
+        "HTTP/1.0", "HTTP/1.2", "HTTP/2.0", "HTTP/0.9", "HTTP/1.", "http/1.1", "HTTP/11",
+    ] {
+        cases.push((
+            format!("version {version}"),
+            format!("GET /x {version}\r\nhost: t\r\n\r\n").into_bytes(),
+        ));
+    }
+    cases.push((
+        "keep-alive on 1.0".into(),
+        b"GET /x HTTP/1.0\r\nconnection: keep-alive\r\n\r\n".to_vec(),
+    ));
+    cases.push((
+        "double space".into(),
+        b"GET  /x HTTP/1.1\r\nhost: t\r\n\r\n".to_vec(),
+    ));
+    cases.push((
+        "tab separators".into(),
+        b"GET\t/x\tHTTP/1.1\r\nhost: t\r\n\r\n".to_vec(),
+    ));
+    cases.push((
+        "leading CRLF".into(),
+        b"\r\nGET /x HTTP/1.1\r\nhost: t\r\n\r\n".to_vec(),
+    ));
+    cases.push((
+        "leading LF".into(),
+        b"\nGET /x HTTP/1.1\r\nhost: t\r\n\r\n".to_vec(),
+    ));
+    cases.push(("lone line".into(), b"GET /x HTTP/1.1\r\n".to_vec()));
+    cases.push(("no CRLF at all".into(), b"GET /x HTTP/1.1".to_vec()));
+    cases.push((
+        "request line only, blank".into(),
+        b"GET /x HTTP/1.1\r\n\r\n".to_vec(),
+    ));
+    cases.push((
+        "NUL first".into(),
+        b"\x00GET /x HTTP/1.1\r\nhost: t\r\n\r\n".to_vec(),
+    ));
+    cases.push((
+        "TLS hello on a plain conn".into(),
+        b"\x16\x03\x01\x00\x05hello".to_vec(),
+    ));
+    cases.push(("SOCKS-like".into(), b"\x05\x01\x00".to_vec()));
+    cases.push((
+        "PRI without the rest".into(),
+        b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec(),
+    ));
+    cases.push(("PRI partial".into(), b"PRI * HTTP/2.0\r\n\r\nSM".to_vec()));
+    for (name, request) in &cases {
+        serves(&format!("request: {name}"), request);
+    }
+}
+
+/// The whole of one request, a POST of `body_len` bytes, in exactly `total` bytes.
+fn padded(total: usize, body_len: usize) -> Vec<u8> {
+    let head = |pad: usize| {
+        format!(
+            "POST /pad HTTP/1.1\r\nhost: t\r\ncontent-length: {body_len}\r\nx-pad: {}\r\n\r\n",
+            "a".repeat(pad)
+        )
+    };
+    let fixed = head(0).len() + body_len;
+    assert!(
+        total >= fixed,
+        "{total} bytes cannot hold a head and {body_len} of body"
+    );
+    let mut bytes = head(total - fixed).into_bytes();
+    bytes.resize(bytes.len() + body_len, b'b');
+    bytes
+}
+
+#[test]
+fn golden_requests_around_hyper_first_read() {
+    for total in [
+        8190usize, 8191, 8192, 8193, 8194, 8200, 9000, 16_384, 20_000, 400_000,
+    ] {
+        serves(&format!("padded body {total}"), &padded(total, 100));
+        serves(
+            &format!("padded big body {total}"),
+            &padded(total, total - 100),
+        );
+        // A head of `total` bytes alone (the body is empty).
+        let mut head = format!(
+            "GET /pad HTTP/1.1\r\nhost: t\r\nx-pad: {}",
+            "a".repeat(total - 39)
+        );
+        head.push_str("\r\n\r\n");
+        serves(&format!("padded head {total}"), head.as_bytes());
+    }
+}
+
+/// hyper's read buffer grows when a read fills it (INIT 8192, doubled), and a hyper connection kept for the
+/// conn's life reads the next big request in one piece, where a hyper connection made again reads 8192 first.
+#[test]
+fn golden_a_request_of_exactly_one_read_then_a_larger_one() {
+    let ok = status(200, &[("content-length", "2")]);
+    for (first, second) in [
+        (8192usize, 9000usize),
+        (8192, 16_384),
+        (8192, 20_000),
+        (8191, 9000),
+    ] {
+        golden(
+            &format!("exact read {first} then {second}"),
+            "",
+            false,
+            &[
+                (2, ingest(&padded(first, 50))),
+                (3, emit(1, HEAD | BODY | END, 0, &[&ok, b"ok"])),
+                (4, ingest(&padded(second, 5000))),
+                (5, emit(2, HEAD | BODY | END, 0, &[&ok, b"ok"])),
+                (6, Call::Timer),
+                (7, ingest(&padded(second, 5000))),
+                (8, emit(3, HEAD | BODY | END, 0, &[&ok, b"ok"])),
+            ],
+        );
+    }
+}
+
+#[test]
+fn golden_request_header_counts() {
+    for n in [1usize, 2, 63, 64, 65, 99, 100, 101, 150] {
+        let mut request = String::from("GET /x HTTP/1.1\r\nhost: t\r\n");
+        for i in 0..n.saturating_sub(1) {
+            request.push_str(&format!("x-h{i}: v{i}\r\n"));
+        }
+        request.push_str("\r\n");
+        serves(&format!("{n} lines"), request.as_bytes());
+    }
+    for name_len in [1usize, 63, 64, 65, 200] {
+        serves(
+            &format!("a {name_len}-byte name"),
+            format!(
+                "GET /x HTTP/1.1\r\nhost: t\r\n{}: v\r\n\r\n",
+                "n".repeat(name_len)
+            )
+            .as_bytes(),
+        );
+    }
+}
+
+#[test]
+fn golden_pipelining_in_every_shape() {
+    let ok = status(200, &[("content-length", "2")]);
+    let post = b"POST /p HTTP/1.1\r\nhost: t\r\ncontent-length: 4\r\n\r\nbody";
+    // A request that arrives, whole or in parts, while a stream is open.
+    golden(
+        "second request during the first",
+        "",
+        false,
+        &[
+            (2, ingest(GET)),
+            (3, ingest(GET)),
+            (4, emit(1, HEAD | BODY | END, 0, &[&ok, b"ok"])),
+            (5, Call::Timer),
+            (6, emit(2, HEAD | BODY | END, 0, &[&ok, b"ok"])),
+            (7, Call::Timer),
+        ],
+    );
+    golden(
+        "second request in parts during the first",
+        "",
+        false,
+        &[
+            (2, ingest(GET)),
+            (3, ingest(&GET[..10])),
+            (4, ingest(&GET[10..])),
+            (5, emit(1, HEAD, 0, &[&ok])),
+            (6, emit(1, BODY, 0, &[b"ok"])),
+            (7, emit(1, END, 0, &[])),
+            (8, emit(2, HEAD | BODY | END, 0, &[&ok, b"ok"])),
+            (9, Call::Timer),
+        ],
+    );
+    golden(
+        "a post during the first",
+        "",
+        false,
+        &[
+            (2, ingest(GET)),
+            (3, ingest(post)),
+            (4, emit(1, HEAD | BODY | END, 0, &[&ok, b"ok"])),
+            (5, emit(2, HEAD | END, 0, &[&status(200, &[])])),
+            (6, Call::Timer),
+        ],
+    );
+    golden(
+        "three requests during the first",
+        "",
+        false,
+        &[
+            (2, ingest(GET)),
+            (3, ingest(GET)),
+            (4, ingest(GET)),
+            (5, ingest(GET)),
+            (6, emit(1, HEAD | BODY | END, 0, &[&ok, b"ok"])),
+            (7, emit(2, HEAD | BODY | END, 0, &[&ok, b"ok"])),
+            (8, emit(3, HEAD | BODY | END, 0, &[&ok, b"ok"])),
+            (9, emit(4, HEAD | BODY | END, 0, &[&ok, b"ok"])),
+            (10, Call::Timer),
+        ],
+    );
+    golden(
+        "junk during the first",
+        "",
+        false,
+        &[
+            (2, ingest(GET)),
+            (3, ingest(b"\x01\x02 junk\r\n\r\n")),
+            (4, emit(1, HEAD | BODY | END, 0, &[&ok, b"ok"])),
+            (5, Call::Timer),
+            (6, Call::Timer),
+        ],
+    );
+    golden(
+        "a closing request during the first",
+        "",
+        false,
+        &[
+            (2, ingest(GET)),
+            (
+                3,
+                ingest(b"GET /c HTTP/1.1\r\nhost: t\r\nconnection: close\r\n\r\n"),
+            ),
+            (4, emit(1, HEAD | BODY | END, 0, &[&ok, b"ok"])),
+            (5, emit(2, HEAD | BODY | END, 0, &[&ok, b"ok"])),
+            (6, Call::Timer),
+        ],
+    );
+    golden(
+        "eof after a second request during the first",
+        "",
+        false,
+        &[
+            (2, ingest(GET)),
+            (3, ingest(GET)),
+            (4, Call::Eof),
+            (5, emit(1, HEAD | BODY | END, 0, &[&ok, b"ok"])),
+            (6, emit(2, HEAD | BODY | END, 0, &[&ok, b"ok"])),
+            (7, Call::Timer),
+        ],
+    );
+    golden(
+        "a pipelined pair, then more",
+        "",
+        false,
+        &[
+            (2, ingest(&[GET, GET, GET].concat())),
+            (3, emit(1, HEAD | BODY | END, 0, &[&ok, b"ok"])),
+            (4, emit(2, HEAD | BODY | END, 0, &[&ok, b"ok"])),
+            (5, emit(3, HEAD | BODY | END, 0, &[&ok, b"ok"])),
+            (6, Call::Timer),
+            (7, Call::Idle),
+            (8, ingest(GET)),
+            (9, emit(4, HEAD | BODY | END, 0, &[&ok, b"ok"])),
+        ],
+    );
+    golden(
+        "a pair with a post first",
+        "",
+        false,
+        &[
+            (2, ingest(&[post.as_slice(), GET].concat())),
+            (3, emit(1, HEAD | BODY | END, 0, &[&ok, b"ok"])),
+            (4, emit(2, HEAD | BODY | END, 0, &[&ok, b"ok"])),
+            (5, Call::Timer),
+        ],
+    );
+    golden(
+        "a pair split mid second head",
+        "",
+        false,
+        &[
+            (2, ingest(&[GET, &GET[..12]].concat())),
+            (3, emit(1, HEAD | BODY | END, 0, &[&ok, b"ok"])),
+            (4, ingest(&GET[12..])),
+            (5, emit(2, HEAD | BODY | END, 0, &[&ok, b"ok"])),
+            (6, Call::Timer),
+        ],
+    );
+    // A flood while the first answer is slow: hyper stops reading past its buffer's bound.
+    let flood = vec![b'F'; 600 * 1024];
+    golden(
+        "a flood during the first",
+        "",
+        false,
+        &[
+            (2, ingest(GET)),
+            (3, ingest(&flood)),
+            (4, ingest(&flood)),
+            (5, emit(1, HEAD | BODY | END, 0, &[&ok, b"ok"])),
+            (6, Call::Timer),
+            (7, Call::Timer),
+        ],
+    );
+    let flood_of_requests: Vec<u8> = GET.repeat(2000);
+    golden(
+        "a flood of requests during the first",
+        "",
+        false,
+        &[
+            (2, ingest(GET)),
+            (3, ingest(&flood_of_requests)),
+            (4, emit(1, HEAD | BODY | END, 0, &[&ok, b"ok"])),
+            (5, emit(2, HEAD | BODY | END, 0, &[&ok, b"ok"])),
+            (6, Call::Timer),
+        ],
+    );
+}
+
+#[test]
+fn golden_the_next_head_deadline_and_idle_in_every_position() {
+    let ok = status(200, &[("content-length", "2")]);
+    let served = |end: u64| -> Vec<(u64, Call)> {
+        vec![
+            (2, ingest(GET)),
+            (end, emit(1, HEAD | BODY | END, 0, &[&ok, b"ok"])),
+        ]
+    };
+    // A request at, just before and just after the deadline, with a timer call first or not.
+    for (at, timer_first) in [
+        (30 * SECOND + 2, false),
+        (30 * SECOND + 3, false),
+        (30 * SECOND + 4, false),
+        (30 * SECOND + 3, true),
+        (29 * SECOND, true),
+        (31 * SECOND, true),
+        (31 * SECOND, false),
+    ] {
+        let mut script = served(3);
+        if timer_first {
+            script.push((at, Call::Timer));
+        }
+        script.push((at + 1, ingest(GET)));
+        script.push((at + 2, emit(2, HEAD | BODY | END, 0, &[&ok, b"ok"])));
+        script.push((at + 3, Call::Timer));
+        golden(
+            &format!("request at {at} (timer first {timer_first})"),
+            "",
+            false,
+            &script,
+        );
+    }
+    // The deadline runs from the message's end, not from a partial head after it.
+    for partial_at in [5 * SECOND, 25 * SECOND, 29 * SECOND] {
+        let mut script = served(3);
+        script.push((partial_at, ingest(b"GET /a HTTP/1.1\r\nho")));
+        script.push((partial_at + 1, Call::Timer));
+        script.push((33 * SECOND, Call::Timer));
+        script.push((34 * SECOND, ingest(b"st: t\r\n\r\n")));
+        script.push((35 * SECOND, emit(2, HEAD | BODY | END, 0, &[&ok, b"ok"])));
+        script.push((36 * SECOND, Call::Timer));
+        golden(&format!("partial head at {partial_at}"), "", false, &script);
+    }
+    // A partial head on a fresh conn, and the first request long after the accept.
+    golden(
+        "a fresh conn waits",
+        "",
+        false,
+        &[
+            (40 * SECOND, Call::Timer),
+            (41 * SECOND, ingest(GET)),
+            (42 * SECOND, emit(1, HEAD | BODY | END, 0, &[&ok, b"ok"])),
+            (43 * SECOND, Call::Timer),
+            (80 * SECOND, Call::Timer),
+        ],
+    );
+    golden(
+        "a partial first head",
+        "",
+        false,
+        &[
+            (2, ingest(b"GET /a HTTP/1.1\r\nho")),
+            (20 * SECOND, Call::Timer),
+            (31 * SECOND, Call::Timer),
+            (32 * SECOND, ingest(b"st: t\r\n\r\n")),
+            (33 * SECOND, Call::Timer),
+        ],
+    );
+    // Idle notices between messages and while one is being answered.
+    golden(
+        "idle in every position",
+        "",
+        false,
+        &[
+            (2, Call::Idle),
+            (3, ingest(GET)),
+            (4, Call::Idle),
+            (5, emit(1, HEAD, 0, &[&ok])),
+            (6, Call::Idle),
+            (7, emit(1, BODY, 0, &[b"ok"])),
+            (8, Call::Idle),
+            (9, Call::Timer),
+            (10, Call::Idle),
+            (11, ingest(GET)),
+            (12, emit(2, HEAD | BODY | END, 0, &[&ok, b"ok"])),
+            (13, Call::Idle),
+            (14, Call::Idle),
+            (15, ingest(b"GET /a HTTP/1.1\r\nho")),
+            (16, Call::Idle),
+            (17, ingest(b"st: t\r\n\r\n")),
+            (18, emit(3, HEAD | BODY | END, 0, &[&ok, b"ok"])),
+            (40 * SECOND, Call::Timer),
+        ],
+    );
+    // A connection: close answer and the timer, eof, idle and a request after it.
+    let closing = status(200, &[("connection", "close"), ("content-length", "2")]);
+    golden(
+        "after a closing answer",
+        "",
+        false,
+        &[
+            (2, ingest(GET)),
+            (3, emit(1, HEAD | BODY | END, 0, &[&closing, b"ok"])),
+            (4, Call::Idle),
+            (5, ingest(GET)),
+            (6, Call::Timer),
+            (7, Call::Eof),
+            (8, Call::Timer),
+        ],
+    );
+    golden(
+        "a closing answer sent in pieces",
+        "",
+        false,
+        &[
+            (2, ingest(GET)),
+            (3, emit(1, HEAD, 0, &[&closing])),
+            (4, Call::Timer),
+            (5, emit(1, BODY, 0, &[b"ok"])),
+            (6, Call::Timer),
+            (7, Call::Timer),
+        ],
+    );
+    golden(
+        "a closing chunked answer",
+        "",
+        false,
+        &[
+            (2, ingest(GET)),
+            (
+                3,
+                emit(
+                    1,
+                    HEAD | BODY,
+                    0,
+                    &[&status(200, &[("connection", "close")]), b"ab"],
+                ),
+            ),
+            (4, emit(1, BODY, 0, &[b"cd"])),
+            (5, emit(1, END, 0, &[])),
+            (6, Call::Timer),
+            (7, Call::Timer),
+        ],
+    );
+    golden(
+        "eof between the head and the body",
+        "",
+        false,
+        &[
+            (2, ingest(GET)),
+            (3, emit(1, HEAD, 0, &[&ok])),
+            (4, Call::Eof),
+            (5, emit(1, BODY, 0, &[b"ok"])),
+            (6, emit(1, END, 0, &[])),
+            (7, Call::Timer),
+        ],
+    );
+    golden(
+        "eof after a half-sent request",
+        "",
+        false,
+        &[
+            (
+                2,
+                ingest(b"POST /p HTTP/1.1\r\nhost: t\r\ncontent-length: 4\r\n\r\nab"),
+            ),
+            (3, Call::Eof),
+            (4, Call::Timer),
+        ],
+    );
+}
+
+#[test]
+fn golden_resets_refusals_and_closes_in_every_position() {
+    let ok = status(200, &[("content-length", "2")]);
+    let chunked = status(200, &[]);
+    let positions: Vec<(&str, Vec<(u64, Call)>)> = vec![
+        (
+            "reset after a head with the end",
+            vec![
+                (3, emit(1, HEAD | END, 0, &[&ok])),
+                (4, emit(1, RESET, 0, &[])),
+            ],
+        ),
+        (
+            "reset after a whole answer",
+            vec![
+                (3, emit(1, HEAD | BODY | END, 0, &[&ok, b"ok"])),
+                (4, emit(1, RESET, 0, &[])),
+            ],
+        ),
+        (
+            "reset with a code",
+            vec![
+                (3, emit(1, HEAD | BODY, 0, &[&chunked, b"a"])),
+                (4, emit(1, RESET, 8, &[])),
+            ],
+        ),
+        (
+            "reset twice",
+            vec![(3, emit(1, RESET, 0, &[])), (4, emit(1, RESET, 0, &[]))],
+        ),
+        (
+            "reset then end",
+            vec![(3, emit(1, RESET, 0, &[])), (4, emit(1, END, 0, &[]))],
+        ),
+        (
+            "reset then a head",
+            vec![
+                (3, emit(1, RESET, 0, &[])),
+                (4, emit(1, HEAD | END, 0, &[&ok])),
+            ],
+        ),
+        (
+            "end then reset",
+            vec![(3, emit(1, END, 0, &[])), (4, emit(1, RESET, 0, &[]))],
+        ),
+        ("end unanswered", vec![(3, emit(1, END, 0, &[]))]),
+        ("body unanswered", vec![(3, emit(1, BODY, 0, &[b"x"]))]),
+        (
+            "trailers unanswered",
+            vec![(3, emit(1, TRAILERS, 0, &[&pairs(&[("x", "1")])]))],
+        ),
+        (
+            "refuse then end",
+            vec![
+                (3, emit(1, REFUSE, 503, &[b"no"])),
+                (4, emit(1, END, 0, &[])),
+            ],
+        ),
+        (
+            "refuse then a head",
+            vec![
+                (3, emit(1, REFUSE, 503, &[b"no"])),
+                (4, emit(1, HEAD, 0, &[&ok])),
+            ],
+        ),
+        (
+            "refuse twice",
+            vec![
+                (3, emit(1, REFUSE, 503, &[b"no"])),
+                (4, emit(1, REFUSE, 502, &[b"again"])),
+            ],
+        ),
+        ("refuse 204", vec![(3, emit(1, REFUSE, 204, &[b"body"]))]),
+        ("refuse 304", vec![(3, emit(1, REFUSE, 304, &[b"body"]))]),
+        ("refuse 101", vec![(3, emit(1, REFUSE, 101, &[b"body"]))]),
+        ("refuse 100", vec![(3, emit(1, REFUSE, 100, &[b"body"]))]),
+        ("refuse 600", vec![(3, emit(1, REFUSE, 600, &[b"body"]))]),
+        ("refuse 0", vec![(3, emit(1, REFUSE, 0, &[b"body"]))]),
+        (
+            "refuse 400 long text",
+            vec![(3, emit(1, REFUSE, 400, &[&vec![b't'; 70_000]]))],
+        ),
+        ("refuse 404 empty", vec![(3, emit(1, REFUSE, 404, &[b""]))]),
+        ("refuse 404 no text", vec![(3, emit(1, REFUSE, 404, &[]))]),
+        (
+            "refuse head sent",
+            vec![
+                (3, emit(1, HEAD | BODY, 0, &[&chunked, b"a"])),
+                (4, emit(1, REFUSE, 500 | E_REFUSE_HEAD_SENT, &[b"x"])),
+            ],
+        ),
+        (
+            "close with a stream open",
+            vec![(3, emit(0, CLOSE, 0, &[]))],
+        ),
+        (
+            "close mid body",
+            vec![
+                (3, emit(1, HEAD | BODY, 0, &[&chunked, b"a"])),
+                (4, emit(0, CLOSE, 0, &[])),
+            ],
+        ),
+        (
+            "close after the head",
+            vec![
+                (3, emit(1, HEAD, 0, &[&ok])),
+                (4, emit(0, CLOSE, 0, &[])),
+                (5, emit(1, BODY, 0, &[b"ok"])),
+            ],
+        ),
+        (
+            "revoked mid body",
+            vec![
+                (3, emit(1, HEAD | BODY, 0, &[&chunked, b"a"])),
+                (4, emit(0, CLOSE, CR_REVOKED, &[])),
+            ],
+        ),
+        (
+            "a head twice",
+            vec![(3, emit(1, HEAD, 0, &[&ok])), (4, emit(1, HEAD, 0, &[&ok]))],
+        ),
+        (
+            "a head after a refusal text",
+            vec![
+                (3, emit(1, REFUSE, 500, &[b"e"])),
+                (4, emit(1, HEAD | BODY | END, 0, &[&ok, b"ok"])),
+            ],
+        ),
+        (
+            "an unknown stream",
+            vec![
+                (3, emit(7, HEAD | END, 0, &[&ok])),
+                (4, emit(7, RESET, 0, &[])),
+            ],
+        ),
+        ("stream zero", vec![(3, emit(0, HEAD | END, 0, &[&ok]))]),
+        (
+            "an old stream after the next",
+            vec![
+                (3, emit(1, HEAD | BODY | END, 0, &[&ok, b"ok"])),
+                (4, ingest(GET)),
+                (5, emit(1, BODY, 0, &[b"late"])),
+                (6, emit(2, HEAD | END, 0, &[&status(200, &[])])),
+            ],
+        ),
+    ];
+    for (name, steps) in positions {
+        let mut script = vec![(2, ingest(GET))];
+        script.extend(steps);
+        script.push((30, Call::Timer));
+        script.extend(then_next());
+        golden(name, "", false, &script);
+        // The same on the second request of a conn.
+        let mut script = vec![
+            (1, ingest(GET)),
+            (2, emit(1, HEAD | BODY | END, 0, &[&ok, b"ok"])),
+            (3, ingest(GET)),
+        ];
+        for (at, c) in steps_to_stream_two(name) {
+            script.push((at, c));
+        }
+        script.push((30, Call::Timer));
+        golden(&format!("{name} (second)"), "", false, &script);
+    }
+}
+
+/// `positions`' steps for stream 2: the same names, rebuilt for the conn's second stream.
+fn steps_to_stream_two(name: &str) -> Vec<(u64, Call)> {
+    let ok = status(200, &[("content-length", "2")]);
+    let chunked = status(200, &[]);
+    match name {
+        n if n.starts_with("refuse") => vec![
+            (4, emit(2, REFUSE, 503, &[b"no"])),
+            (5, emit(2, END, 0, &[])),
+        ],
+        n if n.starts_with("reset") => vec![
+            (4, emit(2, HEAD | BODY, 0, &[&chunked, b"a"])),
+            (5, emit(2, RESET, 0, &[])),
+        ],
+        n if n.starts_with("close") => {
+            vec![(4, emit(2, HEAD, 0, &[&ok])), (5, emit(0, CLOSE, 0, &[]))]
+        }
+        _ => vec![(4, emit(2, HEAD | BODY | END, 0, &[&ok, b"ok"]))],
+    }
+}
+
+#[test]
+fn golden_negotiated_protocols_the_fast_path_never_takes() {
+    let ok = status(200, &[("content-length", "2")]);
+    golden(
+        "alpn h2 with h1 bytes",
+        "h2",
+        true,
+        &[(2, ingest(GET)), (3, Call::Timer)],
+    );
+    golden(
+        "alpn h2 with the preface",
+        "h2",
+        true,
+        &[
+            (
+                2,
+                ingest(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00\x00\x00\x09\x01\x05\x00\x00\x00\x01\x82\x86\x84\x41\x04test"),
+            ),
+            (3, emit(1, HEAD | BODY | END, 0, &[&ok, b"ok"])),
+            (4, Call::Timer),
+        ],
+    );
+    golden(
+        "a preface after a fast request",
+        "",
+        false,
+        &[
+            (2, ingest(GET)),
+            (3, emit(1, HEAD | BODY | END, 0, &[&ok, b"ok"])),
+            (
+                4,
+                ingest(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00"),
+            ),
+            (5, Call::Timer),
+        ],
+    );
+    for alpn in ["", "http/1.1"] {
+        for tls in [false, true] {
+            golden(
+                &format!("alpn {alpn:?} tls {tls}"),
+                alpn,
+                tls,
+                &[
+                    (2, ingest(GET)),
+                    (3, emit(1, HEAD | BODY | END, 0, &[&ok, b"ok"])),
+                    (
+                        4,
+                        ingest(b"POST /p HTTP/1.1\r\nhost: t\r\ncontent-length: 2\r\n\r\nhi"),
+                    ),
+                    (5, emit(2, HEAD | BODY | END, 0, &[&ok, b"ok"])),
+                    (6, Call::Timer),
+                ],
+            );
+        }
+    }
+}
