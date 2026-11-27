@@ -429,12 +429,14 @@ fn push_trailer(ck: &mut Chunked, b: u8) -> Result<(), ()> {
 }
 
 /// hyper's chunked decoder over `buf` from `at`: the data goes to `acc`. `Ok(true)`: the body is over.
+/// `late` (bytes past the request ceiling, [`Late`]): ONE data frame at most, cut at hyper's read buffer.
 fn decode_chunked(
     ck: &mut Chunked,
     buf: &[u8],
     at: &mut usize,
     acc: &mut Vec<u8>,
     eof: bool,
+    late: Option<Late>,
 ) -> Result<bool, ()> {
     loop {
         match ck.st {
@@ -444,13 +446,20 @@ fn decode_chunked(
                 if avail == 0 {
                     return if eof { Err(()) } else { Ok(false) };
                 }
-                let n = usize::try_from(ck.size).map_or(avail, |s| s.min(avail));
+                let mut n = usize::try_from(ck.size).map_or(avail, |s| s.min(avail));
+                if let Some(late) = late {
+                    n = n.min(late.buffered(*at, buf.len()) - *at);
+                }
                 grow_wiped(acc, n);
                 acc.extend_from_slice(&buf[*at..*at + n]);
                 *at += n;
                 ck.size -= n as u64;
                 if ck.size == 0 {
                     ck.st = Ck::BodyCr;
+                }
+                if late.is_some() {
+                    // hyper's exchange took this one frame before its sleep ended it.
+                    return Ok(false);
                 }
                 continue;
             }
@@ -560,6 +569,27 @@ fn decode_chunked(
             }
             Ck::Body | Ck::End => ck.st,
         };
+    }
+}
+
+/// An ingest at or past the request ceiling with no timer call between (hyper's timer fires in the same
+/// run as its connection reads the bytes): hyper's connection hands its exchange the answer's head and
+/// one body frame, cut where its read buffer ends, and then the exchange's sleep ends it. `old`: the
+/// bytes hyper had read before this call; the call's own it reads `READ_FIRST` at a time.
+#[derive(Clone, Copy)]
+struct Late {
+    old: usize,
+}
+
+impl Late {
+    /// Where hyper's read buffer ends when its decoder reads at `pos` (`total`: every byte here).
+    fn buffered(self, pos: usize, total: usize) -> usize {
+        let end = if pos < self.old {
+            self.old
+        } else {
+            self.old + ((pos - self.old) / READ_FIRST + 1) * READ_FIRST
+        };
+        end.min(total)
     }
 }
 
@@ -1036,14 +1066,22 @@ impl Dial {
                 // the conn as its end: either way it is over.
                 self.close_conn();
             } else {
+                let late = self
+                    .ex
+                    .as_ref()
+                    .is_some_and(|e| now >= e.deadline)
+                    .then_some(Late {
+                        old: self.rbuf.len(),
+                    });
                 if bytes.is_empty() {
                     self.eof = true;
                 } else {
                     grow_wiped(&mut self.rbuf, bytes.len());
                     self.rbuf.extend_from_slice(bytes);
                 }
-                self.read(out);
-                if self.ex.as_ref().is_some_and(|e| now >= e.deadline) {
+                self.read(out, late);
+                if late.is_some() && self.ex.is_some() {
+                    // The answer did not end (nor fail) within what hyper handed the exchange.
                     self.time_out(out);
                 }
             }
@@ -1080,14 +1118,14 @@ impl Dial {
     }
 
     /// Reads the answer from what arrived.
-    fn read(&mut self, out: &mut impl Writer) {
+    fn read(&mut self, out: &mut impl Writer, late: Option<Late>) {
         let Some(mut ex) = self.ex.take() else {
             return;
         };
         let mut at = 0usize;
         let outcome = loop {
             if matches!(ex.phase, Phase::Body(_)) {
-                break self.body(&mut ex, &mut at, out);
+                break self.body(&mut ex, &mut at, out, late);
             }
             if let Some(outcome) = self.head(&mut ex, &mut at, out) {
                 break outcome;
@@ -1305,9 +1343,20 @@ impl Dial {
 
     /// The answer's body, as hyper's decoder reads it, told as STREAM_BODY (then STREAM_TRAILERS and
     /// STREAM_END once it is over).
-    fn body(&mut self, ex: &mut Exchange, at: &mut usize, out: &mut impl Writer) -> Outcome {
+    fn body(
+        &mut self,
+        ex: &mut Exchange,
+        at: &mut usize,
+        out: &mut impl Writer,
+        late: Option<Late>,
+    ) -> Outcome {
         let eof = self.eof;
-        let avail = self.rbuf.len() - *at;
+        let total = self.rbuf.len();
+        // Past the ceiling, one frame: what hyper's read buffer holds (or its next read, when empty).
+        let avail = match late {
+            Some(late) => late.buffered(*at, total) - *at,
+            None => total - *at,
+        };
         let r = match &mut ex.phase {
             Phase::Body(Dec::Length(rem)) => {
                 let n = usize::try_from(*rem).map_or(avail, |r| r.min(avail));
@@ -1325,11 +1374,13 @@ impl Dial {
             }
             Phase::Body(Dec::Eof) => {
                 grow_wiped(&mut self.acc, avail);
-                self.acc.extend_from_slice(&self.rbuf[*at..]);
+                self.acc.extend_from_slice(&self.rbuf[*at..*at + avail]);
                 *at += avail;
                 Ok(eof)
             }
-            Phase::Body(Dec::Chunked(ck)) => decode_chunked(ck, &self.rbuf, at, &mut self.acc, eof),
+            Phase::Body(Dec::Chunked(ck)) => {
+                decode_chunked(ck, &self.rbuf, at, &mut self.acc, eof, late)
+            }
             Phase::Head { .. } => Ok(false),
         };
         // The body read so far.
