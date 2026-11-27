@@ -355,6 +355,18 @@ impl ClientSession {
         })
     }
 
+    /// Test knob: a dial served by hyper alone, as every dial was before the fast path (the SR6 goldens).
+    #[cfg(test)]
+    pub(crate) fn begin_hyper_only(
+        alpn: &str,
+        tls: bool,
+        settings: Settings,
+        now: u64,
+        out: &mut impl Writer,
+    ) -> Result<ClientSession, Fail> {
+        Self::begin(alpn, tls, settings, now, out)
+    }
+
     /// Bytes from the conn (empty = EOF). Row 18: TAKEN is stated by the trait method (lib.rs), not here.
     pub fn ingest(&mut self, now: u64, bytes: &[u8], out: &mut impl Writer) -> Result<(), Fail> {
         self.mio.feed(bytes);
