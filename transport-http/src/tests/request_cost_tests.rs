@@ -15,7 +15,7 @@ use busbar_plugin_test::Watch;
 use crate::server::ServerSession;
 
 #[global_allocator]
-static WATCH: Watch = Watch::new();
+pub(crate) static WATCH: Watch = Watch::new();
 
 /// Room for any one answer of these tests.
 const ANSWER: usize = 16 * 1024;
