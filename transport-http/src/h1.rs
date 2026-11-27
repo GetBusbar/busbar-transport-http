@@ -23,8 +23,10 @@ use busbar_plugin_abi::fail::{refused::R_INVALID, Fail};
 use busbar_plugin_abi::records::{tag as generic, Full, Records, U32Rec, Writer};
 use http::{HeaderMap, HeaderName, StatusCode};
 
-/// The most bytes hyper's first read of a conn takes (its read buffer's first size). A request no longer
-/// than this is read whole by hyper's first read, so its body is ONE inbound piece there too.
+/// The most bytes hyper's first read of a conn takes (its read buffer's first size). A request shorter
+/// than this is read whole by hyper's first read, so its body is ONE inbound piece there too, and that read
+/// leaves hyper's read size as it was; one that fills the read grows it (hyper doubles it), so a request
+/// of this many bytes or more is hyper's.
 pub(crate) const FIRST_READ: usize = 8192;
 /// The most lines a request the fast path takes may carry (hyper takes 100: more go to hyper).
 const MAX_LINES: usize = 64;
@@ -122,7 +124,7 @@ fn plain_target(path: &[u8]) -> bool {
 }
 
 /// A request the fast path takes whole: its head, and its body (stated by `content-length`) in the same
-/// bytes and nothing after it. Offsets are into those bytes (at most [`FIRST_READ`]).
+/// bytes and nothing after it. Offsets are into those bytes (fewer than [`FIRST_READ`]).
 pub(crate) struct Request {
     method: (u16, u16),
     path: (u16, u16),
@@ -183,7 +185,7 @@ impl Request {
 /// `connection: close`, a transfer coding, more than one length, a target or a line name off the plain
 /// set, anything hyper would refuse).
 pub(crate) fn parse_request(bytes: &[u8]) -> Option<Request> {
-    if bytes.is_empty() || bytes.len() > FIRST_READ || matches!(bytes[0], b'\r' | b'\n') {
+    if bytes.is_empty() || bytes.len() >= FIRST_READ || matches!(bytes[0], b'\r' | b'\n') {
         return None;
     }
     let mut headers = [httparse::EMPTY_HEADER; MAX_LINES];
