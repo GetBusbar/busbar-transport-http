@@ -780,6 +780,12 @@ impl ServerSession {
         self.hub.lock().streams() + usize::from(self.fast.is_open())
     }
 
+    /// The bytes the fast path holds, unread, while a stream is open (test probe).
+    #[cfg(test)]
+    pub(crate) fn fast_held(&self) -> usize {
+        self.fast.held_len()
+    }
+
     /// Who holds the conn's shared state: the session itself, and while hyper's connection is up its serving
     /// task, its service and its label sink.
     #[cfg(test)]

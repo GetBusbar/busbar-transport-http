@@ -201,6 +201,12 @@ impl Fast {
         self.stream.is_some()
     }
 
+    /// The bytes held while a stream is open (test probe).
+    #[cfg(test)]
+    pub(crate) fn held_len(&self) -> usize {
+        self.pending.len()
+    }
+
     /// Bytes wait to be read.
     pub(crate) fn has_pending(&self) -> bool {
         !self.pending.is_empty()
