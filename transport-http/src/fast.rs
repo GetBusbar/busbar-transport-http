@@ -181,6 +181,27 @@ fn put(io: &mut MemStream, labels: &MemLabels, stream: u64, payload: bool, bytes
     let _ = Pin::new(io).poll_write(&mut cx, bytes);
 }
 
+/// Room for `more` bytes past `v`'s length. A block that must grow is copied into a new one and wiped
+/// before it is freed (hyper's wiping reserve): no freed block keeps a byte of what it held.
+fn grow_wiped(v: &mut Vec<u8>, more: usize) {
+    if v.capacity() - v.len() >= more {
+        return;
+    }
+    let mut grown = Vec::with_capacity(v.len().saturating_add(more).max(v.capacity() * 2));
+    grown.extend_from_slice(v);
+    v.zeroize();
+    *v = grown;
+}
+
+/// Wipes `v` and gives its block back.
+fn wipe_free(v: &mut Vec<u8>) {
+    v.zeroize();
+    *v = Vec::new();
+}
+
+/// The most bytes an encoded head adds to its lines (status line, framing lines, `date:`, the end).
+const HEAD_ROOM: usize = 256;
+
 impl Fast {
     pub(crate) fn new(io: MemStream, labels: MemLabels) -> Fast {
         Fast {
@@ -224,6 +245,7 @@ impl Fast {
     /// where hyper's connection (made once the stream is over) reads it, as it would have on hyper's path.
     pub(crate) fn hold(&mut self, mio: &mut MemIo, bytes: &[u8]) {
         if !self.piped && self.pending.len().saturating_add(bytes.len()) <= HOLD_MAX {
+            grow_wiped(&mut self.pending, bytes.len());
             self.pending.extend_from_slice(bytes);
             return;
         }
@@ -232,8 +254,7 @@ impl Fast {
             if !self.pending.is_empty() {
                 mio.feed(&self.pending);
             }
-            self.pending.zeroize();
-            self.pending = Vec::new();
+            wipe_free(&mut self.pending);
         }
         // An empty feed is the end of the conn: only bytes are fed here.
         if !bytes.is_empty() {
@@ -312,9 +333,9 @@ impl Fast {
             return;
         }
         self.armed = false;
-        self.buf = Vec::new();
-        self.held = Vec::new();
-        self.pending = Vec::new();
+        wipe_free(&mut self.buf);
+        wipe_free(&mut self.held);
+        wipe_free(&mut self.pending);
         self.ends = Vec::new();
         self.lines.shrink();
         if self.events.as_bytes().is_empty() {
@@ -474,7 +495,8 @@ impl Fast {
             // Kept until END; the body pieces of such a message are counted and dropped.
             s.ended = true;
             s.phase = Phase::Held(status);
-            self.held.clear();
+            self.held.zeroize();
+            grow_wiped(&mut self.held, bytes.len());
             self.held.extend_from_slice(bytes);
         } else {
             s.phase = Phase::Given {
@@ -648,6 +670,10 @@ impl Fast {
                     BodyLen::Unknown
                 };
                 let src = if held { &self.held[..] } else { head };
+                grow_wiped(
+                    &mut self.buf,
+                    (src.len() + HEAD_ROOM).saturating_sub(self.buf.len()),
+                );
                 let (spans, seen) = self.lines.split();
                 Some((
                     h1::encode_head(
@@ -668,6 +694,7 @@ impl Fast {
                     BodyLen::Known(text.len() as u64)
                 };
                 body = (!text.is_empty()).then_some(text);
+                grow_wiped(&mut self.buf, HEAD_ROOM.saturating_sub(self.buf.len()));
                 let (_, seen) = self.lines.split();
                 Some((
                     h1::encode_head(
@@ -750,6 +777,7 @@ impl Fast {
                 }
                 Enc::Chunked(_) => {
                     self.buf.clear();
+                    grow_wiped(&mut self.buf, 24);
                     h1::chunk_size(&mut self.buf, chunk.len());
                     put(&mut self.io, &self.labels, id, false, &self.buf);
                     put(&mut self.io, &self.labels, id, true, chunk);
@@ -769,6 +797,13 @@ impl Fast {
         // The trailers, when the request takes them and the head announced them.
         if let Some(trailers) = s.trailers.take() {
             if let (true, Enc::Chunked(Some(allowed))) = (s.te_trailers, &*enc) {
+                let need = trailers
+                    .iter()
+                    .map(|(name, value)| name.as_str().len() + value.len() + 4)
+                    .sum::<usize>()
+                    + 8;
+                self.buf.clear();
+                grow_wiped(&mut self.buf, need);
                 if h1::encode_trailers(&mut self.buf, allowed, trailers) {
                     put(&mut self.io, &self.labels, id, false, &self.buf);
                     self.labels.end(id, Ended::Flush);
@@ -950,5 +985,15 @@ impl Fast {
             }
         }
         Ok(())
+    }
+}
+
+/// The far end's bytes (held, or in a head read from them) and the heads this session encoded are wiped
+/// before their blocks are freed, as hyper wipes its buffers.
+impl Drop for Fast {
+    fn drop(&mut self) {
+        self.pending.zeroize();
+        self.buf.zeroize();
+        self.held.zeroize();
     }
 }
