@@ -525,9 +525,7 @@ pub(crate) async fn pump(
             Pin::new(&mut body).poll_frame(cx).map(Some)
         })
         .await;
-        let Some(frame) = next else {
-            return None;
-        };
+        let frame = next?;
         match frame {
             Some(Ok(frame)) => match frame.into_data() {
                 Ok(bytes) => {
