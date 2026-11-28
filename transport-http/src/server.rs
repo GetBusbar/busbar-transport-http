@@ -782,7 +782,7 @@ impl ServerSession {
     /// The streams this conn still holds a record for.
     #[cfg(test)]
     pub(crate) fn streams(&self) -> usize {
-        self.hub.lock().streams() + usize::from(self.fast.is_open())
+        self.hub.lock().streams() + self.fast.open_count()
     }
 
     /// The bytes the fast path holds, unread, while a stream is open (test probe).
@@ -809,11 +809,12 @@ impl ServerSession {
             if let Some(req) = h1::parse_request(bytes) {
                 if !self.hyper_grows && self.retire() {
                     self.read_tail(bytes);
-                    return self.fast_take(now, bytes, &req, out);
+                    return self.fast_take(now, bytes, &req, out, Call::Ingest);
                 }
             }
         }
-        self.hyper_ingest(now, bytes, false, true, false, out)
+        self.read_tail(bytes);
+        self.hyper_ingest(now, bytes, false, false, Call::Ingest, out)
     }
 
     /// The last four bytes read, after `bytes`.
@@ -829,17 +830,17 @@ impl ServerSession {
         if self.fast.over {
             return self.fast.finish(&mut self.mio, out, now, Call::Ingest);
         }
-        if self.fast.is_open() || self.fast.has_pending() {
-            // Read once the open stream is over (the pipelining refusal).
+        if self.fast.in_message() || self.fast.has_pending() {
+            // Read once the message in flight is whole.
             if bytes.is_empty() {
                 self.fast.hold_eof(&mut self.mio);
             } else {
                 self.fast.hold(&mut self.mio, bytes);
             }
-            if self.fast.is_open() {
+            if self.fast.in_message() {
                 return self.fast.finish(&mut self.mio, out, now, Call::Ingest);
             }
-            return self.fast_next(now, out);
+            return self.fast_next(now, out, Call::Ingest);
         }
         let f = &mut self.fast;
         if bytes.is_empty() {
@@ -849,54 +850,70 @@ impl ServerSession {
             return f.finish(&mut self.mio, out, now, Call::Ingest);
         }
         match h1::parse_request(bytes) {
-            Some(req) => self.fast_take(now, bytes, &req, out),
-            None => self.fall_back(now, bytes, false, false, out),
+            Some(req) => self.fast_take(now, bytes, &req, out, Call::Ingest),
+            None => self.fall_back(now, bytes, false, false, Call::Ingest, out),
         }
     }
 
-    /// Serves `req`, read whole from `bytes`, as the conn's next stream.
+    /// Serves `req`, read whole from `bytes`, as the conn's next stream, in the answer to `call`.
     fn fast_take(
         &mut self,
         now: u64,
         bytes: &[u8],
         req: &h1::Request,
         out: &mut impl Writer,
+        call: Call,
     ) -> Result<(), Fail> {
         // A request the fast path takes asks no upgrade: nothing is kept for one.
         self.raw = None;
         self.raw_overflow = false;
-        self.fast.take(bytes, req, self.tls, out)?;
-        self.fast.finish(&mut self.mio, out, now, Call::Ingest)
+        self.fast
+            .take(bytes, req, self.tls, call != Call::Ingest, out)?;
+        self.fast.finish(&mut self.mio, out, now, call)
     }
 
-    /// Reads what arrived while the last stream was open: a request the fast path takes, or hyper's.
-    fn fast_next(&mut self, now: u64, out: &mut impl Writer) -> Result<(), Fail> {
+    /// The end of a fast `emit`: when its message became whole and bytes wait, they are read in this call,
+    /// as hyper's dispatcher reads them the moment it is between messages.
+    fn fast_emitted(&mut self, now: u64, out: &mut impl Writer) -> Result<(), Fail> {
+        if self.fast.ready_for_next() {
+            return self.fast_next(now, out, Call::Emit);
+        }
+        self.fast.finish(&mut self.mio, out, now, Call::Emit)
+    }
+
+    /// Reads what arrived while the last message was in flight: a request the fast path takes, or hyper's.
+    fn fast_next(&mut self, now: u64, out: &mut impl Writer, call: Call) -> Result<(), Fail> {
         let eof = self.fast.eof;
         if self.fast.take_piped() {
             // Past hyper's read bound: the bytes (and the end, if it came) are in the pipe, for hyper.
-            return self.fall_back(now, &[], eof, true, out);
+            return self.fall_back(now, &[], eof, true, call, out);
         }
         let read = self.fast.take_pending();
         let answer = match h1::parse_request(&read) {
-            Some(req) => self.fast_take(now, &read, &req, out),
-            None => self.fall_back(now, &read, eof, false, out),
+            Some(req) => self.fast_take(now, &read, &req, out, call),
+            None => self.fall_back(now, &read, eof, false, call, out),
         };
         self.fast.wipe_pending(read);
         answer
     }
 
     /// The conn goes to hyper, made as the idle notice's next byte makes it: numbered after the fast
-    /// path's streams, and waiting for its next head since the fast path began to. `fed`: the bytes (and
-    /// the end, if it came) are in the conn's byte pipe already ([`Fast::hold`] past hyper's bound).
+    /// path's streams, waiting for its next head since the fast path began to, and holding each stream
+    /// whose end mark has not left. `fed`: the bytes (and the end, if it came) are in the conn's byte pipe
+    /// already ([`Fast::hold`] past hyper's bound).
     fn fall_back(
         &mut self,
         now: u64,
         bytes: &[u8],
         eof: bool,
         fed: bool,
+        call: Call,
         out: &mut impl Writer,
     ) -> Result<(), Fail> {
-        if !self.fast.drained(&mut self.mio, out)? {
+        if !self
+            .fast
+            .drained(&mut self.mio, out, call == Call::Ingest)?
+        {
             // What the fast path owes has no room in this answer: the bytes are read once it has left.
             if fed {
                 self.fast.keep_piped();
@@ -906,35 +923,33 @@ impl ServerSession {
                     self.fast.hold_eof(&mut self.mio);
                 }
             }
-            return self.fast.finish(&mut self.mio, out, now, Call::Ingest);
+            return self.fast.finish(&mut self.mio, out, now, call);
         }
         let highest = self.fast.highest;
         if let Some(retired) = self.retired.as_mut() {
             retired.since = self.fast.since;
             retired.http1 |= highest > 0;
         }
-        self.hub.lock().resume(highest);
+        let (events, wires) = self.fast.owed();
+        self.hub.lock().adopt(highest, events, Vec::new(), wires);
         self.fast.hand_over();
         // The bytes were counted into the tail as they arrived.
-        self.hyper_ingest(now, bytes, eof, false, fed, out)
+        self.hyper_ingest(now, bytes, eof, fed, call, out)
     }
 
-    /// hyper's `ingest`: `eof` follows `bytes`; `tail`: they are counted into the last bytes read here;
-    /// `fed`: they are in the conn's byte pipe already.
+    /// hyper's `ingest`: `eof` follows `bytes`; `fed`: they are in the conn's byte pipe already; `call`:
+    /// the call whose answer this is (an `emit` whose message became whole hands the conn over too).
     fn hyper_ingest(
         &mut self,
         now: u64,
         bytes: &[u8],
         eof: bool,
-        tail: bool,
         fed: bool,
+        call: Call,
         out: &mut impl Writer,
     ) -> Result<(), Fail> {
         if let Some(retired) = self.retired.take() {
             self.again(retired);
-        }
-        if tail {
-            self.read_tail(bytes);
         }
         if fed || bytes.len() >= h1::FIRST_READ || !self.hub.lock().quiet() {
             self.hyper_grows = true;
@@ -945,7 +960,7 @@ impl ServerSession {
                 self.mio.feed(&[]);
             }
         }
-        let answer = finish(&mut self.mio, &self.hub, out, now, Call::Ingest);
+        let answer = finish(&mut self.mio, &self.hub, out, now, call);
         if self.raw.is_some() || self.raw_overflow {
             // Ordinary requests need no capture, including bytes delivered in this very call.
             if !self.hub.lock().recording {
@@ -971,8 +986,8 @@ impl ServerSession {
         if self.fast_mode() {
             let http1 = self.retired.is_some_and(|r| r.http1);
             let f = &mut self.fast;
-            if !f.over && !f.is_open() && f.has_pending() {
-                return self.fast_next(now, out);
+            if f.ready_for_next() {
+                return self.fast_next(now, out, Call::Ingest);
             }
             // As hyper's connection made again by this call: its header timer runs, and may be due.
             f.arm(now, http1 || f.highest > 0);
@@ -1040,9 +1055,9 @@ impl ServerSession {
         match pieces {
             piece::CLOSE => {
                 if self.fast_mode() {
-                    // Nothing is in flight but what the answer's parts carry: every open stream ends
-                    // failed, whatever the reason.
-                    return self.fast.finish(&mut self.mio, out, now, Call::Goodbye);
+                    // As on hyper's path: CR_REVOKED ends the conn at once, any other reason lets the
+                    // message in flight finish.
+                    return self.fast.close(&mut self.mio, out, now, arg == CR_REVOKED);
                 }
                 // CR_REVOKED: the conn's credential or grant is gone, so nothing in flight may finish.
                 // Any other reason (CR_DRAIN) lets an answer being written finish.
@@ -1059,7 +1074,7 @@ impl ServerSession {
                 let text = blobs.first().copied().unwrap_or_default();
                 let status = refusal_status(arg)?;
                 self.fast.refuse(stream, arg, status)?;
-                self.fast.drive(now, &[], None, text);
+                self.fast.drive(now, stream, &[], None, text);
             }
             piece::REFUSE => {
                 self.refuse(stream, arg, blobs.first().copied().unwrap_or_default())?
@@ -1086,7 +1101,7 @@ impl ServerSession {
             _ => return Err(Fail::unsupported()),
         }
         if self.fast_mode() {
-            return self.fast.finish(&mut self.mio, out, now, Call::Emit);
+            return self.fast_emitted(now, out);
         }
         finish(&mut self.mio, &self.hub, out, now, Call::Emit)
     }
@@ -1134,8 +1149,8 @@ impl ServerSession {
         if pieces & piece::END != 0 || whole {
             self.fast.end(stream)?;
         }
-        self.fast.drive(now, head, body, &[]);
-        self.fast.finish(&mut self.mio, out, now, Call::Emit)
+        self.fast.drive(now, stream, head, body, &[]);
+        self.fast_emitted(now, out)
     }
 
     /// REFUSE: a status response with the text as its body when no head has gone out, else an abort. The

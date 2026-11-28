@@ -571,23 +571,72 @@ fn decode_chunked(
     }
 }
 
+/// hyper's adaptive read size (`ReadStrategy::Adaptive`): how many bytes its connection reads next, and
+/// whether one short read already asked for a smaller size.
+#[derive(Clone, Copy)]
+struct ReadSize {
+    next: usize,
+    decrease_now: bool,
+}
+
+impl ReadSize {
+    const FIRST: ReadSize = ReadSize {
+        next: READ_FIRST,
+        decrease_now: false,
+    };
+
+    /// hyper's `ReadStrategy::record`: a read that fills the size doubles it (up to the read buffer's
+    /// bound); a size shrinks to its lower power of two only after two reads in a row below that.
+    fn record(&mut self, bytes_read: usize) {
+        if bytes_read >= self.next {
+            self.next = self.next.saturating_mul(2).min(READ_MAX);
+            self.decrease_now = false;
+        } else {
+            let decr_to = (usize::MAX >> (self.next.leading_zeros() + 2)) + 1;
+            if bytes_read < decr_to {
+                if self.decrease_now {
+                    self.next = decr_to.max(READ_FIRST);
+                    self.decrease_now = false;
+                } else {
+                    self.decrease_now = true;
+                }
+            } else {
+                self.decrease_now = false;
+            }
+        }
+    }
+
+    /// hyper's connection reading `len` bytes that wait in the pipe: one read of the current size (or what
+    /// is left) at a time.
+    fn read_all(&mut self, mut len: usize) {
+        while len > 0 {
+            let n = self.next.min(len);
+            self.record(n);
+            len -= n;
+        }
+    }
+}
+
 /// An ingest at or past the request ceiling with no timer call between (hyper's timer fires in the same
 /// run as its connection reads the bytes): hyper's connection hands its exchange the answer's head and
 /// one body frame, cut where its read buffer ends, and then the exchange's sleep ends it. `old`: the
-/// bytes hyper had read before this call; the call's own it reads `READ_FIRST` at a time.
+/// bytes hyper had read before this call; `size`: its read size then, at which it reads the call's own.
 #[derive(Clone, Copy)]
 struct Late {
     old: usize,
+    size: ReadSize,
 }
 
 impl Late {
     /// Where hyper's read buffer ends when its decoder reads at `pos` (`total`: every byte here).
     fn buffered(self, pos: usize, total: usize) -> usize {
-        let end = if pos < self.old {
-            self.old
-        } else {
-            self.old + ((pos - self.old) / READ_FIRST + 1) * READ_FIRST
-        };
+        let mut end = self.old;
+        let mut size = self.size;
+        while end <= pos && end < total {
+            let n = size.next.min(total - end);
+            size.record(n);
+            end += n;
+        }
         end.min(total)
     }
 }
@@ -673,6 +722,8 @@ pub(crate) struct Dial {
     reqs: Vec<(u64, Wire)>,
     /// The far end's bytes read and not yet consumed (wiped as they are).
     rbuf: Vec<u8>,
+    /// hyper's read size after every byte the conn has read.
+    read_size: ReadSize,
     /// The far end shut its side.
     eof: bool,
     /// hyper's connection would be over: nothing is read or written again, and the next answer that may
@@ -706,6 +757,7 @@ impl Dial {
             ex: None,
             reqs: Vec::new(),
             rbuf: Vec::new(),
+            read_size: ReadSize::FIRST,
             eof: false,
             over: false,
             no_new: false,
@@ -1071,7 +1123,9 @@ impl Dial {
                     .is_some_and(|e| now >= e.deadline)
                     .then_some(Late {
                         old: self.rbuf.len(),
+                        size: self.read_size,
                     });
+                self.read_size.read_all(bytes.len());
                 if bytes.is_empty() {
                     self.eof = true;
                 } else {
