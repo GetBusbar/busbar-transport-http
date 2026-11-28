@@ -1,0 +1,100 @@
+# SPDX-License-Identifier: Apache-2.0
+# Cases for `busbar-plugin-conformance` (format busbar.conformance.cases/1), run in CI against the built
+# `busbar-transport-http-plugin` image (kind transport). They replace the former busbar-plugin-test conformance.rs.
+format = "busbar.conformance.cases/1"
+kind = "transport"
+
+[image]
+former_names = ["http"]
+
+# The image states both roles (FB_SERVER 1 | FB_CLIENT 2), its two initial listener slots (D_LISTENER_SLOT 0x0182)
+# and the two URL schemes it dials and serves (D_SCHEME 0x0183: head = port u32 LE, SCH_* flags u32 LE, then the scheme).
+[describe]
+name = "busbar-transport-http"
+facts = 3
+
+[[describe.items]]
+tag = 0x0182
+body = "listen"
+
+[[describe.items]]
+tag = 0x0182
+body = "admin_listen"
+
+[[describe.items]]
+tag = 0x0183
+body = { hex = "50 00 00 00 00 00 00 00 68 74 74 70" }
+
+[[describe.items]]
+tag = 0x0183
+body = { hex = "bb 01 00 00 01 00 00 00 68 74 74 70 73" }
+
+# The initial listener slots are explicit: an instance with the upstream http1-only key opens.
+[[open]]
+name = "an instance with advanced.upstream_http1_only opens"
+settings = { "advanced.upstream_http1_only" = true }
+expect = "ok"
+
+[[open]]
+name = "an empty bag opens"
+settings = {}
+expect = "ok"
+
+# The transport suite over the empty bag (the defaults), one case per way a request arrives:
+# an HTTP/1.1 GET; a POST with a declared body, head and body in two reads; the h2 client preface, an empty SETTINGS
+# frame, then HEADERS on stream 1 (END_HEADERS | END_STREAM) holding `:method GET`, `:scheme http`, `:path /`,
+# `:authority test`.
+[[transport]]
+name = "the transport suite passes"
+settings = {}
+
+[[transport.cases]]
+role = "server"
+alpn = "http/1.1"
+input = ["GET /x/entries HTTP/1.1\r\nhost: peer.test\r\n\r\n"]
+streams = 1
+
+[[transport.cases]]
+role = "server"
+alpn = "http/1.1"
+input = ["POST /xx/echo HTTP/1.1\r\nhost: peer.test\r\ncontent-length: 2\r\n\r\n", "hi"]
+streams = 1
+
+[[transport.cases]]
+role = "server"
+alpn = "h2"
+input = [{ hex = "50 52 49 20 2a 20 48 54 54 50 2f 32 2e 30 0d 0a 0d 0a 53 4d 0d 0a 0d 0a 00 00 00 04 00 00 00 00 00 00 00 09 01 05 00 00 00 01 82 86 84 41 04 74 65 73 74" }]
+streams = 1
+
+# The suite over a bag that sets every key.
+[[transport]]
+name = "the transport suite passes with every key set"
+settings = { "advanced.upstream_http1_only" = true, "limits.upstream_request_timeout_secs" = 30, "limits.request_body_max_bytes" = 1048576 }
+
+[[transport.cases]]
+role = "server"
+alpn = "http/1.1"
+input = ["GET /x/entries HTTP/1.1\r\nhost: peer.test\r\n\r\n"]
+streams = 1
+
+# A current bag is canonical already: `open` writes nothing back (no 1.5.5 config can hold a transport instance).
+[[migrate]]
+name = "an empty bag settles nothing"
+bag = {}
+expect = { settled = {} }
+
+[[migrate]]
+name = "a bag with upstream h2 prior knowledge settles nothing"
+bag = { "advanced.upstream_h2_prior_knowledge" = true }
+expect = { settled = {} }
+
+[[migrate]]
+name = "a bag with the body ceiling settles nothing"
+bag = { "limits.request_body_max_bytes" = 4096 }
+expect = { settled = {} }
+
+# A key this plugin does not know is an unknown setting (REFUSED R_CONFIG), never a newer one to convert.
+[[migrate]]
+name = "an unknown key is refused"
+bag = { policy = "cheapest" }
+expect = { refused = "R_CONFIG" }

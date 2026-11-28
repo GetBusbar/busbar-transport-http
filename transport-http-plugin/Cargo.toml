@@ -27,10 +27,7 @@ workspace = true
 [dependencies]
 # THE LOGIC, same repo: its `PLUGIN` is the header this image exports.
 busbar-transport-http = { path = "../transport-http" }
-busbar-plugin-abi = { workspace = true }
-
-[dev-dependencies]
-busbar-plugin-test = { workspace = true }
+busbar-plugin-sdk = { workspace = true }
 
 [package.metadata.busbar.test-artifacts]
 cdylib = ["BUSBAR_PLUGIN_CDYLIB"]

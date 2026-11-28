@@ -3,7 +3,7 @@
 
 //! The helper's `MemIo` (the labelled output model) releases everything a conn allocated when its last
 //! handle is dropped, and the far end's bytes it held are wiped before they are released. Ported from the
-//! engine's `busbar-plugin-abi` `tests/memio_release.rs` when that MemIo was cut (WIRE-022 / E-MEMIO): the
+//! engine's `busbar-plugin-sdk` `tests/memio_release.rs` when that MemIo was cut (WIRE-022 / E-MEMIO): the
 //! same four properties, asserted on the conn transports now run. Counted with the allocation watch on this
 //! thread only: what the scope allocated and did not free is what a dropped conn leaves held.
 #![forbid(unsafe_code)]
@@ -13,9 +13,9 @@ use std::mem::MaybeUninit;
 use std::pin::Pin;
 use std::time::Duration;
 
-use busbar_plugin_abi::memio::records::{Buf, END_FAILED, END_FLUSH, END_SHUTDOWN};
-use busbar_plugin_abi::memio::{Ended, MemIo, MemStream, Ran, Shape};
-use busbar_plugin_test::{Freed, Watch};
+use busbar_plugin_sdk::ffi::test_watch::{Freed, Watch};
+use busbar_plugin_sdk::memio::records::{Buf, END_FAILED, END_FLUSH, END_SHUTDOWN};
+use busbar_plugin_sdk::memio::{Ended, MemIo, MemStream, Ran, Shape};
 use hyper::rt::{Read, ReadBuf};
 
 #[global_allocator]

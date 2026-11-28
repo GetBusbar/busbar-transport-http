@@ -7,10 +7,10 @@
 //! call by call; every answer is written into storage the test funded before the count, and nothing is read
 //! back until the count is over, so only the session's own blocks are counted.
 
-use busbar_plugin_abi::memio::records::piece;
-use busbar_plugin_abi::records::{tag as generic, Fixed, Records, Reply, U32Rec, Writer};
-use busbar_plugin_abi::transport::tag;
-use busbar_plugin_test::Watch;
+use busbar_plugin_sdk::ffi::test_watch::Watch;
+use busbar_plugin_sdk::memio::records::piece;
+use busbar_plugin_sdk::records::{tag as generic, Fixed, Records, Reply, U32Rec, Writer};
+use busbar_plugin_sdk::transport::tag;
 
 use crate::server::ServerSession;
 

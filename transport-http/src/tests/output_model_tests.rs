@@ -2,20 +2,20 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! THE BOUNDARY TEST, plugin side: this image's sessions driven as the engine drives them, with every answer
-//! read by the reference host (`busbar_plugin_abi::memio::reference::Checker`), which applies rules L1 to
+//! read by the reference host (`busbar_plugin_sdk::memio::reference::Checker`), which applies rules L1 to
 //! L7 and L9 of the output model record by record. The image proves alone here, with no engine; the engine's
 //! adapter proves alone against the reference transport; the boot test then only confirms that the two meet.
 //!
 //! The first case is the first slice: `GET /healthz` on an HTTP/1.1 conn, answered 200 with a two-byte body.
 //! Rule L8 (which no record can show) is proven by reading the wire so far with the END piece withheld.
 
-use busbar_plugin_abi::memio::records::{
+use busbar_plugin_sdk::memio::records::{
     piece, Answer, Rec, END_FAILED, END_FLUSH, END_NO_BODY, RESET_NOT_PROCESSED, S_MULTIPLEX,
     WIRE_CONTROL, WIRE_PAYLOAD,
 };
-use busbar_plugin_abi::memio::reference::{Breach, Checker};
-use busbar_plugin_abi::records::{tag as generic, Reply, U32Rec, U64Rec, Writer};
-use busbar_plugin_abi::transport::SH_END_STREAM;
+use busbar_plugin_sdk::memio::reference::{Breach, Checker};
+use busbar_plugin_sdk::records::{tag as generic, Reply, U32Rec, U64Rec, Writer};
+use busbar_plugin_sdk::transport::SH_END_STREAM;
 
 use crate::client::ClientSession;
 use crate::server::ServerSession;
@@ -565,8 +565,8 @@ fn h2_completed_response_waiting_for_credit_does_not_time_out() {
     let id = empty_h2_request(&mut d);
     d.ingest(&h2_frame(1, 4, 1, &[0x88]));
     let ended = d.ingest(&h2_frame(0, 1, 1, b"ok"));
-    assert!(busbar_plugin_abi::records::Records::new(ended.as_bytes())
-        .any(|rec| rec.expect("record").tag == busbar_plugin_abi::transport::tag::STREAM_END));
+    assert!(busbar_plugin_sdk::records::Records::new(ended.as_bytes())
+        .any(|rec| rec.expect("record").tag == busbar_plugin_sdk::transport::tag::STREAM_END));
     let mut out = Reply::new();
     d.session
         .timer(2_000_000_000, &mut out)
@@ -615,8 +615,8 @@ fn h2_peer_cancel_after_request_end_releases_outstanding_credit_task() {
     opening.extend(head);
     s.ingest(&opening);
     let ended = s.ingest(&h2_frame(0, 1, 1, b"request body"));
-    assert!(busbar_plugin_abi::records::Records::new(ended.as_bytes())
-        .any(|rec| rec.expect("record").tag == busbar_plugin_abi::transport::tag::STREAM_END));
+    assert!(busbar_plugin_sdk::records::Records::new(ended.as_bytes())
+        .any(|rec| rec.expect("record").tag == busbar_plugin_sdk::transport::tag::STREAM_END));
     assert_eq!(
         s.session.streams(),
         1,
@@ -751,8 +751,8 @@ fn consumed_is_refused_by_a_session_that_stated_no_multiplexing() {
 /// number is compared here, so a contract that moves one fails this test by name instead of failing the boot.
 #[test]
 fn numbers_match_the_contract() {
-    use busbar_plugin_abi::memio::records::{self as r, tag as rt};
-    use busbar_plugin_abi::transport::{self as t, tag as ct};
+    use busbar_plugin_sdk::memio::records::{self as r, tag as rt};
+    use busbar_plugin_sdk::transport::{self as t, tag as ct};
 
     assert_eq!(rt::WIRE_PART, ct::WIRE_PART);
     assert_eq!(rt::WIRE_END, ct::WIRE_END);
@@ -850,7 +850,7 @@ fn numbers_match_the_contract() {
 }
 
 /// A contract record as its bytes: written as a record's body and read back.
-fn zerocopy_bytes<T: busbar_plugin_abi::records::Pod>(v: &T) -> Vec<u8> {
+fn zerocopy_bytes<T: busbar_plugin_sdk::records::Pod>(v: &T) -> Vec<u8> {
     let mut w = Reply::new();
     w.put_pod(0x0100, v).expect("fits");
     let size = std::mem::size_of::<T>();
@@ -911,14 +911,14 @@ fn first_upgrade_capture(chunks: &[&[u8]]) -> (ServerSession, Reply) {
 fn first_upgrade_emit(
     session: &mut ServerSession,
     out: &mut Reply,
-) -> Result<(), busbar_plugin_abi::fail::Fail> {
+) -> Result<(), busbar_plugin_sdk::fail::Fail> {
     let head = status(101, &[]);
     session.emit(100, 1, piece::HEAD, (0, 0), &[head.as_bytes()], out)
 }
 
 fn assert_first_upgrade_leftover(out: &Reply, expected: &[u8]) {
-    use busbar_plugin_abi::kinds::transport::transport::tag;
-    use busbar_plugin_abi::records::Records;
+    use busbar_plugin_sdk::kinds::transport::transport::tag;
+    use busbar_plugin_sdk::records::Records;
     let records: Vec<_> = Records::new(out.as_bytes())
         .map(|rec| rec.expect("valid record"))
         .collect();
@@ -952,7 +952,7 @@ fn first_upgrade_head_size_does_not_consume_leftover_capacity() {
 
 #[test]
 fn first_upgrade_leftover_exact_limit_and_sticky_overflow() {
-    use busbar_plugin_abi::fail::failed::F_LIMIT;
+    use busbar_plugin_sdk::fail::failed::F_LIMIT;
     let head = b"GET / HTTP/1.1\r\nhost: t\r\nupgrade: websocket\r\nconnection: upgrade\r\n\r\n";
     let payload = vec![b'x'; 64 * 1024];
     let (mut session, mut out) = first_upgrade_capture(&[head, &payload]);
@@ -1048,7 +1048,7 @@ fn a_failed_exchange_errors_its_request_body_out() {
     use crate::hub::{Hub, OutBody, OutQueue, RESET_TIMEOUT};
     use std::task::{Context, Poll, Waker};
 
-    let mio = busbar_plugin_abi::memio::MemIo::new();
+    let mio = busbar_plugin_sdk::memio::MemIo::new();
     let hub = Hub::new(mio.executor(), mio.labels());
     let id = {
         let mut st = hub.lock();

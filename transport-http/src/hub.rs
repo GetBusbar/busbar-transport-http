@@ -22,21 +22,21 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker};
 
-use busbar_plugin_abi::fail::{
+use busbar_plugin_sdk::fail::{
     failed::{F_LIMIT, F_PROTOCOL},
     refused::R_NOT_FOUND,
     Fail,
 };
-use busbar_plugin_abi::kinds::transport::transport::{
+use busbar_plugin_sdk::kinds::transport::transport::{
     tag, CloseRec, StreamBody, StreamFlow, StreamHead, WakeAt, CLOSE_GRACEFUL, RESET_STALLED,
     SH_END_STREAM,
 };
-use busbar_plugin_abi::memio::records::{
+use busbar_plugin_sdk::memio::records::{
     self, SessionRec, StreamReset, WireEnd, END_FAILED, END_FLUSH, END_NO_BODY, END_SHUTDOWN,
     S_MULTIPLEX, WIRE_CONTROL, WIRE_PAYLOAD,
 };
-use busbar_plugin_abi::memio::{Ended, MemExec, MemIo, MemLabels, Ran, Shape};
-use busbar_plugin_abi::records::{Full, Reply, U32Rec, Writer};
+use busbar_plugin_sdk::memio::{Ended, MemExec, MemIo, MemLabels, Ran, Shape};
+use busbar_plugin_sdk::records::{Full, Reply, U32Rec, Writer};
 use bytes::{Buf, Bytes};
 use http::HeaderMap;
 use http_body::{Body, Frame, SizeHint};

@@ -5,7 +5,7 @@
 
 use std::{collections::BTreeSet, time::Duration};
 
-use busbar_plugin_abi::fail::refused::R_CONFIG;
+use busbar_plugin_sdk::fail::refused::R_CONFIG;
 
 use crate::settings::{load, offer_for, Settings};
 

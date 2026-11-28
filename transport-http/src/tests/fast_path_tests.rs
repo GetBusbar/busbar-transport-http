@@ -12,11 +12,11 @@
 //!   of hyper's `date:` line aside, which is the wall clock): wire bytes, labels, end marks, events,
 //!   WAKE_AT and CLOSE. Failures must be the same failure.
 
-use busbar_plugin_abi::kinds::transport::transport::{
+use busbar_plugin_sdk::kinds::transport::transport::{
     CR_REVOKED, E_REFUSE_HEAD_SENT, SH_END_STREAM,
 };
-use busbar_plugin_abi::memio::records::piece;
-use busbar_plugin_abi::records::{tag as generic, Records, Reply, U32Rec, Writer};
+use busbar_plugin_sdk::memio::records::piece;
+use busbar_plugin_sdk::records::{tag as generic, Records, Reply, U32Rec, Writer};
 
 use crate::hub::cost;
 use crate::server::ServerSession;
@@ -107,7 +107,7 @@ fn records(answer: &[u8]) -> Vec<(u16, Vec<u8>)> {
 }
 
 /// What one call answered: its records, or the failure's code and text.
-fn answered(result: Result<(), busbar_plugin_abi::fail::Fail>, out: &Reply) -> String {
+fn answered(result: Result<(), busbar_plugin_sdk::fail::Fail>, out: &Reply) -> String {
     match result {
         Ok(()) => format!("{:?}", records(out.as_bytes())),
         Err(fail) => format!("FAIL {} {fail:?}", fail.code()),

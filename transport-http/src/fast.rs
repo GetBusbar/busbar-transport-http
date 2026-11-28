@@ -16,16 +16,16 @@
 use std::pin::Pin;
 use std::task::{Context, Waker};
 
-use busbar_plugin_abi::fail::{failed::F_PROTOCOL, refused, Fail};
-use busbar_plugin_abi::kinds::transport::transport::{
+use busbar_plugin_sdk::fail::{failed::F_PROTOCOL, refused, Fail};
+use busbar_plugin_sdk::kinds::transport::transport::{
     tag, CloseRec, StreamBody, StreamFlow, StreamHead, WakeAt, CLOSE_GRACEFUL, E_REFUSE_HEAD_SENT,
     SH_END_STREAM,
 };
-use busbar_plugin_abi::memio::records::{
+use busbar_plugin_sdk::memio::records::{
     StreamReset, WireEnd, END_FAILED, WIRE_CONTROL, WIRE_PAYLOAD,
 };
-use busbar_plugin_abi::memio::{Ended, MemIo, MemLabels, MemStream, Shape};
-use busbar_plugin_abi::records::{Reply, Writer};
+use busbar_plugin_sdk::memio::{Ended, MemIo, MemLabels, MemStream, Shape};
+use busbar_plugin_sdk::records::{Reply, Writer};
 use http::{HeaderMap, StatusCode};
 use hyper::rt::Write as _;
 use zeroize::Zeroize;
