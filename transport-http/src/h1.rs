@@ -19,8 +19,8 @@ use std::cell::RefCell;
 use std::io::Write as _;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use busbar_plugin_abi::fail::{refused::R_INVALID, Fail};
-use busbar_plugin_abi::records::{tag as generic, Full, Records, U32Rec, Writer};
+use busbar_plugin_sdk::fail::{refused::R_INVALID, Fail};
+use busbar_plugin_sdk::records::{tag as generic, Full, Records, U32Rec, Writer};
 use http::{HeaderMap, HeaderName, StatusCode};
 
 /// The most bytes hyper's first read of a conn takes (its read buffer's first size). A request shorter

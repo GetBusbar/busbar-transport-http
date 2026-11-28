@@ -25,19 +25,19 @@
 //! connection does after the answer (a byte past the answer on an idle conn, the end of the conn). A failure
 //! is hyper's: STREAM_RESET with RESET_PROTOCOL, and the conn is over.
 
-use busbar_plugin_abi::fail::{
+use busbar_plugin_sdk::fail::{
     failed::{F_LIMIT, F_PROTOCOL},
     refused, Fail,
 };
-use busbar_plugin_abi::kinds::transport::transport::{
+use busbar_plugin_sdk::kinds::transport::transport::{
     tag, CloseRec, StreamBody, StreamFlow, StreamHead, WakeAt, CLOSE_GRACEFUL, CR_REVOKED,
     SH_END_STREAM,
 };
-use busbar_plugin_abi::memio::records::{
+use busbar_plugin_sdk::memio::records::{
     self, piece, StreamReset, WireEnd, END_FAILED, WIRE_CONTROL, WIRE_PAYLOAD,
 };
-use busbar_plugin_abi::memio::{Ended, MemIo, MemLabels, MemStream, Shape};
-use busbar_plugin_abi::records::{tag as generic, Full, Records, Reply, U32Rec, U64Rec, Writer};
+use busbar_plugin_sdk::memio::{Ended, MemIo, MemLabels, MemStream, Shape};
+use busbar_plugin_sdk::records::{tag as generic, Full, Records, Reply, U32Rec, U64Rec, Writer};
 use zeroize::Zeroize;
 
 use crate::fast::{grow_wiped, put, wipe_free, HOLD_MAX};

@@ -5,8 +5,8 @@
 //! (H_METHOD, H_PATH, H_AUTHORITY, H_SCHEME or H_STATUS, then PAIR*, plus the core-written H_BUDGET_NS and
 //! H_BODY_LEN on a dial) and PAIR trailers.
 
-use busbar_plugin_abi::fail::{refused::R_INVALID, Fail};
-use busbar_plugin_abi::records::{tag as generic, Full, Records, Reply, U32Rec, U64Rec, Writer};
+use busbar_plugin_sdk::fail::{refused::R_INVALID, Fail};
+use busbar_plugin_sdk::records::{tag as generic, Full, Records, Reply, U32Rec, U64Rec, Writer};
 use http::{HeaderMap, HeaderName, HeaderValue};
 
 fn invalid(text: &'static str) -> Fail {

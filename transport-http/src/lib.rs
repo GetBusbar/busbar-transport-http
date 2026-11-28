@@ -45,14 +45,14 @@ pub mod settings;
 mod target;
 mod wire;
 
-use busbar_plugin_abi::fail::{refused::R_UNSUPPORTED, Fail};
-use busbar_plugin_abi::host::{Host, HostExt};
-use busbar_plugin_abi::need::ChainBytes;
-use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
-use busbar_plugin_abi::records::{tag as generic, Out, Writer};
-use busbar_plugin_abi::transport::ConnInfo;
-use busbar_plugin_abi::types::{Bytes, Slice};
-use busbar_plugin_abi::{transport, Transport};
+use busbar_plugin_sdk::fail::{refused::R_UNSUPPORTED, Fail};
+use busbar_plugin_sdk::host::{Host, HostExt};
+use busbar_plugin_sdk::need::ChainBytes;
+use busbar_plugin_sdk::plugin::{Describe, Endpoints, Open};
+use busbar_plugin_sdk::records::{tag as generic, Out, Writer};
+use busbar_plugin_sdk::transport::ConnInfo;
+use busbar_plugin_sdk::types::{Bytes, Slice};
+use busbar_plugin_sdk::{transport, Transport};
 
 use crate::client::ClientSession;
 use crate::hub::put_taken;
@@ -217,7 +217,7 @@ impl Open for Http {
     }
 }
 
-busbar_plugin_abi::plugin!(Transport, Http, former_names: "http");
+busbar_plugin_sdk::plugin!(Transport, Http, former_names: "http");
 
 #[cfg(test)]
 #[path = "tests/dial_fast_path_tests.rs"]

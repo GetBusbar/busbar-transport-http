@@ -16,10 +16,10 @@
 //!   sealed marks, end marks, NO_NEW_STREAMS, BUSY, WAKE_AT, CLOSE) is compared as written. Failures must
 //!   be the same failure.
 
-use busbar_plugin_abi::kinds::transport::transport::{CR_DRAIN, CR_REVOKED, SH_END_STREAM};
-use busbar_plugin_abi::memio::records::piece;
-use busbar_plugin_abi::records::{tag as generic, Fixed, Records, Reply, U64Rec, Writer};
-use busbar_plugin_abi::transport::tag;
+use busbar_plugin_sdk::kinds::transport::transport::{CR_DRAIN, CR_REVOKED, SH_END_STREAM};
+use busbar_plugin_sdk::memio::records::piece;
+use busbar_plugin_sdk::records::{tag as generic, Fixed, Records, Reply, U64Rec, Writer};
+use busbar_plugin_sdk::transport::tag;
 
 use crate::client::ClientSession;
 use crate::hub::cost;
@@ -151,11 +151,11 @@ fn records(answer: &[u8]) -> Vec<(u16, Vec<u8>)> {
 }
 
 /// What one call answered: its records, or the failure's code and text.
-fn answered(result: Result<(), busbar_plugin_abi::fail::Fail>, out: &Reply) -> String {
+fn answered(result: Result<(), busbar_plugin_sdk::fail::Fail>, out: &Reply) -> String {
     answered_bytes(result, out.as_bytes())
 }
 
-fn answered_bytes(result: Result<(), busbar_plugin_abi::fail::Fail>, out: &[u8]) -> String {
+fn answered_bytes(result: Result<(), busbar_plugin_sdk::fail::Fail>, out: &[u8]) -> String {
     match result {
         Ok(()) => format!("{:?}", records(out)),
         Err(fail) => format!("FAIL {} {fail:?}", fail.code()),
@@ -179,7 +179,7 @@ fn call_into(
     now: u64,
     c: &Call,
     out: &mut impl Writer,
-) -> Result<(), busbar_plugin_abi::fail::Fail> {
+) -> Result<(), busbar_plugin_sdk::fail::Fail> {
     match c {
         Call::Ingest(bytes) => s.ingest(now, bytes, out),
         Call::Eof => s.ingest(now, &[], out),

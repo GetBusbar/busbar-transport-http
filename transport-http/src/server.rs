@@ -34,13 +34,13 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use busbar_plugin_abi::fail::{failed::F_LIMIT, refused, Fail};
-use busbar_plugin_abi::kinds::transport::transport::{
+use busbar_plugin_sdk::fail::{failed::F_LIMIT, refused, Fail};
+use busbar_plugin_sdk::kinds::transport::transport::{
     tag, StreamFlow, CR_REVOKED, E_REFUSE_HEAD_SENT, SH_END_STREAM,
 };
-use busbar_plugin_abi::memio::records::{piece, SessionRec};
-use busbar_plugin_abi::memio::{MemIo, MemStream};
-use busbar_plugin_abi::records::{Reply, Scratch, Writer};
+use busbar_plugin_sdk::memio::records::{piece, SessionRec};
+use busbar_plugin_sdk::memio::{MemIo, MemStream};
+use busbar_plugin_sdk::records::{Reply, Scratch, Writer};
 use bytes::Bytes;
 use http::{HeaderValue, Method, Request, Response, StatusCode};
 use hyper::body::{Body as _, Incoming};
@@ -1285,7 +1285,7 @@ impl ServerSession {
 #[cfg(test)]
 mod abandonment_tests {
     use super::*;
-    use busbar_plugin_abi::records::{tag as generic, U32Rec};
+    use busbar_plugin_sdk::records::{tag as generic, U32Rec};
 
     #[test]
     fn dropping_accepted_session_releases_held_204_hub() {

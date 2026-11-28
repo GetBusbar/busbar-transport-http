@@ -4,7 +4,7 @@
 //! Heads between hyper's types and the kind's records: an accepted request's head records, a dial's response
 //! head, trailer pairs, and core's heads read back.
 
-use busbar_plugin_abi::records::{tag as generic, Records, Reply, U32Rec, U64Rec, Writer};
+use busbar_plugin_sdk::records::{tag as generic, Records, Reply, U32Rec, U64Rec, Writer};
 
 use crate::wire::{
     pairs, read_pairs, read_request_head, read_response_head, request_head, response_head,

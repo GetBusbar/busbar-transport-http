@@ -4,9 +4,9 @@
 //! Whole sessions, driven as core drives them (`begin`, `ingest`, `emit`, `timer`) with the answer written into
 //! a `Reply` and read back record by record. The time every call states is the test's own.
 
-use busbar_plugin_abi::memio::records::piece;
-use busbar_plugin_abi::records::{tag as generic, Records, Reply, U32Rec, Writer};
-use busbar_plugin_abi::transport::{tag, SH_END_STREAM};
+use busbar_plugin_sdk::memio::records::piece;
+use busbar_plugin_sdk::records::{tag as generic, Records, Reply, U32Rec, Writer};
+use busbar_plugin_sdk::transport::{tag, SH_END_STREAM};
 
 // The pieces, under the names these tests were written with: each is now one member of `emit`'s set.
 const E_HEAD: u32 = piece::HEAD;
@@ -576,7 +576,7 @@ fn a_dialled_body_states_its_length_and_follows_the_head() {
         .expect("fits");
     head.put_pod(
         generic::H_BODY_LEN,
-        &busbar_plugin_abi::records::U64Rec { value: 2 },
+        &busbar_plugin_sdk::records::U64Rec { value: 2 },
     )
     .expect("fits");
     let (mut s, mut wire) = dialled("http/1.1", true, 0, &head);
@@ -647,11 +647,11 @@ fn a_body_larger_than_an_answer_arrives_once() {
             }
         }
     };
-    let mut out = busbar_plugin_abi::records::Fixed::new(&mut room);
+    let mut out = busbar_plugin_sdk::records::Fixed::new(&mut room);
     s.ingest(2, &request, &mut out).expect("ingest");
     take(out.as_bytes());
     for now in 3..200 {
-        let mut out = busbar_plugin_abi::records::Fixed::new(&mut room);
+        let mut out = busbar_plugin_sdk::records::Fixed::new(&mut room);
         s.timer(now, &mut out).expect("timer");
         take(out.as_bytes());
     }
@@ -739,7 +739,7 @@ fn an_unknown_server_alpn_is_rejected() {
 /// The HTTP/2 request watermark includes implicitly closed lower odd IDs, but never even IDs.
 #[test]
 fn an_h2_server_rejects_even_ids_below_its_request_watermark() {
-    use busbar_plugin_abi::fail::refused::R_NOT_FOUND;
+    use busbar_plugin_sdk::fail::refused::R_NOT_FOUND;
 
     let mut s = accepted(1);
     let mut opening =
@@ -990,7 +990,7 @@ fn an_idle_conn_keeps_the_deadline_of_its_next_head() {
 /// The notice is stream 0 with nothing else; a dialled conn is never sent it.
 #[test]
 fn the_idle_notice_is_refused_off_its_shape_and_on_a_dial() {
-    use busbar_plugin_abi::fail::refused::R_INVALID;
+    use busbar_plugin_sdk::fail::refused::R_INVALID;
     let mut s = accepted(1);
     served_once(&mut s);
     let mut out = Reply::new();
@@ -1179,7 +1179,7 @@ fn open_post(settings: Settings, alpn: &str, body_len: Option<u64>) -> (ClientSe
     if let Some(n) = body_len {
         head.put_pod(
             generic::H_BODY_LEN,
-            &busbar_plugin_abi::records::U64Rec { value: n },
+            &busbar_plugin_sdk::records::U64Rec { value: n },
         )
         .expect("fits");
     }
@@ -1294,7 +1294,7 @@ fn an_h1_body_without_a_length_stays_chunked_and_bounded_over_the_whole_exchange
 // credential or grant is gone) must end the stream without its body completing; CR_DRAIN lets it finish.
 // The bound the client sees the end within: the CLOSE call itself and one timer pump after it (no timer wait).
 
-use busbar_plugin_abi::kinds::transport::transport::{CR_DRAIN, CR_REVOKED};
+use busbar_plugin_sdk::kinds::transport::transport::{CR_DRAIN, CR_REVOKED};
 
 /// The engine's CLOSE for the conn (stream 0, the reason as the argument): what it wrote, record by record.
 fn close(s: &mut ServerSession, now: u64, reason: u32) -> Answer {
@@ -1422,7 +1422,7 @@ fn a_sized_h2_body_given_before_its_end_is_one_data_with_end_stream() {
 
 #[test]
 fn h2_internal_fault_after_the_response_head_sends_internal_error() {
-    use busbar_plugin_abi::kinds::transport::transport::E_REFUSE_HEAD_SENT;
+    use busbar_plugin_sdk::kinds::transport::transport::E_REFUSE_HEAD_SENT;
 
     let (mut s, _) = h2_conn();
     held(&mut s, 1);
@@ -1879,7 +1879,7 @@ fn an_over_ceiling_body_with_the_head_fails_without_opening_an_exchange() {
             &mut out,
         )
         .expect_err("a body over the ceiling is refused");
-    assert_eq!(fail.code(), busbar_plugin_abi::fail::failed::F_LIMIT);
+    assert_eq!(fail.code(), busbar_plugin_sdk::fail::failed::F_LIMIT);
 
     let mut out = Reply::new();
     s.emit(
