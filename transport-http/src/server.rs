@@ -525,9 +525,7 @@ pub(crate) async fn pump(
             Pin::new(&mut body).poll_frame(cx).map(Some)
         })
         .await;
-        let Some(frame) = next else {
-            return None;
-        };
+        let frame = next?;
         match frame {
             Some(Ok(frame)) => match frame.into_data() {
                 Ok(bytes) => {
@@ -544,10 +542,14 @@ pub(crate) async fn pump(
                     }
                 }
             },
-            Some(Err(_)) => {
+            Some(Err(error)) => {
+                let code = std::error::Error::source(&error)
+                    .and_then(|source| source.downcast_ref::<h2::Error>())
+                    .and_then(h2::Error::reason)
+                    .map_or(RESET_PROTOCOL, u32::from);
                 hub.tell(Event::Reset {
                     stream: id,
-                    code: RESET_PROTOCOL,
+                    code,
                     flags: 0,
                 });
                 return None;
@@ -939,7 +941,10 @@ impl ServerSession {
         let empty = head
             .headers
             .get(http::header::CONTENT_LENGTH)
-            .is_some_and(|v| v.as_bytes() == b"0");
+            .is_some_and(|v| {
+                let bytes = v.as_bytes();
+                !bytes.is_empty() && bytes.iter().all(|byte| *byte == b'0')
+            });
         let complete_alone = bodiless(status) || served.head_method || empty;
         let mut resp = Response::new(OutBody::new(self.hub.clone(), stream, true));
         *resp.status_mut() = status;
