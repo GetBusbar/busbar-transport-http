@@ -44,7 +44,6 @@ zeroize = { workspace = true }
 workspace = true
 
 [dev-dependencies]
-busbar-plugin-sdk = { workspace = true, features = ["test-support"] }
 serde_json = { workspace = true }
 # THE REQUEST TARGET'S 1.5.5 BYTES (`src/tests/target_tests.rs`): the URL parser 1.5.5's client serialised every
 # upstream path with, compared against the encoder. Dev-only.

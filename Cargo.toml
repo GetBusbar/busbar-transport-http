@@ -6,7 +6,7 @@
 # One repo per plugin, every repo a twin: this workspace ships two crates, the logic (the rlib a
 # busbar build links) and the thin cdylib that packages it as a droppable `kind: transport` plugin
 # (crate `busbar-transport-http-plugin`); a third member, `transport-reference`, is a test image only.
-# Its only busbar dependency is busbar-plugin-sdk; its dev-dependency row adds only the sdk feature `test-support` (the allocation watch) for ordinary linked and
+# Its only busbar dependency is busbar-plugin-sdk and it has no busbar dev-dependency (conformance runs in CI from testing/conformance/cases.toml); for ordinary linked and
 # dropped-in tests. All Git dependencies on GetBusbar/busbar are pinned to a landed engine rev; no sibling-checkout path dependency ships in any manifest.
 #
 # THIRD-PARTY VERSIONS ARE THE FLEET'S, NOT THIS REPO'S. The table below is busbar's own root
@@ -27,7 +27,7 @@ members = [
 ]
 
 # Member features that only a test build may enable (ci/plugin-checks check 4): none. The test-only
-# busbar edge is the sdk feature `test-support` on the dev-dependency row; the plugin crate's `dropped-in` feature is the shipped export.
+# busbar edge is a dev-dependency (none); the plugin crate's `dropped-in` feature is the shipped export.
 [workspace.metadata.busbar]
 test-only-features = []
 
@@ -59,7 +59,7 @@ large_stack_arrays = "deny"
 large_futures = "deny"
 
 [workspace.dependencies]
-busbar-plugin-sdk = { git = "https://github.com/GetBusbar/busbar.git", rev = "9407440ff0ebce8233c64241cf0f4b31c4c52f67", version = "=1.6.0-rc.2" }
+busbar-plugin-sdk = { git = "https://github.com/GetBusbar/busbar.git", rev = "ab44e373d6cbe61636c45f086df24378150314bd", version = "=1.6.0-rc.2" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"
