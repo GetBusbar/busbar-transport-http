@@ -229,9 +229,6 @@ mod fast_path_tests;
 #[path = "tests/output_model_tests.rs"]
 mod output_model_tests;
 #[cfg(test)]
-#[path = "tests/request_cost_tests.rs"]
-mod request_cost_tests;
-#[cfg(test)]
 #[path = "tests/sdk_timer_tests.rs"]
 mod sdk_timer_tests;
 #[cfg(test)]

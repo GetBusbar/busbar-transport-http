@@ -44,12 +44,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72f5acc6cb2ba439de613abc23857ec3d78374d8ed5ac84e9d11336e87da8649"
 
 [[package]]
+name = "busbar-ffi"
+version = "1.6.0-rc.2"
+source = "git+https://github.com/GetBusbar/busbar.git?rev=1db4d023e50ef5a3cb8c72ef31d03ce2dde9d111#1db4d023e50ef5a3cb8c72ef31d03ce2dde9d111"
+dependencies = [
+ "loom",
+ "zerocopy",
+]
+
+[[package]]
 name = "busbar-plugin-sdk"
 version = "1.6.0-rc.2"
-source = "git+https://github.com/GetBusbar/busbar.git?rev=9407440ff0ebce8233c64241cf0f4b31c4c52f67#9407440ff0ebce8233c64241cf0f4b31c4c52f67"
+source = "git+https://github.com/GetBusbar/busbar.git?rev=1db4d023e50ef5a3cb8c72ef31d03ce2dde9d111#1db4d023e50ef5a3cb8c72ef31d03ce2dde9d111"
 dependencies = [
+ "busbar-ffi",
  "hyper",
- "loom",
  "zerocopy",
  "zeroize",
 ]
