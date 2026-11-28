@@ -1694,6 +1694,22 @@ pub(crate) fn finish(
     Ok(())
 }
 
+/// Row 18 (interface move): the one TAKEN of an `ingest` or `timer` answer, the bytes of the call's input
+/// this session consumed. Both roles hand every byte of an `ingest` to `MemIo` (`feed`), and hyper reads
+/// them into its own buffer: the session keeps the whole input as its own, so it states the whole input
+/// and leaves core nothing to offer again (a `timer` has no input: 0). What hyper then does with bytes past
+/// a message is its framing's: a server reads them as the next request; a dialled HTTP/1.1 conn that holds
+/// a byte past a complete response with no request in flight fails ("unexpected message") and ends; HTTP/2
+/// frames every byte. Stated first, before the call changes anything: an answer with no room for it fails
+/// whole, with the session as it was, and the records that follow it are never lost to a full answer after
+/// the session already let them go.
+pub(crate) fn put_taken(out: &mut impl Writer, n: usize) -> Result<(), Fail> {
+    let value = u32::try_from(n)
+        .map_err(|_| Fail::failed_because(F_LIMIT, "an input longer than TAKEN can state"))?;
+    out.put_pod(tag::TAKEN, &U32Rec { value, _r: 0 })?;
+    Ok(())
+}
+
 /// TEST-ONLY COST COUNTERS (SR6): what one request makes the session do, counted on the calling thread. A
 /// hub lock take, a task spawned on the conn's executor, and a walk of a message head (its bytes or its
 /// records) in each direction: `inbound` is the request an accepted conn reads (or the response a dial
@@ -1752,20 +1768,4 @@ pub(crate) mod cost {
             outbound_head_walks: read(&OUTBOUND),
         }
     }
-}
-
-/// Row 18 (interface move): the one TAKEN of an `ingest` or `timer` answer, the bytes of the call's input
-/// this session consumed. Both roles hand every byte of an `ingest` to `MemIo` (`feed`), and hyper reads
-/// them into its own buffer: the session keeps the whole input as its own, so it states the whole input
-/// and leaves core nothing to offer again (a `timer` has no input: 0). What hyper then does with bytes past
-/// a message is its framing's: a server reads them as the next request; a dialled HTTP/1.1 conn that holds
-/// a byte past a complete response with no request in flight fails ("unexpected message") and ends; HTTP/2
-/// frames every byte. Stated first, before the call changes anything: an answer with no room for it fails
-/// whole, with the session as it was, and the records that follow it are never lost to a full answer after
-/// the session already let them go.
-pub(crate) fn put_taken(out: &mut impl Writer, n: usize) -> Result<(), Fail> {
-    let value = u32::try_from(n)
-        .map_err(|_| Fail::failed_because(F_LIMIT, "an input longer than TAKEN can state"))?;
-    out.put_pod(tag::TAKEN, &U32Rec { value, _r: 0 })?;
-    Ok(())
 }

@@ -252,6 +252,9 @@ struct Exchange {
     keep_alive: bool,
 }
 
+/// A header map's lines: (name, value) spans, as offsets into the head's bytes.
+type Lines = [((u32, u32), (u32, u32))];
+
 /// What reading the answer came to.
 enum Outcome {
     More,
@@ -266,7 +269,7 @@ enum Told<'a> {
         end: bool,
         status: u16,
         bytes: &'a [u8],
-        lines: &'a [((u32, u32), (u32, u32))],
+        lines: &'a Lines,
     },
     Body {
         stream: u64,
@@ -275,7 +278,7 @@ enum Told<'a> {
     Trailers {
         stream: u64,
         bytes: &'a [u8],
-        lines: &'a [((u32, u32), (u32, u32))],
+        lines: &'a Lines,
     },
     End(u64),
     Reset {
@@ -286,11 +289,7 @@ enum Told<'a> {
 
 /// PAIR records of `lines` (offsets into `bytes`) in a header map's order: names lowered, lines of one name
 /// together where the first of them stood.
-fn put_lines(
-    w: &mut impl Writer,
-    bytes: &[u8],
-    lines: &[((u32, u32), (u32, u32))],
-) -> Result<(), Full> {
+fn put_lines(w: &mut impl Writer, bytes: &[u8], lines: &Lines) -> Result<(), Full> {
     let mut lowered = [0u8; 64];
     let mut long = Vec::new();
     for (i, (name, _)) in lines.iter().enumerate() {
@@ -376,7 +375,7 @@ fn put_told(w: &mut impl Writer, t: &Told<'_>) -> Result<(), Full> {
 /// The values of the lines named `want` (any case), in order.
 fn values<'a>(
     bytes: &'a [u8],
-    lines: &'a [((u32, u32), (u32, u32))],
+    lines: &'a Lines,
     want: &'static str,
 ) -> impl Iterator<Item = &'a [u8]> + 'a {
     lines
@@ -907,7 +906,7 @@ impl Dial {
         for l in &self.lines {
             if ["connection", "transfer-encoding", "upgrade", "expect"]
                 .iter()
-                .any(|n| is(l, *n))
+                .any(|n| is(l, n))
             {
                 return None;
             }
