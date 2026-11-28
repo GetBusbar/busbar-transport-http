@@ -821,7 +821,6 @@ impl Dial {
 
     /// The pieces of one `emit` (see `ClientSession::emit`): `Ok(false)` hands the set, untouched, to
     /// hyper's client (a request the fast path does not take); `Ok(true)`: answered here.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn emit(
         &mut self,
         now: u64,
