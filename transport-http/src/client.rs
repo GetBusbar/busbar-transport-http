@@ -49,7 +49,7 @@ use hyper::client::conn::{http1, http2};
 use hyper::rt::Timer as _;
 use hyper::serialization::{SealedSpan, SealedTarget};
 
-use crate::dial::Dial;
+use crate::dial::{Dial, Pieces};
 use crate::hub::{
     finish, Call, Event, Hub, Live, OutBody, OutQueue, Sender, Sink, H2_SESSION, RESET_PROTOCOL,
     RESET_REFUSED, RESET_TIMEOUT,
@@ -448,16 +448,13 @@ impl ClientSession {
         }
         if !self.hyper {
             let settings = self.settings;
-            if self.dial.emit(
-                now,
+            let set = Pieces {
                 stream,
                 pieces,
                 arg,
                 blobs,
-                &settings,
-                &mut self.mio,
-                out,
-            )? {
+            };
+            if self.dial.emit(now, set, &settings, &mut self.mio, out)? {
                 return Ok(());
             }
             // A request the fast path does not take: hyper's client takes the set, and the conn.
