@@ -569,17 +569,29 @@ impl State {
         ends: Vec<WireEnd>,
         wires: Vec<(u64, Wire)>,
     ) {
+        self.adopt(highest, events, ends, wires);
+        self.no_new |= no_new;
+        self.no_new_told |= no_new_told;
+    }
+
+    /// hyper's connection takes the conn from the fast path (SR6): it numbers after the fast path's streams,
+    /// tells what the fast path still owed first, and knows each stream whose end mark has not left.
+    pub(crate) fn adopt(
+        &mut self,
+        highest: u64,
+        events: Reply,
+        ends: Vec<WireEnd>,
+        wires: Vec<(u64, Wire)>,
+    ) {
         self.resume(highest);
-        // A request whose bytes are still in the pipe: its stream is known here until its end mark leaves
-        // (nothing else speaks for it, so it settles then).
+        // A message whose end mark has not left (its bytes are still in the pipe, or the engine's END is
+        // still owed): its stream is known here until that mark leaves, and settles then.
         for (id, wire) in wires {
             self.open_at(id, None, None, 0);
             if let Some(s) = self.streams.get_mut(&id) {
                 s.wire = wire;
             }
         }
-        self.no_new |= no_new;
-        self.no_new_told |= no_new_told;
         if !events.as_bytes().is_empty() {
             self.events.push_front(Event::Raw(events));
         }

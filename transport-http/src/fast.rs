@@ -8,10 +8,12 @@
 //! the hub's own [`Wire`]), the same events, WAKE_AT and CLOSE. Only the conn's byte pipe and label queue
 //! (the SDK's `MemIo`, its executor unused) carry the output, so it leaves exactly as hyper's does.
 //!
-//! ONE MESSAGE AT A TIME (the pipelining refusal). A request is taken only when no stream is open. Bytes
-//! that arrive while one is open are held, unread, and read once it is over: as a request the fast path
-//! takes, or by hyper (made then, as the idle notice's next byte makes it), which then serves the conn
-//! until it is between messages again.
+//! ONE MESSAGE AT A TIME, AS HYPER'S DISPATCHER READS THEM. A request is taken only when no message is
+//! being answered or written. Bytes that arrive while one is are held, unread, and read the moment its
+//! last byte is written (a body at its stated length, a chunked body's end), whether or not the engine's
+//! END has come: as a request the fast path takes, or by hyper (made then, as the idle notice's next byte
+//! makes it), which then serves the conn until it is between messages again. A stream whose message is
+//! whole waits for the engine's END in `finishing`, where its end mark is stated.
 
 use std::pin::Pin;
 use std::task::{Context, Waker};
@@ -63,7 +65,7 @@ enum Phase {
     Done,
 }
 
-/// The one stream the fast path has open.
+/// A stream the fast path holds: the message being answered, or one whose end mark has not left.
 pub(crate) struct Stream {
     id: u64,
     head_method: bool,
@@ -88,7 +90,14 @@ pub(crate) struct Fast {
     labels: MemLabels,
     /// The highest stream number given (hyper's numbering continues after it).
     pub(crate) highest: u64,
+    /// The message being answered or written. Once it is `Done` it moves to `finishing`, or goes
+    /// ([`Fast::settle`]).
     stream: Option<Stream>,
+    /// Streams whose message is whole (or given up) and whose end mark has not left: it waits for the
+    /// engine's END, or for the pipe. Oldest first.
+    finishing: Vec<Stream>,
+    /// The engine asked for a graceful goodbye while a message was in flight: the conn ends once it is whole.
+    closing: bool,
     /// Records the engine is owed that no answer had room for, or that an `emit` answer may not carry.
     events: Reply,
     /// The stream whose STREAM_HEAD waits in `events`: the engine knows it once they are written.
@@ -115,16 +124,35 @@ pub(crate) struct Fast {
     held: Vec<u8>,
 }
 
-/// The image's say on each labelled record as it leaves: the hub's `Leaving`, for the one fast stream.
+/// `id`'s stream among the one being answered and the finishing ones.
+fn pick<'a>(
+    stream: &'a mut Option<Stream>,
+    finishing: &'a mut [Stream],
+    id: u64,
+) -> Option<&'a mut Stream> {
+    if stream.as_ref().is_some_and(|s| s.id == id) {
+        return stream.as_mut();
+    }
+    finishing.iter_mut().find(|s| s.id == id)
+}
+
+/// The image's say on each labelled record as it leaves: the hub's `Leaving`, for the fast streams.
 struct Leaving<'a> {
     stream: &'a mut Option<Stream>,
+    finishing: &'a mut [Stream],
 }
 
 impl Leaving<'_> {
     fn open(&self, id: u64) -> Option<&Stream> {
         self.stream
-            .as_ref()
-            .filter(|s| s.id == id && s.wire.told && !s.wire.ended)
+            .iter()
+            .chain(self.finishing.iter())
+            .find(|s| s.id == id)
+            .filter(|s| s.wire.told && !s.wire.ended)
+    }
+
+    fn get(&mut self, id: u64) -> Option<&mut Stream> {
+        pick(&mut *self.stream, &mut *self.finishing, id)
     }
 }
 
@@ -142,9 +170,8 @@ impl Shape for Leaving<'_> {
             return;
         }
         if let Some(s) = self
-            .stream
-            .as_mut()
-            .filter(|s| s.id == stream && s.wire.told && !s.wire.ended && !s.wire.refusal)
+            .get(stream)
+            .filter(|s| s.wire.told && !s.wire.ended && !s.wire.refusal)
         {
             s.wire.payload_out = s.wire.payload_out.saturating_add(len as u64);
         }
@@ -155,10 +182,7 @@ impl Shape for Leaving<'_> {
     }
 
     fn end(&mut self, stream: u64, how: Ended) -> Option<(u64, u32, u32)> {
-        let s = self
-            .stream
-            .as_mut()
-            .filter(|s| s.id == stream && !s.wire.ended)?;
+        let s = self.get(stream).filter(|s| !s.wire.ended)?;
         // A successful end is stated only after the engine's END piece (rule L5): until then it waits.
         if !s.wire.told || (!matches!(how, Ended::Failed(_)) && !s.wire.engine_ended) {
             s.wire.serializer = Some(how);
@@ -215,6 +239,8 @@ impl Fast {
             labels,
             highest: 0,
             stream: None,
+            finishing: Vec::new(),
+            closing: false,
             events: Reply::new(),
             told_later: None,
             ends: Vec::new(),
@@ -230,9 +256,22 @@ impl Fast {
         }
     }
 
-    /// A stream is open (an answer or the engine's END is still owed).
-    pub(crate) fn is_open(&self) -> bool {
-        self.stream.is_some()
+    /// A message is being answered or written: hyper's dispatcher reads no next head until it is whole.
+    pub(crate) fn in_message(&self) -> bool {
+        self.stream
+            .as_ref()
+            .is_some_and(|s| !matches!(s.phase, Phase::Done))
+    }
+
+    /// No stream is held at all: none is being answered, and every end mark has left.
+    fn quiet(&self) -> bool {
+        self.stream.is_none() && self.finishing.is_empty()
+    }
+
+    /// The streams this session holds (test probe).
+    #[cfg(test)]
+    pub(crate) fn open_count(&self) -> usize {
+        usize::from(self.stream.is_some()) + self.finishing.len()
     }
 
     /// The bytes held while a stream is open (test probe).
@@ -305,7 +344,7 @@ impl Fast {
     /// from when it began waiting, or (a conn that speaks HTTP/1.1 and has waited for nothing) from now.
     pub(crate) fn arm(&mut self, now: u64, http1: bool) {
         // hyper is only made again with no stream open; a stream whose message is whole keeps the timer.
-        if self.armed || self.over || self.stream.is_some() {
+        if self.armed || self.over || !self.quiet() {
             return;
         }
         if self.since.is_some() {
@@ -335,7 +374,7 @@ impl Fast {
     /// The idle notice. A conn between messages holds no timer (hyper's connection is let go) and gives back
     /// the storage its tables grew to.
     pub(crate) fn idle(&mut self) {
-        if self.stream.is_some() || self.has_pending() || self.over {
+        if !self.quiet() || self.has_pending() || self.over {
             return;
         }
         self.armed = false;
@@ -375,20 +414,24 @@ impl Fast {
     }
 
     fn this(&mut self, stream: u64) -> Option<&mut Stream> {
-        self.stream.as_mut().filter(|s| s.id == stream)
+        pick(&mut self.stream, &mut self.finishing, stream)
     }
 
     /// Takes the request `req` in `bytes` as the conn's next stream and tells it: STREAM_HEAD, then for a
     /// body STREAM_BODY and STREAM_END (the records hyper's service and body task tell, in their order).
+    /// `later`: the call's answer may carry no event (an `emit`), so they wait in `events`.
     pub(crate) fn take(
         &mut self,
         bytes: &[u8],
         req: &h1::Request,
         tls: bool,
+        later: bool,
         out: &mut impl Writer,
     ) -> Result<(), Fail> {
         #[cfg(test)]
         crate::hub::cost::walked_in(1);
+        // The message before it, whole, waits in `finishing` for its end mark.
+        self.settle();
         let id = self.highest + 1;
         self.highest = id;
         // A head was read: hyper's header timer is cancelled.
@@ -412,7 +455,7 @@ impl Fast {
             _r: 0,
         };
         // Older events go first: once one record waits, every later one waits behind it.
-        let mut later = !self.events.as_bytes().is_empty();
+        let mut later = later || !self.events.as_bytes().is_empty();
         if !later
             && out
                 .put_pod_nested(tag::STREAM_HEAD, &head, |n| req.write(bytes, tls, n))
@@ -478,7 +521,7 @@ impl Fast {
                 .find(|&i| lines.name(i).eq_ignore_ascii_case(b"content-length"))
                 .is_some_and(|i| lines.value(i) == b"0")
         };
-        let Some(s) = self.stream.as_mut().filter(|s| s.id == stream) else {
+        let Some(s) = pick(&mut self.stream, &mut self.finishing, stream) else {
             return Ok(false);
         };
         if !matches!(s.phase, Phase::Unanswered) {
@@ -545,7 +588,7 @@ impl Fast {
     /// serializer reached first is stated.
     pub(crate) fn end(&mut self, stream: u64) -> Result<(), Fail> {
         self.known(stream)?;
-        let Some(s) = self.stream.as_mut().filter(|s| s.id == stream) else {
+        let Some(s) = pick(&mut self.stream, &mut self.finishing, stream) else {
             return Ok(());
         };
         if s.queue {
@@ -574,12 +617,17 @@ impl Fast {
     /// fails), a message already whole on the wire only ends failed.
     pub(crate) fn abort(&mut self, stream: u64) -> Result<(), Fail> {
         self.known(stream)?;
-        let Some(s) = self.stream.as_mut().filter(|s| s.id == stream) else {
+        // What was told for it and not yet written is taken back (the records waiting behind a later
+        // stream's STREAM_HEAD are that stream's).
+        let current = self.stream.as_ref().is_some_and(|s| s.id == stream);
+        let mine = current || self.told_later.is_none_or(|t| t == stream);
+        let Some(s) = pick(&mut self.stream, &mut self.finishing, stream) else {
             return Ok(());
         };
-        // What was told for it and not yet written is taken back.
-        self.events = Reply::new();
-        self.told_later = None;
+        if mine {
+            self.events = Reply::new();
+            self.told_later = None;
+        }
         match s.phase {
             Phase::Unanswered | Phase::Held(_) | Phase::Given { .. } | Phase::Refused(_) => {
                 if !s.wire.ended {
@@ -637,14 +685,18 @@ impl Fast {
         Ok(())
     }
 
-    /// The message is whole on the wire (or given up): hyper reads the next head from here.
+    /// The message is whole on the wire: hyper's dispatcher is between messages from here, whether or not
+    /// the engine's END has come. The stream waits in `finishing` for its end mark, and the conn reads the
+    /// next head (the caller reads what waits, [`Fast::ready_for_next`]) unless it ends here.
     fn message_done(&mut self, now: u64) {
         let Some(s) = self.stream.as_mut() else {
             return;
         };
         s.phase = Phase::Done;
         s.queue = false;
-        if s.last || (self.eof && !self.has_pending()) {
+        let last = s.last;
+        self.settle();
+        if last || self.closing || (self.eof && !self.has_pending()) {
             self.over = true;
         } else {
             self.since = Some(now);
@@ -652,17 +704,25 @@ impl Fast {
         }
     }
 
+    /// No message is in flight and bytes wait: they are read now, as hyper's dispatcher reads its buffer
+    /// the moment the last message is whole.
+    pub(crate) fn ready_for_next(&self) -> bool {
+        !self.over && !self.in_message() && self.has_pending()
+    }
+
     /// What hyper's run does at the end of an `emit`: a head given in it is encoded (with what the call's
     /// pieces made of its body), then the body piece it took, then the end or the trailers once END is in.
-    /// `head`: the call's HEAD piece; `body`: the BODY piece the queue took; `text`: a refusal's.
+    /// `stream`: the call's; `head`: its HEAD piece; `body`: the BODY piece the queue took; `text`: a
+    /// refusal's.
     pub(crate) fn drive<'a>(
         &mut self,
         now: u64,
+        stream: u64,
         head: &'a [u8],
         body: Option<&'a [u8]>,
         text: &'a [u8],
     ) {
-        let Some(s) = self.stream.as_mut() else {
+        let Some(s) = self.stream.as_mut().filter(|s| s.id == stream) else {
             return;
         };
         let id = s.id;
@@ -834,22 +894,33 @@ impl Fast {
         }
     }
 
-    /// Forgets the stream once nothing is owed for it and its output has ended.
+    /// Moves a message that is whole (or given up) to `finishing`, and forgets every stream once nothing is
+    /// owed for it and its output has ended.
     fn settle(&mut self) {
+        let gone = |s: &Stream| s.wire.ended && !s.queue && matches!(s.phase, Phase::Done);
         if self
             .stream
             .as_ref()
-            .is_some_and(|s| s.wire.ended && !s.queue && matches!(s.phase, Phase::Done))
+            .is_some_and(|s| matches!(s.phase, Phase::Done))
         {
-            self.stream = None;
+            if let Some(s) = self.stream.take().filter(|s| !gone(s)) {
+                self.finishing.push(s);
+            }
         }
+        self.finishing.retain(|s| !gone(s));
     }
 
-    /// The session ends by the engine's decision (`emit(CLOSE)`): the stream still open ends failed.
-    pub(crate) fn goodbye(&mut self) {
-        self.over = true;
+    /// The session ends by the engine's decision (`emit(CLOSE)`): every stream whose end mark has not left
+    /// ends failed. A revoke (`revoked`) ends the conn at once. Any other reason is hyper's graceful
+    /// shutdown: a conn between messages ends at once, and a message in flight is finished first.
+    fn goodbye(&mut self, revoked: bool) {
+        if revoked || !self.in_message() {
+            self.over = true;
+        } else {
+            self.closing = true;
+        }
         self.armed = false;
-        if let Some(s) = self.stream.as_mut() {
+        for s in self.stream.iter_mut().chain(self.finishing.iter_mut()) {
             if !s.wire.ended {
                 s.wire.ended = true;
                 self.ends.push(WireEnd {
@@ -861,10 +932,16 @@ impl Fast {
         }
     }
 
-    /// Before the conn goes to hyper: what the fast path still owes the engine (events, parts, end marks)
-    /// leaves in this answer. `false`: the answer has no room for all of it, and the conn stays here.
-    pub(crate) fn drained(&mut self, mio: &mut MemIo, out: &mut impl Writer) -> Result<bool, Fail> {
-        if !self.events.as_bytes().is_empty() {
+    /// Before the conn goes to hyper: what the fast path still owes the engine leaves in this answer (its
+    /// events only when the answer may carry them, `events`; its parts and end marks). `false`: the answer
+    /// has no room for all of it, and the conn stays here. Finishing streams go to the hub ([`Fast::owed`]).
+    pub(crate) fn drained(
+        &mut self,
+        mio: &mut MemIo,
+        out: &mut impl Writer,
+        events: bool,
+    ) -> Result<bool, Fail> {
+        if events && !self.events.as_bytes().is_empty() {
             if out.put_records(&self.events).is_err() {
                 return Ok(false);
             }
@@ -878,6 +955,7 @@ impl Fast {
         let left = {
             let mut leaving = Leaving {
                 stream: &mut self.stream,
+                finishing: &mut self.finishing,
             };
             mio.flush(out, &mut leaving)
         };
@@ -895,6 +973,24 @@ impl Fast {
             }
         }
         Ok(!left.full && left.held == 0 && self.stream.is_none())
+    }
+
+    /// What hyper's connection takes over from the fast path once [`Fast::drained`]: the records no answer
+    /// carried yet, and the output state of every finishing stream (its end mark then leaves from the hub).
+    pub(crate) fn owed(&mut self) -> (Reply, Vec<(u64, Wire)>) {
+        let told = self.told_later.take();
+        let wires = self
+            .finishing
+            .drain(..)
+            .map(|mut s| {
+                // Its STREAM_HEAD is among the records the hub tells first.
+                if told == Some(s.id) {
+                    s.wire.told = true;
+                }
+                (s.id, s.wire)
+            })
+            .collect();
+        (std::mem::take(&mut self.events), wires)
     }
 
     /// When the conn next needs a `timer` call: the next head's deadline while hyper's timer would run.
@@ -919,6 +1015,29 @@ impl Fast {
         now: u64,
         call: Call,
     ) -> Result<(), Fail> {
+        self.answer(mio, out, now, call, false)
+    }
+
+    /// The engine's CLOSE piece, answered as [`Fast::finish`] answers a goodbye. `revoked`: its reason is
+    /// CR_REVOKED (the conn's credential or grant is gone).
+    pub(crate) fn close(
+        &mut self,
+        mio: &mut MemIo,
+        out: &mut impl Writer,
+        now: u64,
+        revoked: bool,
+    ) -> Result<(), Fail> {
+        self.answer(mio, out, now, Call::Goodbye, revoked)
+    }
+
+    fn answer(
+        &mut self,
+        mio: &mut MemIo,
+        out: &mut impl Writer,
+        now: u64,
+        call: Call,
+        revoked: bool,
+    ) -> Result<(), Fail> {
         if call == Call::Ingest
             && !self.events.as_bytes().is_empty()
             && out.put_records(&self.events).is_ok()
@@ -933,6 +1052,7 @@ impl Fast {
         let left = {
             let mut leaving = Leaving {
                 stream: &mut self.stream,
+                finishing: &mut self.finishing,
             };
             mio.flush(out, &mut leaving)
         };
@@ -944,7 +1064,7 @@ impl Fast {
             ));
         }
         if call == Call::Goodbye {
-            self.goodbye();
+            self.goodbye(revoked);
         }
         let mut ends_left = false;
         while let Some(end) = self.ends.pop() {
