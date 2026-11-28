@@ -710,6 +710,16 @@ impl Shape for Leaving<'_> {
     }
 }
 
+/// One `emit`'s pieces, as `ClientSession::emit` takes them: the stream, the piece set, the lone piece's
+/// argument (or HEAD's flags), and one entry per piece that carries bytes.
+#[derive(Clone, Copy)]
+pub(crate) struct Pieces<'a> {
+    pub(crate) stream: u64,
+    pub(crate) pieces: u32,
+    pub(crate) arg: u32,
+    pub(crate) blobs: &'a [&'a [u8]],
+}
+
 /// The fast path's state of one dialled HTTP/1.1 conn.
 pub(crate) struct Dial {
     io: MemStream,
@@ -824,14 +834,17 @@ impl Dial {
     pub(crate) fn emit(
         &mut self,
         now: u64,
-        stream: u64,
-        pieces: u32,
-        arg: u32,
-        blobs: &[&[u8]],
+        set: Pieces<'_>,
         settings: &Settings,
         mio: &mut MemIo,
         out: &mut impl Writer,
     ) -> Result<bool, Fail> {
+        let Pieces {
+            stream,
+            pieces,
+            arg,
+            blobs,
+        } = set;
         if pieces & piece::TOGETHER != 0 {
             if pieces & !piece::TOGETHER != 0 {
                 return Err(refuse("RESET, REFUSE, CONSUMED and CLOSE each come alone"));
