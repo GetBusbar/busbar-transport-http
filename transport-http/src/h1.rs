@@ -244,7 +244,9 @@ pub(crate) fn parse_request(bytes: &[u8]) -> Option<Request> {
         taken.lines[taken.n] = (span(bytes, name), span(bytes, value));
         taken.n += 1;
     }
-    let whole = u64::try_from(head_len).ok()? + length.unwrap_or(0);
+    let whole = u64::try_from(head_len)
+        .ok()?
+        .checked_add(length.unwrap_or(0))?;
     (whole == u64::try_from(bytes.len()).ok()?).then_some(taken)
 }
 
