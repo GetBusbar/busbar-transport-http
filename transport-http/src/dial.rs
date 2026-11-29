@@ -29,20 +29,20 @@ use busbar_plugin_sdk::fail::{
     failed::{F_LIMIT, F_PROTOCOL},
     refused, Fail,
 };
-use busbar_plugin_sdk::kinds::transport::transport::{
-    tag, CloseRec, StreamBody, StreamFlow, StreamHead, WakeAt, CLOSE_GRACEFUL, CR_REVOKED,
-    SH_END_STREAM,
-};
 use busbar_plugin_sdk::memio::records::{
-    self, piece, StreamReset, WireEnd, END_FAILED, WIRE_CONTROL, WIRE_PAYLOAD,
+    self, piece, WireEnd, END_FAILED, WIRE_CONTROL, WIRE_PAYLOAD,
 };
 use busbar_plugin_sdk::memio::{Ended, MemIo, MemLabels, MemStream, Shape};
-use busbar_plugin_sdk::records::{tag as generic, Full, Records, Reply, U32Rec, U64Rec, Writer};
+use busbar_plugin_sdk::typed::transport::{
+    close, piece as pc, Backlog, Head, HeadWrite, Name, Sink,
+};
+use busbar_plugin_sdk::typed::Full;
 use zeroize::Zeroize;
 
 use crate::fast::{grow_wiped, put, wipe_free, HOLD_MAX};
 use crate::hub::{Call, Wire, HIGH_WATER, RESET_PROTOCOL, RESET_TIMEOUT};
 use crate::settings::Settings;
+use crate::Put;
 use crate::{h1, target, wire};
 
 /// hyper's first read of a head (its read buffer's first size).
@@ -84,18 +84,6 @@ fn at(bytes: &[u8], (from, len): (u32, u32)) -> &[u8] {
         .unwrap_or_default()
 }
 
-/// A sealed record's body: the name and the sealed value's length (`wire::read_request_head`'s reading).
-fn sealed(body: &[u8]) -> Option<(&[u8], u32)> {
-    let fixed = body.get(..8)?;
-    let name_len = u32::from_le_bytes([fixed[0], fixed[1], fixed[2], fixed[3]]);
-    let len = u32::from_le_bytes([fixed[4], fixed[5], fixed[6], fixed[7]]);
-    let name = body.get(8..)?;
-    if u32::try_from(name.len()).ok()? != name_len || name.is_empty() || len == 0 {
-        return None;
-    }
-    Some((name, len))
-}
-
 /// One line of an engine's request head: offsets into its records. `sealed`: the sealed value's length (0:
 /// a plain line, whose value is `value`).
 #[derive(Clone, Copy)]
@@ -129,18 +117,18 @@ fn read_request(
             .iter()
             .any(|l| at(bytes, l.name).eq_ignore_ascii_case(name))
     };
-    for rec in Records::new(bytes) {
+    for rec in Head::of(bytes).fields() {
         let rec = rec.ok()?;
-        match rec.tag {
-            generic::H_SEALED_QUERY => {
+        match rec.name {
+            Name::SealedQuery => {
                 if saw_sealed_pair {
                     return None;
                 }
-                let (name, len) = sealed(rec.body)?;
+                let (name, len) = rec.value.sealed()?;
                 queries.push((span(bytes, name), len));
             }
-            generic::H_SEALED_PAIR => {
-                let (name, len) = sealed(rec.body)?;
+            Name::SealedPair => {
+                let (name, len) = rec.value.sealed()?;
                 if !h1::field_name(name) || lines.len() >= LINES_MAX || named(&lines[..], name) {
                     return None;
                 }
@@ -151,8 +139,8 @@ fn read_request(
                 });
                 saw_sealed_pair = true;
             }
-            generic::H_METHOD => {
-                let m = rec.text().ok()?;
+            Name::Method => {
+                let m = rec.value.text().ok()?;
                 if m.is_empty()
                     || m.len() > METHOD_MAX
                     || !m.bytes().all(|b| b.is_ascii_uppercase())
@@ -162,17 +150,16 @@ fn read_request(
                 }
                 method = Some(span(bytes, m.as_bytes()));
             }
-            generic::H_PATH => path = Some(span(bytes, rec.body)),
-            generic::H_AUTHORITY => authority = Some(span(bytes, rec.text().ok()?.as_bytes())),
-            generic::H_SCHEME => {
-                rec.text().ok()?;
+            Name::Path => path = Some(span(bytes, rec.value.bytes())),
+            Name::Authority => authority = Some(span(bytes, rec.value.text().ok()?.as_bytes())),
+            Name::Scheme => {
+                rec.value.text().ok()?;
             }
-            generic::H_BODY_LEN => {
-                let n: U64Rec = rec.pod().ok()?;
-                body_len = Some(n.value);
+            Name::BodyLen => {
+                body_len = Some(rec.value.number().ok()?);
             }
-            generic::PAIR => {
-                let (name, value) = rec.pair().ok()?;
+            Name::Pair => {
+                let (name, value) = rec.value.pair().ok()?;
                 let name = name.as_bytes();
                 if !h1::field_name(name) || !h1::field_value(value) || lines.len() >= LINES_MAX {
                     return None;
@@ -289,7 +276,7 @@ enum Told<'a> {
 
 /// PAIR records of `lines` (offsets into `bytes`) in a header map's order: names lowered, lines of one name
 /// together where the first of them stood.
-fn put_lines(w: &mut impl Writer, bytes: &[u8], lines: &Lines) -> Result<(), Full> {
+fn put_lines(w: &mut impl HeadWrite, bytes: &[u8], lines: &Lines) -> Result<(), Full> {
     let mut lowered = [0u8; 64];
     let mut long = Vec::new();
     for (i, (name, _)) in lines.iter().enumerate() {
@@ -313,14 +300,14 @@ fn put_lines(w: &mut impl Writer, bytes: &[u8], lines: &Lines) -> Result<(), Ful
         let lower = std::str::from_utf8(lower).unwrap_or_default();
         for (other, value) in &lines[i..] {
             if at(bytes, *other).eq_ignore_ascii_case(name) {
-                w.put_pair(generic::PAIR, lower, at(bytes, *value))?;
+                w.pair(lower, at(bytes, *value))?;
             }
         }
     }
     Ok(())
 }
 
-fn put_told(w: &mut impl Writer, t: &Told<'_>) -> Result<(), Full> {
+fn put_told(w: &mut impl Put, t: &Told<'_>) -> Result<(), Full> {
     match *t {
         Told::Head {
             stream,
@@ -328,47 +315,18 @@ fn put_told(w: &mut impl Writer, t: &Told<'_>) -> Result<(), Full> {
             status,
             bytes,
             lines,
-        } => w.put_pod_nested(
-            tag::STREAM_HEAD,
-            &StreamHead {
-                stream,
-                flags: if end { SH_END_STREAM } else { 0 },
-                _r: 0,
-            },
-            |n| {
-                n.put_pod(
-                    generic::H_STATUS,
-                    &U32Rec {
-                        value: u32::from(status),
-                        _r: 0,
-                    },
-                )?;
-                put_lines(n, bytes, lines)
-            },
-        ),
-        Told::Body { stream, bytes } => w.put_pod_tail(
-            tag::STREAM_BODY,
-            &StreamBody {
-                stream,
-                flags: 0,
-                _r: 0,
-            },
-            bytes,
-        ),
+        } => w.head_with(stream, end, |n| {
+            n.status(u32::from(status))?;
+            put_lines(n, bytes, lines)
+        }),
+        Told::Body { stream, bytes } => w.body(stream, 0, bytes),
         Told::Trailers {
             stream,
             bytes,
             lines,
-        } => w.put_pod_nested(tag::STREAM_TRAILERS, &StreamFlow { stream }, |n| {
-            put_lines(n, bytes, lines)
-        }),
-        Told::End(stream) => w.put_pod(tag::STREAM_END, &StreamFlow { stream }),
-        Told::Reset { stream, code } => StreamReset {
-            stream,
-            code,
-            flags: 0,
-        }
-        .put(w),
+        } => w.trailers_with(stream, |n| put_lines(n, bytes, lines)),
+        Told::End(stream) => w.stream_end(stream),
+        Told::Reset { stream, code } => w.reset(stream, code, 0),
     }
 }
 
@@ -745,7 +703,7 @@ pub(crate) struct Dial {
     /// The far end's last answer was HTTP/1.0 (hyper then writes the next request as HTTP/1.0).
     v10: bool,
     /// Records owed to the engine that no answer had room for.
-    events: Reply,
+    events: Backlog,
     /// End marks this session states itself.
     ends: Vec<WireEnd>,
     /// The encoded request head, the body pieces being told: kept while the conn is active, wiped.
@@ -773,7 +731,7 @@ impl Dial {
             no_new: false,
             no_new_told: false,
             v10: false,
-            events: Reply::new(),
+            events: Backlog::new(),
             ends: Vec::new(),
             buf: Vec::new(),
             acc: Vec::new(),
@@ -787,7 +745,7 @@ impl Dial {
     /// What the fast path still owes, for the hub when hyper's connection takes the conn: the records no
     /// answer had room for, its own end marks, and the output state of each request whose bytes are still
     /// in the pipe (their labels are named for those streams).
-    pub(crate) fn hand_over(&mut self) -> (Reply, Vec<WireEnd>, Vec<(u64, Wire)>) {
+    pub(crate) fn hand_over(&mut self) -> (Backlog, Vec<WireEnd>, Vec<(u64, Wire)>) {
         (
             std::mem::take(&mut self.events),
             std::mem::take(&mut self.ends),
@@ -807,17 +765,17 @@ impl Dial {
     }
 
     /// Tells `t`: into the answer, unless older records wait or it has no room (then it waits too).
-    fn tell(&mut self, out: &mut impl Writer, t: &Told<'_>) {
-        if self.events.as_bytes().is_empty() && put_told(out, t).is_ok() {
+    fn tell(&mut self, out: &mut impl Put, t: &Told<'_>) {
+        if self.events.is_empty() && put_told(out, t).is_ok() {
             return;
         }
         let _ = put_told(&mut self.events, t);
     }
 
     /// The records owed from earlier answers go first.
-    fn drain_owed(&mut self, out: &mut impl Writer) {
-        if !self.events.as_bytes().is_empty() && out.put_records(&self.events).is_ok() {
-            self.events = Reply::new();
+    fn drain_owed(&mut self, out: &mut impl Put) {
+        if !self.events.is_empty() && out.append(&self.events).is_ok() {
+            self.events = Backlog::new();
         }
     }
 
@@ -837,7 +795,7 @@ impl Dial {
         set: Pieces<'_>,
         settings: &Settings,
         mio: &mut MemIo,
-        out: &mut impl Writer,
+        out: &mut impl Put,
     ) -> Result<bool, Fail> {
         let Pieces {
             stream,
@@ -865,7 +823,7 @@ impl Dial {
                     .ok_or_else(|| refuse("a piece that carries bytes has no entry"))
             };
             let whole = pieces == (piece::HEAD | piece::END)
-                || (pieces == piece::HEAD && arg & SH_END_STREAM != 0);
+                || (pieces == piece::HEAD && arg & pc::END_STREAM != 0);
             if pieces & piece::HEAD != 0 {
                 if stream != 0 {
                     return Err(refuse(
@@ -891,7 +849,7 @@ impl Dial {
                 let Some(id) = taken else {
                     return Ok(false);
                 };
-                out.put_pod(tag::STREAM_OPENED, &StreamFlow { stream: id })?;
+                out.opened(id)?;
                 self.finish(mio, out, now, Call::Emit)?;
                 return Ok(true);
             }
@@ -913,7 +871,7 @@ impl Dial {
         }
         match pieces {
             piece::CLOSE => {
-                if arg == CR_REVOKED {
+                if arg == close::REVOKED {
                     if self.ex.is_some() {
                         self.close_conn();
                     }
@@ -1120,7 +1078,7 @@ impl Dial {
         now: u64,
         bytes: &[u8],
         mio: &mut MemIo,
-        out: &mut impl Writer,
+        out: &mut impl Put,
     ) -> Result<(), Fail> {
         self.drain_owed(out);
         if !self.over {
@@ -1159,7 +1117,7 @@ impl Dial {
         &mut self,
         now: u64,
         mio: &mut MemIo,
-        out: &mut impl Writer,
+        out: &mut impl Put,
     ) -> Result<(), Fail> {
         self.drain_owed(out);
         if !self.over && self.ex.as_ref().is_some_and(|e| now >= e.deadline) {
@@ -1169,7 +1127,7 @@ impl Dial {
     }
 
     /// The exchange outran `limits.upstream_request_timeout_secs`: reset, and hyper's connection goes.
-    fn time_out(&mut self, out: &mut impl Writer) {
+    fn time_out(&mut self, out: &mut impl Put) {
         if let Some(id) = self.ex.as_ref().map(|e| e.id) {
             self.tell(
                 out,
@@ -1183,7 +1141,7 @@ impl Dial {
     }
 
     /// Reads the answer from what arrived.
-    fn read(&mut self, out: &mut impl Writer, late: Option<Late>) {
+    fn read(&mut self, out: &mut impl Put, late: Option<Late>) {
         let Some(mut ex) = self.ex.take() else {
             return;
         };
@@ -1221,12 +1179,7 @@ impl Dial {
 
     /// The answer's head, as hyper's client parses it. `None`: the head was read and the body follows
     /// (`ex.phase` is the body's).
-    fn head(
-        &mut self,
-        ex: &mut Exchange,
-        at: &mut usize,
-        out: &mut impl Writer,
-    ) -> Option<Outcome> {
+    fn head(&mut self, ex: &mut Exchange, at: &mut usize, out: &mut impl Put) -> Option<Outcome> {
         loop {
             let Phase::Head { partial } = ex.phase else {
                 return None;
@@ -1359,7 +1312,7 @@ impl Dial {
                 bytes: &self.rbuf[head_at..],
                 lines: &self.hdrs,
             };
-            if !self.events.as_bytes().is_empty() || put_told(out, &t).is_err() {
+            if !self.events.is_empty() || put_told(out, &t).is_err() {
                 let _ = put_told(&mut self.events, &t);
             }
             self.v10 = version == 0;
@@ -1412,7 +1365,7 @@ impl Dial {
         &mut self,
         ex: &mut Exchange,
         at: &mut usize,
-        out: &mut impl Writer,
+        out: &mut impl Put,
         late: Option<Late>,
     ) -> Outcome {
         let eof = self.eof;
@@ -1483,13 +1436,7 @@ impl Dial {
     }
 
     /// A chunked body's trailers (hyper's `decode_trailers`), told.
-    fn trailers(
-        &mut self,
-        id: u64,
-        t: &[u8],
-        count: usize,
-        out: &mut impl Writer,
-    ) -> Result<(), ()> {
+    fn trailers(&mut self, id: u64, t: &[u8], count: usize, out: &mut impl Put) -> Result<(), ()> {
         let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
         let slots = headers.get_mut(..count).ok_or(())?;
         let parsed = match httparse::parse_headers(t, slots) {
@@ -1523,7 +1470,7 @@ impl Dial {
     pub(crate) fn finish(
         &mut self,
         mio: &mut MemIo,
-        out: &mut impl Writer,
+        out: &mut impl Put,
         now: u64,
         call: Call,
     ) -> Result<(), Fail> {
@@ -1568,18 +1515,12 @@ impl Dial {
         {
             self.no_new_told = true;
         }
-        let waiting = !self.events.as_bytes().is_empty();
+        let waiting = !self.events.is_empty();
         let unfinished = waiting || left.full || ends_left;
         let closed = self.over && !unfinished && left.held == 0;
         match call {
             Call::Goodbye => {
-                out.put_pod(
-                    tag::CLOSE,
-                    &CloseRec {
-                        how: CLOSE_GRACEFUL,
-                        _r: 0,
-                    },
-                )?;
+                out.close(close::GRACEFUL)?;
             }
             _ => {
                 let wake = if unfinished || (closed && call != Call::Ingest) {
@@ -1588,16 +1529,10 @@ impl Dial {
                     self.ex.as_ref().map(|e| e.deadline)
                 };
                 if let Some(ns) = wake {
-                    out.put_pod(tag::WAKE_AT, &WakeAt { mono_ns: ns })?;
+                    out.wake_at(ns)?;
                 }
                 if closed && call == Call::Ingest {
-                    out.put_pod(
-                        tag::CLOSE,
-                        &CloseRec {
-                            how: CLOSE_GRACEFUL,
-                            _r: 0,
-                        },
-                    )?;
+                    out.close(close::GRACEFUL)?;
                 }
             }
         }

@@ -20,7 +20,8 @@ use std::io::Write as _;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use busbar_plugin_sdk::fail::{refused::R_INVALID, Fail};
-use busbar_plugin_sdk::records::{tag as generic, Full, Records, U32Rec, Writer};
+use busbar_plugin_sdk::typed::transport::{Head, HeadWrite, Name};
+use busbar_plugin_sdk::typed::Full;
 use http::{HeaderMap, HeaderName, StatusCode};
 
 /// The most bytes hyper's first read of a conn takes (its read buffer's first size). A request shorter
@@ -148,13 +149,18 @@ impl Request {
     /// STREAM_HEAD's nested records, as `wire::write_request_head` writes them from hyper's parts: the
     /// method, the target, the authority, the scheme, then every line but `host` as a PAIR under its
     /// lowered name, lines of one name together where the first of them stood (a header map's order).
-    pub(crate) fn write(&self, bytes: &[u8], tls: bool, w: &mut impl Writer) -> Result<(), Full> {
-        w.put_text(generic::H_METHOD, ascii(at(bytes, self.method)))?;
-        w.put_text(generic::H_PATH, ascii(at(bytes, self.path)))?;
+    pub(crate) fn write(
+        &self,
+        bytes: &[u8],
+        tls: bool,
+        w: &mut impl HeadWrite,
+    ) -> Result<(), Full> {
+        w.method(ascii(at(bytes, self.method)))?;
+        w.path(ascii(at(bytes, self.path)))?;
         if let Some(host) = self.host {
-            w.put_text(generic::H_AUTHORITY, ascii(at(bytes, host)))?;
+            w.authority(ascii(at(bytes, host)))?;
         }
-        w.put_text(generic::H_SCHEME, if tls { "https" } else { "http" })?;
+        w.scheme(if tls { "https" } else { "http" })?;
         let lines = &self.lines[..self.n];
         for (i, (name, _)) in lines.iter().enumerate() {
             let name = at(bytes, *name);
@@ -172,7 +178,7 @@ impl Request {
             let lowered = ascii(lowered);
             for (other, value) in &lines[i..] {
                 if at(bytes, *other).eq_ignore_ascii_case(name) {
-                    w.put_pair(generic::PAIR, lowered, at(bytes, *value))?;
+                    w.pair(lowered, at(bytes, *value))?;
                 }
             }
         }
@@ -314,18 +320,19 @@ impl Lines {
             u32::try_from((part.as_ptr() as usize).saturating_sub(head.as_ptr() as usize))
                 .unwrap_or(u32::MAX)
         };
-        for rec in Records::new(head) {
+        for rec in Head::of(head).fields() {
             let rec = rec.map_err(|_| invalid("the head is not well-formed records"))?;
-            match rec.tag {
-                generic::H_STATUS => {
-                    let s: U32Rec = rec
-                        .pod()
+            match rec.name {
+                Name::Status => {
+                    let s = rec
+                        .value
+                        .status()
                         .map_err(|_| invalid("H_STATUS is not a status record"))?;
-                    status =
-                        Some(u16::try_from(s.value).map_err(|_| invalid("status out of range"))?);
+                    status = Some(u16::try_from(s).map_err(|_| invalid("status out of range"))?);
                 }
-                generic::PAIR => {
+                Name::Pair => {
                     let (name, value) = rec
+                        .value
                         .pair()
                         .map_err(|_| invalid("a head line is not a pair"))?;
                     if !field_name(name.as_bytes()) {

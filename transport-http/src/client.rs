@@ -37,10 +37,9 @@ use std::task::Poll;
 use std::time::Duration;
 
 use busbar_plugin_sdk::fail::{failed::F_LIMIT, refused, Fail};
-use busbar_plugin_sdk::kinds::transport::transport::{tag, StreamFlow, CR_REVOKED, SH_END_STREAM};
-use busbar_plugin_sdk::memio::records::{self, piece, SessionRec, RESET_NOT_PROCESSED};
+use busbar_plugin_sdk::memio::records::{piece, SessionRec, RESET_NOT_PROCESSED};
 use busbar_plugin_sdk::memio::{MemIo, MemTimer};
-use busbar_plugin_sdk::records::Writer;
+use busbar_plugin_sdk::typed::transport::{close, piece::END_STREAM};
 use bytes::Bytes;
 use http::uri::{Authority, Parts, PathAndQuery, Scheme};
 use http::{HeaderValue, Method, Request, Uri};
@@ -56,6 +55,7 @@ use crate::hub::{
 };
 use crate::server::{drain_credit, pump};
 use crate::settings::Settings;
+use crate::Put;
 use crate::{target, wire};
 
 /// HTTP/2 keep-alive ping interval and how long a ping may go unanswered.
@@ -315,7 +315,7 @@ impl ClientSession {
         tls: bool,
         settings: Settings,
         now: u64,
-        out: &mut impl Writer,
+        out: &mut impl Put,
     ) -> Result<ClientSession, Fail> {
         Self::begin_with(alpn, tls, settings, now, out, false)
     }
@@ -325,7 +325,7 @@ impl ClientSession {
         tls: bool,
         settings: Settings,
         now: u64,
-        out: &mut impl Writer,
+        out: &mut impl Put,
         hyper_only: bool,
     ) -> Result<ClientSession, Fail> {
         let h2 = match alpn {
@@ -410,13 +410,13 @@ impl ClientSession {
         tls: bool,
         settings: Settings,
         now: u64,
-        out: &mut impl Writer,
+        out: &mut impl Put,
     ) -> Result<ClientSession, Fail> {
         Self::begin_with(alpn, tls, settings, now, out, true)
     }
 
     /// Bytes from the conn (empty = EOF). Row 18: TAKEN is stated by the trait method (lib.rs), not here.
-    pub fn ingest(&mut self, now: u64, bytes: &[u8], out: &mut impl Writer) -> Result<(), Fail> {
+    pub fn ingest(&mut self, now: u64, bytes: &[u8], out: &mut impl Put) -> Result<(), Fail> {
         if !self.hyper {
             return self.dial.ingest(now, bytes, &mut self.mio, out);
         }
@@ -425,7 +425,7 @@ impl ClientSession {
     }
 
     /// The conn's own timer.
-    pub fn timer(&mut self, now: u64, out: &mut impl Writer) -> Result<(), Fail> {
+    pub fn timer(&mut self, now: u64, out: &mut impl Put) -> Result<(), Fail> {
         if !self.hyper {
             return self.dial.timer(now, &mut self.mio, out);
         }
@@ -441,7 +441,7 @@ impl ClientSession {
         pieces: u32,
         (arg, credit): (u32, u64),
         blobs: &[&[u8]],
-        out: &mut impl Writer,
+        out: &mut impl Put,
     ) -> Result<(), Fail> {
         if pieces == 0 {
             return Err(refuse("an emit names no piece"));
@@ -483,10 +483,10 @@ impl ClientSession {
                     .ok_or_else(|| refuse("a piece that carries bytes has no entry"))
             };
             let mut stream = stream;
-            // A head that travels with END and nothing between, or alone under SH_END_STREAM, is the whole
+            // A head that travels with END and nothing between, or alone under END_STREAM, is the whole
             // request: the engine stating the end with the head (its END piece said the older way).
             let whole = pieces == (piece::HEAD | piece::END)
-                || (pieces == piece::HEAD && arg & SH_END_STREAM != 0);
+                || (pieces == piece::HEAD && arg & END_STREAM != 0);
             if pieces & piece::HEAD != 0 {
                 if stream != 0 {
                     return Err(refuse(
@@ -497,16 +497,16 @@ impl ClientSession {
                 let Some(id) = self.open(whole, ended, next()?)? else {
                     // Busy: no stream opened, nothing written, nothing of the head kept. Not a fault: the
                     // engine opens the request on another connection.
-                    records::put_stream_busy(out)?;
+                    out.busy()?;
                     return Ok(());
                 };
-                out.put_pod(tag::STREAM_OPENED, &StreamFlow { stream: id })?;
+                out.opened(id)?;
                 stream = id;
             }
             if pieces & piece::BODY != 0
                 && self.hub.queue(stream, next()?, self.settings.body_max)?
             {
-                out.put_pod(tag::STREAM_FULL, &StreamFlow { stream })?;
+                out.full(stream)?;
             }
             if pieces & piece::TRAILERS != 0 {
                 self.hub.trailers(stream, next()?)?;
@@ -520,8 +520,8 @@ impl ClientSession {
             // Dropping the sender ends the conn when its streams do: an h2 conn says GOAWAY, an HTTP/1.1
             // conn has nothing to say.
             piece::CLOSE => {
-                // CR_REVOKED: nothing in flight may finish; any other reason lets the exchanges end.
-                if arg == CR_REVOKED {
+                // close::REVOKED: nothing in flight may finish; any other reason lets the exchanges end.
+                if arg == close::REVOKED {
                     self.hub.abort_all();
                 }
                 self.hub.lock().sender = None;
