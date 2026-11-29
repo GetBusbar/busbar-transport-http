@@ -10,20 +10,140 @@
 //! `CONFORMANCE_CAPABILITIES`, `CONF_REPO` and `CONF_HEAD` in the environment.
 //! Exit 0 when the suite may execute; otherwise write a failing verdict and exit 1.
 
+use std::collections::HashMap;
 use std::env;
+use std::fs::File;
+use std::io::Read;
 use std::path::Path;
 use std::process::ExitCode;
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 
-#[allow(dead_code)]
 const SCHEMA: &str = "busbar.conformance.capabilities/1";
-#[allow(dead_code)]
 const MAX_MANIFEST_BYTES: u64 = 65536;
 
+struct Row {
+    available: bool,
+    reason: Option<String>,
+}
+
+struct Record {
+    toolchain_ready: bool,
+    suites: HashMap<String, Row>,
+}
+
+fn is_source(text: &str) -> bool {
+    text.len() == 40
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn is_suite_name(text: &str) -> bool {
+    let mut bytes = text.bytes();
+    match bytes.next() {
+        Some(first) if first.is_ascii_alphanumeric() => {}
+        _ => return false,
+    }
+    bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b == b'-')
+}
+
+fn parse_row(name: &str, row: &Value) -> Result<Row, String> {
+    let invalid = || "invalid suite capability".to_string();
+    let fields: &Map<String, Value> = row.as_object().ok_or_else(invalid)?;
+    if !is_suite_name(name) || fields.keys().any(|k| k != "available" && k != "reason") {
+        return Err(invalid());
+    }
+    let available = fields
+        .get("available")
+        .and_then(Value::as_bool)
+        .ok_or_else(invalid)?;
+    let reason = match fields.get("reason") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => {
+            if text.trim().is_empty()
+                || text.chars().count() > 2000
+                || text.chars().any(|c| (c as u32) < 32)
+            {
+                return Err("invalid public limitation".to_string());
+            }
+            Some(text.clone())
+        }
+        Some(_) => return Err("invalid public limitation".to_string()),
+    };
+    if !available && reason.is_none() {
+        return Err("unavailable suite needs a public limitation".to_string());
+    }
+    Ok(Row { available, reason })
+}
+
+/// Read and validate the manifest. The error is a bounded public detail: file errors can
+/// embed host paths, so only controlled validation text or a bare error class is returned.
+fn load(path: &Path, repo: &str, source: &str) -> Result<Record, String> {
+    let io_error = |_| "OSError".to_string();
+    let stream = File::open(path).map_err(io_error)?;
+    if !stream.metadata().map_err(io_error)?.is_file() {
+        return Err("manifest is not a regular file".to_string());
+    }
+    let mut payload = Vec::new();
+    stream
+        .take(MAX_MANIFEST_BYTES + 1)
+        .read_to_end(&mut payload)
+        .map_err(io_error)?;
+    if payload.len() as u64 > MAX_MANIFEST_BYTES {
+        return Err("manifest exceeds its byte limit".to_string());
+    }
+    let text = std::str::from_utf8(&payload).map_err(|_| "UnicodeDecodeError".to_string())?;
+    let value: Value = serde_json::from_str(text).map_err(|_| "JSONDecodeError".to_string())?;
+    let record = value
+        .as_object()
+        .ok_or_else(|| "invalid manifest fields".to_string())?;
+    let names = ["schema", "repo", "source", "toolchain_ready", "suites"];
+    if record.len() != names.len() || !names.iter().all(|n| record.contains_key(*n)) {
+        return Err("invalid manifest fields".to_string());
+    }
+    if record["schema"].as_str() != Some(SCHEMA) {
+        return Err("unsupported manifest schema".to_string());
+    }
+    if !is_source(source)
+        || record["repo"].as_str() != Some(repo)
+        || record["source"].as_str() != Some(source)
+    {
+        return Err("manifest does not bind the admitted repository and source".to_string());
+    }
+    let declared = (
+        record["toolchain_ready"].as_bool(),
+        record["suites"].as_object(),
+    );
+    let (Some(toolchain_ready), Some(rows)) = declared else {
+        return Err("invalid toolchain or suite declarations".to_string());
+    };
+    let mut suites = HashMap::new();
+    for (name, row) in rows {
+        suites.insert(name.clone(), parse_row(name, row)?);
+    }
+    Ok(Record {
+        toolchain_ready,
+        suites,
+    })
+}
+
 /// Return a bounded public limitation, or None when the suite can execute.
-fn unavailable(_path: &Path, _repo: &str, _source: &str, _suite: &str) -> Option<String> {
-    None
+fn unavailable(path: &Path, repo: &str, source: &str, suite: &str) -> Option<String> {
+    let record = match load(path, repo, source) {
+        Ok(record) => record,
+        Err(detail) => return Some(format!("controller capability manifest refused: {detail}")),
+    };
+    if !record.toolchain_ready {
+        return Some("controller has not staged the required pinned offline toolchain".to_string());
+    }
+    match record.suites.get(suite) {
+        None => {
+            Some("controller has not provisioned an isolated runtime for this suite".to_string())
+        }
+        Some(row) if !row.available => row.reason.clone(),
+        Some(_) => None,
+    }
 }
 
 fn quote(text: &str) -> String {
@@ -176,7 +296,7 @@ mod tests {
     }
 
     #[test]
-    fn invalid_json_and_invalid_utf8_are_refused() {
+    fn invalid_json_is_refused() {
         assert_eq!(
             judge_text("{not json", REPO, SOURCE, "s1"),
             refused("JSONDecodeError")
