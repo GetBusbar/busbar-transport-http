@@ -29,7 +29,7 @@ members = [
 # Member features that only a test build may enable (ci/plugin-checks check 4): none. The test-only
 # busbar edge is a dev-dependency (none); the plugin crate's `dropped-in` feature is the shipped export.
 [workspace.metadata.busbar]
-test-only-features = []
+test-only-features = ["busbar-transport-http/golden"]
 
 [workspace.package]
 edition = "2021"
