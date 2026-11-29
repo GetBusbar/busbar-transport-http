@@ -35,24 +35,21 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use busbar_plugin_sdk::fail::{failed::F_LIMIT, refused, Fail};
-use busbar_plugin_sdk::kinds::transport::transport::{
-    tag, StreamFlow, CR_REVOKED, E_REFUSE_HEAD_SENT, SH_END_STREAM,
-};
 use busbar_plugin_sdk::memio::records::{piece, SessionRec};
 use busbar_plugin_sdk::memio::{MemIo, MemStream};
-use busbar_plugin_sdk::records::{Reply, Scratch, Writer};
+use busbar_plugin_sdk::typed::transport::{close, piece::END_STREAM, piece::REFUSE_HEAD_SENT};
 use bytes::Bytes;
 use http::{HeaderValue, Method, Request, Response, StatusCode};
 use hyper::body::{Body as _, Incoming};
 use hyper::rt::{Read as _, Write as _};
 use zeroize::Zeroize;
 
-use crate::fast::Fast;
+use crate::fast::{grow_wiped, Fast};
 use crate::hub::{
     finish, Aborted, Call, Event, Hub, OutBody, OutQueue, Served, Sink, FIRST_STREAM, H2_SESSION,
     RESET_PROTOCOL, RUN_BUDGET,
 };
-use crate::{h1, wire};
+use crate::{h1, wire, Put};
 
 /// v1.5.5's HTTP/1 header-read bound (`hardened_conn_builder`).
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
@@ -99,9 +96,32 @@ pub struct ServerSession {
     force_hyper: bool,
 }
 
+/// The bytes read after the upgrade request's head, bounded by RAW_MAX and wiped when freed.
+struct Leftover(Vec<u8>);
+
+impl Leftover {
+    fn put(&mut self, bytes: &[u8]) -> Result<(), Fail> {
+        if self.0.len().saturating_add(bytes.len()) > RAW_MAX {
+            return Err(Fail::failed_because(
+                F_LIMIT,
+                "upgrade leftover exceeds 64 KiB",
+            ));
+        }
+        grow_wiped(&mut self.0, bytes.len());
+        self.0.extend_from_slice(bytes);
+        Ok(())
+    }
+}
+
+impl Drop for Leftover {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
 /// Finds the first head's empty line without retaining or reparsing its bytes. Hyper owns admission.
 struct UpgradeCapture {
-    leftover: Scratch,
+    leftover: Leftover,
     started: bool,
     line_nonempty: bool,
     complete: bool,
@@ -111,7 +131,7 @@ struct UpgradeCapture {
 impl UpgradeCapture {
     fn new() -> Option<Self> {
         Some(Self {
-            leftover: Reply::new().into_scratch(RAW_MAX).ok()?,
+            leftover: Leftover(Vec::new()),
             started: false,
             line_nonempty: false,
             complete: false,
@@ -625,7 +645,7 @@ impl ServerSession {
         alpn: &str,
         tls: bool,
         now: u64,
-        out: &mut impl Writer,
+        out: &mut impl Put,
     ) -> Result<ServerSession, Fail> {
         let (multiplex, http1_only) = match alpn {
             "h2" => (true, false),
@@ -799,7 +819,7 @@ impl ServerSession {
     }
 
     /// Bytes from the conn (empty = EOF). Row 18: TAKEN is stated by the trait method (lib.rs), not here.
-    pub fn ingest(&mut self, now: u64, bytes: &[u8], out: &mut impl Writer) -> Result<(), Fail> {
+    pub fn ingest(&mut self, now: u64, bytes: &[u8], out: &mut impl Put) -> Result<(), Fail> {
         if !self.multiplex && !self.forced_hyper() {
             if self.retired.is_some() {
                 return self.fast_ingest(now, bytes, out);
@@ -825,7 +845,7 @@ impl ServerSession {
     }
 
     /// The fast path's `ingest`: one message at a time ([`crate::fast`]).
-    fn fast_ingest(&mut self, now: u64, bytes: &[u8], out: &mut impl Writer) -> Result<(), Fail> {
+    fn fast_ingest(&mut self, now: u64, bytes: &[u8], out: &mut impl Put) -> Result<(), Fail> {
         self.read_tail(bytes);
         if self.fast.over {
             return self.fast.finish(&mut self.mio, out, now, Call::Ingest);
@@ -861,7 +881,7 @@ impl ServerSession {
         now: u64,
         bytes: &[u8],
         req: &h1::Request,
-        out: &mut impl Writer,
+        out: &mut impl Put,
         call: Call,
     ) -> Result<(), Fail> {
         // A request the fast path takes asks no upgrade: nothing is kept for one.
@@ -874,7 +894,7 @@ impl ServerSession {
 
     /// The end of a fast `emit`: when its message became whole and bytes wait, they are read in this call,
     /// as hyper's dispatcher reads them the moment it is between messages.
-    fn fast_emitted(&mut self, now: u64, out: &mut impl Writer) -> Result<(), Fail> {
+    fn fast_emitted(&mut self, now: u64, out: &mut impl Put) -> Result<(), Fail> {
         if self.fast.ready_for_next() {
             return self.fast_next(now, out, Call::Emit);
         }
@@ -882,7 +902,7 @@ impl ServerSession {
     }
 
     /// Reads what arrived while the last message was in flight: a request the fast path takes, or hyper's.
-    fn fast_next(&mut self, now: u64, out: &mut impl Writer, call: Call) -> Result<(), Fail> {
+    fn fast_next(&mut self, now: u64, out: &mut impl Put, call: Call) -> Result<(), Fail> {
         let eof = self.fast.eof;
         if self.fast.take_piped() {
             // Past hyper's read bound: the bytes (and the end, if it came) are in the pipe, for hyper.
@@ -908,7 +928,7 @@ impl ServerSession {
         eof: bool,
         fed: bool,
         call: Call,
-        out: &mut impl Writer,
+        out: &mut impl Put,
     ) -> Result<(), Fail> {
         if !self
             .fast
@@ -946,7 +966,7 @@ impl ServerSession {
         eof: bool,
         fed: bool,
         call: Call,
-        out: &mut impl Writer,
+        out: &mut impl Put,
     ) -> Result<(), Fail> {
         if let Some(retired) = self.retired.take() {
             self.again(retired);
@@ -982,7 +1002,7 @@ impl ServerSession {
 
     /// The conn's own timer. A conn the idle notice let go of makes hyper's connection again first: the
     /// call is the next head's deadline, which that connection then reaches as hyper would have.
-    pub fn timer(&mut self, now: u64, out: &mut impl Writer) -> Result<(), Fail> {
+    pub fn timer(&mut self, now: u64, out: &mut impl Put) -> Result<(), Fail> {
         if self.fast_mode() {
             let http1 = self.retired.is_some_and(|r| r.http1);
             let f = &mut self.fast;
@@ -1012,7 +1032,7 @@ impl ServerSession {
         pieces: u32,
         (arg, credit): (u32, u64),
         blobs: &[&[u8]],
-        out: &mut impl Writer,
+        out: &mut impl Put,
     ) -> Result<(), Fail> {
         if pieces == 0 {
             return Err(invalid("an emit names no piece"));
@@ -1032,17 +1052,17 @@ impl ServerSession {
             };
             // `arg` is the head's flags only when no BODY travels with it (then it is the body's
             // message flags). A head is the whole message when it travels with END and nothing
-            // between, or alone under SH_END_STREAM: the engine stating the end with the head, which is
+            // between, or alone under END_STREAM: the engine stating the end with the head, which is
             // its END piece said the older way.
             let whole = pieces == (piece::HEAD | piece::END)
-                || (pieces == piece::HEAD && arg & SH_END_STREAM != 0);
+                || (pieces == piece::HEAD && arg & END_STREAM != 0);
             if pieces & piece::HEAD != 0 {
                 if let Some(protocol) = self.head(stream, whole, next()?)? {
                     return self.hand_over(&protocol, out);
                 }
             }
             if pieces & piece::BODY != 0 && self.hub.queue(stream, next()?, u64::MAX)? {
-                out.put_pod(tag::STREAM_FULL, &StreamFlow { stream })?;
+                out.full(stream)?;
             }
             if pieces & piece::TRAILERS != 0 {
                 self.hub.trailers(stream, next()?)?;
@@ -1055,13 +1075,15 @@ impl ServerSession {
         match pieces {
             piece::CLOSE => {
                 if self.fast_mode() {
-                    // As on hyper's path: CR_REVOKED ends the conn at once, any other reason lets the
+                    // As on hyper's path: close::REVOKED ends the conn at once, any other reason lets the
                     // message in flight finish.
-                    return self.fast.close(&mut self.mio, out, now, arg == CR_REVOKED);
+                    return self
+                        .fast
+                        .close(&mut self.mio, out, now, arg == close::REVOKED);
                 }
-                // CR_REVOKED: the conn's credential or grant is gone, so nothing in flight may finish.
+                // close::REVOKED: the conn's credential or grant is gone, so nothing in flight may finish.
                 // Any other reason (CR_DRAIN) lets an answer being written finish.
-                if arg == CR_REVOKED {
+                if arg == close::REVOKED {
                     self.hub.revoke();
                 } else {
                     self.hub.close();
@@ -1115,7 +1137,7 @@ impl ServerSession {
         pieces: u32,
         arg: u32,
         blobs: &[&[u8]],
-        out: &mut impl Writer,
+        out: &mut impl Put,
     ) -> Result<(), Fail> {
         let mut blobs = blobs.iter().copied();
         let mut next = || {
@@ -1124,7 +1146,7 @@ impl ServerSession {
                 .ok_or_else(|| invalid("a piece that carries bytes has no entry"))
         };
         let whole = pieces == (piece::HEAD | piece::END)
-            || (pieces == piece::HEAD && arg & SH_END_STREAM != 0);
+            || (pieces == piece::HEAD && arg & END_STREAM != 0);
         let mut head: &[u8] = &[];
         if pieces & piece::HEAD != 0 {
             let bytes = next()?;
@@ -1137,7 +1159,7 @@ impl ServerSession {
             let bytes = next()?;
             let (full, taken) = self.fast.queue(stream, bytes)?;
             if full {
-                out.put_pod(tag::STREAM_FULL, &StreamFlow { stream })?;
+                out.full(stream)?;
             }
             if taken {
                 body = Some(bytes);
@@ -1162,7 +1184,7 @@ impl ServerSession {
         let status = refusal_status(arg)?;
         let mut st = self.hub.lock();
         st.known(stream)?;
-        let unanswered = (arg & E_REFUSE_HEAD_SENT == 0)
+        let unanswered = (arg & REFUSE_HEAD_SENT == 0)
             .then(|| st.served(stream).and_then(Option::take))
             .flatten();
         if unanswered.is_none() {
@@ -1274,7 +1296,7 @@ impl ServerSession {
     /// Answers UPGRADE and LEFTOVER: the bytes read after the upgrade request's head. The conn's next owner is
     /// another transport, which serves the upgraded exchange as its stream 1 and writes the 101; this session
     /// writes nothing for it and states no end (the stream's delivery entry moves with the conn).
-    fn hand_over(&mut self, protocol: &str, out: &mut impl Writer) -> Result<(), Fail> {
+    fn hand_over(&mut self, protocol: &str, out: &mut impl Put) -> Result<(), Fail> {
         if self.raw_overflow {
             return Err(Fail::failed_because(
                 F_LIMIT,
@@ -1288,41 +1310,15 @@ impl ServerSession {
         if !raw.complete {
             return Err(invalid("the upgrade request's head is incomplete"));
         }
-        out.put_text(tag::UPGRADE, protocol)?;
-        let leftover = raw.leftover.as_bytes();
+        out.upgrade(protocol)?;
+        let leftover = &raw.leftover.0[..];
         if !leftover.is_empty() {
-            out.put(tag::LEFTOVER, leftover)?;
+            out.leftover(leftover)?;
         }
         Ok(())
     }
 }
 
 #[cfg(test)]
-mod abandonment_tests {
-    use super::*;
-    use busbar_plugin_sdk::records::{tag as generic, U32Rec};
-
-    #[test]
-    fn dropping_accepted_session_releases_held_204_hub() {
-        let mut out = Reply::new();
-        // The held head lives in hyper's path: the fast path keeps no response object.
-        let mut session = ServerSession::begin("", false, 1, &mut out)
-            .expect("begin")
-            .hyper_only();
-        session
-            .ingest(2, b"GET / HTTP/1.1\r\nhost: example.test\r\n\r\n", &mut out)
-            .expect("request");
-        let mut head = Reply::new();
-        head.put_pod(generic::H_STATUS, &U32Rec { value: 204, _r: 0 })
-            .expect("status");
-        session
-            .head(FIRST_STREAM, false, head.as_bytes())
-            .expect("held head");
-        let weak = Arc::downgrade(&session.hub);
-        drop(session);
-        assert!(
-            weak.upgrade().is_none(),
-            "held response retained the session hub"
-        );
-    }
-}
+#[path = "tests/abandonment_tests.rs"]
+mod abandonment_tests;

@@ -46,13 +46,11 @@ mod target;
 mod wire;
 
 use busbar_plugin_sdk::fail::{refused::R_UNSUPPORTED, Fail};
-use busbar_plugin_sdk::host::{Host, HostExt};
-use busbar_plugin_sdk::need::ChainBytes;
-use busbar_plugin_sdk::plugin::{Describe, Endpoints, Open};
-use busbar_plugin_sdk::records::{tag as generic, Out, Writer};
-use busbar_plugin_sdk::transport::ConnInfo;
-use busbar_plugin_sdk::types::{Bytes, Slice};
-use busbar_plugin_sdk::{transport, Transport};
+use busbar_plugin_sdk::memio::records::RecordPut;
+use busbar_plugin_sdk::typed::transport::{
+    scheme, Conn, Declare, Emit, Methods, Role, Sides, Sink, Transport, Wire,
+};
+use busbar_plugin_sdk::typed::{Ctx, Full, Plugin};
 
 use crate::client::ClientSession;
 use crate::hub::put_taken;
@@ -60,6 +58,11 @@ use crate::server::ServerSession;
 use crate::settings::Settings;
 
 pub use target::{encode_target, REFUSED as TARGET_REFUSED};
+
+/// What a framing function needs of the answer it writes: the typed sink, and the SDK's memio record writer
+/// (the labelled parts and end marks hyper's bytes leave as). `Wire`, `Backlog` and a plain record buffer all are.
+pub(crate) trait Put: Sink + RecordPut<Full = Full> {}
+impl<T: Sink + RecordPut<Full = Full>> Put for T {}
 
 /// The settings schema (D_SCHEMA): every shape `check` accepts.
 const SETTINGS_SCHEMA: &str = include_str!("../settings.schema.json");
@@ -78,18 +81,48 @@ pub enum Session {
     Client(ClientSession),
 }
 
+impl Plugin for Http {
+    const SCHEMA: &'static str = SETTINGS_SCHEMA;
+
+    /// Reads the settings. No Need, no data of its own. `check` (the default) is the same parse: this plugin
+    /// names no endpoint (core states a transport's client endpoints from its own config,
+    /// TRANSPORT-SECURITY-POLICY section 5).
+    fn open(_cx: Ctx<'static>, settings: &[u8]) -> Result<Self, Fail> {
+        Ok(Http {
+            settings: settings::load(settings)?,
+        })
+    }
+}
+
 impl Transport for Http {
     type Session = Session;
 
-    fn begin(&self, h: &Host, conn: &ConnInfo<'_>, out: &mut Out<'_>) -> Result<Session, Fail> {
-        let now = h.mono_ns();
-        let alpn = conn.alpn.get();
-        let tls = !alpn.is_empty() || !conn.sni.get().is_empty();
-        match conn.role {
-            transport::ROLE_SERVER => {
-                ServerSession::begin(alpn, tls, now, out).map(Session::Server)
-            }
-            transport::ROLE_CLIENT => {
+    fn declare(d: &mut Declare<'_, '_>) {
+        d.methods(
+            Methods::BEGIN | Methods::INGEST | Methods::EMIT | Methods::TIMER | Methods::OFFER,
+        );
+        // Both roles. A transport that states the client side takes sealed head records and covers every slot.
+        d.sides(Sides::SERVER | Sides::CLIENT);
+        // The initial stream-listener slots core binds this transport to, one per slot.
+        d.listener_slot("listen");
+        d.listener_slot("admin_listen");
+        // The idle notice (`emit(0, IDLE)`): an HTTP/1.1 server session between messages lets go of
+        // hyper's connection and its buffers, and makes it again when bytes next arrive.
+        d.idle();
+        // The URL schemes this transport dials and serves, with their default ports.
+        for (name, port, flags) in SCHEMES {
+            d.scheme(name, port, flags);
+        }
+        d.schema(SETTINGS_SCHEMA);
+    }
+
+    fn begin(&self, cx: Ctx<'_>, conn: &Conn<'_>, out: &mut Wire<'_, '_>) -> Result<Session, Fail> {
+        let now = cx.services().mono_ns();
+        let alpn = conn.alpn();
+        let tls = !alpn.is_empty() || !conn.sni().is_empty();
+        match conn.role() {
+            Role::Server => ServerSession::begin(alpn, tls, now, out).map(Session::Server),
+            Role::Client => {
                 ClientSession::begin(alpn, tls, self.settings, now, out).map(Session::Client)
             }
             _ => Err(Fail::refused_because(
@@ -99,77 +132,69 @@ impl Transport for Http {
         }
     }
 
-    /// Row 18: the answer's one TAKEN, stated here and nowhere else, first (all of `bytes`: hyper reads every byte).
+    /// The answer's one TAKEN, stated here and nowhere else, first (all of `rx`: hyper reads every byte).
     fn ingest(
         &self,
-        h: &Host,
+        cx: Ctx<'_>,
         s: &mut Session,
-        bytes: Bytes<'_>,
-        out: &mut Out<'_>,
+        rx: &[u8],
+        out: &mut Wire<'_, '_>,
     ) -> Result<(), Fail> {
-        put_taken(out, bytes.get().len())?;
-        let now = h.mono_ns();
+        put_taken(out, rx.len())?;
+        let now = cx.services().mono_ns();
         match s {
-            Session::Server(s) => s.ingest(now, bytes.get(), out),
-            Session::Client(s) => s.ingest(now, bytes.get(), out),
+            Session::Server(s) => s.ingest(now, rx, out),
+            Session::Client(s) => s.ingest(now, rx, out),
         }
     }
 
     /// `pieces` is a set (HEAD, BODY, TRAILERS, END together in that order; RESET, REFUSE, CONSUMED or
-    /// CLOSE alone); `blobs` holds one entry per piece present that carries bytes, in that order.
+    /// CLOSE alone); the parts hold one entry per piece present that carries bytes, in that order.
     fn emit(
         &self,
-        h: &Host,
+        cx: Ctx<'_>,
         s: &mut Session,
-        stream: u64,
-        pieces: u32,
-        arg: u32,
-        credit: u64,
-        parts: Slice<'_, Bytes<'_>>,
-        out: &mut Out<'_>,
+        e: &Emit<'_>,
+        out: &mut Wire<'_, '_>,
     ) -> Result<(), Fail> {
-        let now = h.mono_ns();
-        let blobs = parts.get();
+        let now = cx.services().mono_ns();
         // At most three pieces of a set carry bytes (HEAD, BODY, TRAILERS; END's entry is empty and is
         // not read): borrowed, on the stack.
-        let mut lent: [&[u8]; 3] = [&[]; 3];
-        let n = blobs.len().min(lent.len());
-        for (slot, blob) in lent.iter_mut().zip(blobs) {
-            *slot = blob.get();
-        }
+        let (lent, n) = e.lend::<3>();
+        let args = (e.arg, e.credit);
         match s {
-            Session::Server(s) => s.emit(now, stream, pieces, (arg, credit), &lent[..n], out),
-            Session::Client(s) => s.emit(now, stream, pieces, (arg, credit), &lent[..n], out),
+            Session::Server(s) => s.emit(now, e.stream, e.pieces, args, &lent[..n], out),
+            Session::Client(s) => s.emit(now, e.stream, e.pieces, args, &lent[..n], out),
         }
     }
 
-    /// Row 18: a timer has no input: the answer's one TAKEN is 0, stated here, first.
-    fn timer(&self, h: &Host, s: &mut Session, out: &mut Out<'_>) -> Result<(), Fail> {
+    /// A timer has no input: the answer's one TAKEN is 0, stated here, first.
+    fn timer(&self, cx: Ctx<'_>, s: &mut Session, out: &mut Wire<'_, '_>) -> Result<(), Fail> {
         put_taken(out, 0)?;
-        let now = h.mono_ns();
+        let now = cx.services().mono_ns();
         match s {
             Session::Server(s) => s.timer(now, out),
             Session::Client(s) => s.timer(now, out),
         }
     }
 
-    /// ROLE_SERVER: what core's listener advertises. ROLE_CLIENT: what core's TLS dial offers, then the framer's
-    /// one default head line (core adds it to a head that lacks it, before auth `outbound` signs).
-    fn offer(&self, _h: &Host, role: u32, out: &mut Out<'_>) -> Result<(), Fail> {
+    /// Server: what core's listener advertises. Client: what core's TLS dial offers, then the framer's one
+    /// default head line (core adds it to a head that lacks it, before auth `outbound` signs).
+    fn offer(&self, _cx: Ctx<'_>, role: Role, out: &mut Wire<'_, '_>) -> Result<(), Fail> {
         match role {
-            transport::ROLE_SERVER => {
+            Role::Server => {
                 for id in settings::offer_for(false, false) {
-                    out.put_text(transport::tag::ALPN, id)?;
+                    out.alpn(id)?;
                 }
                 Ok(())
             }
-            transport::ROLE_CLIENT => {
+            Role::Client => {
                 for id in
                     settings::offer_for(self.settings.prior_knowledge, self.settings.http1_only)
                 {
-                    out.put_text(transport::tag::ALPN, id)?;
+                    out.alpn(id)?;
                 }
-                out.put_pair(generic::PAIR, "accept", b"*/*")?;
+                out.line("accept", b"*/*")?;
                 Ok(())
             }
             _ => Err(Fail::unsupported()),
@@ -177,47 +202,7 @@ impl Transport for Http {
     }
 }
 
-impl Open for Http {
-    /// Reads the settings. No Need, no data of its own.
-    async fn open(_h: &'static Host, config: ChainBytes) -> Result<Self, Fail> {
-        let settings = config.with(settings::load)?;
-        Ok(Http { settings })
-    }
-
-    /// DRY_RUN: the same parse `open` does. This plugin names no endpoint (core states a transport's client
-    /// endpoints from its own config, TRANSPORT-SECURITY-POLICY §5).
-    fn check(_h: &Host, config: &[u8], _ends: &mut Endpoints<'_>) -> Result<(), Fail> {
-        settings::load(config).map(|_| ())
-    }
-
-    fn describe(d: &mut Describe<'_>) {
-        d.methods(
-            transport::M_BEGIN
-                | transport::M_INGEST
-                | transport::M_EMIT
-                | transport::M_TIMER
-                | transport::M_OFFER,
-        );
-        // Both roles. A transport that states FB_CLIENT takes sealed head records and covers every slot.
-        d.facts(transport::FB_SERVER | transport::FB_CLIENT);
-        // The initial stream-listener slots core binds this transport to (D_LISTENER_SLOT, one item per slot).
-        d.item_text(transport::tag::D_LISTENER_SLOT, "listen");
-        d.item_text(transport::tag::D_LISTENER_SLOT, "admin_listen");
-        // The idle notice (`emit(0, E_IDLE)`): an HTTP/1.1 server session between messages lets go of
-        // hyper's connection and its buffers, and makes it again when bytes next arrive.
-        d.item(transport::tag::D_IDLE, &[]);
-        // The URL schemes this transport dials and serves, with their default ports (D_SCHEME).
-        for (scheme, port, flags) in SCHEMES {
-            let mut head = [0u8; 8];
-            head[..4].copy_from_slice(&port.to_le_bytes());
-            head[4..].copy_from_slice(&flags.to_le_bytes());
-            d.item_parts(transport::tag::D_SCHEME, &[&head, scheme.as_bytes()]);
-        }
-        d.schema(SETTINGS_SCHEMA);
-    }
-}
-
-busbar_plugin_sdk::plugin!(Transport, Http, former_names: "http");
+busbar_plugin_sdk::typed_plugin!(Transport, Http, former_names: "http");
 
 #[cfg(test)]
 #[path = "tests/dial_fast_path_tests.rs"]
@@ -245,4 +230,4 @@ mod target_tests;
 mod wire_tests;
 
 /// The URL schemes this transport serves: the word, its default port and its SCH_* flags (D_SCHEME).
-pub const SCHEMES: [(&str, u32, u32); 2] = [("http", 80, 0), ("https", 443, transport::SCH_TLS)];
+pub const SCHEMES: [(&str, u32, u32); 2] = [("http", 80, 0), ("https", 443, scheme::TLS)];

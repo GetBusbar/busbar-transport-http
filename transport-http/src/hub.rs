@@ -27,22 +27,20 @@ use busbar_plugin_sdk::fail::{
     refused::R_NOT_FOUND,
     Fail,
 };
-use busbar_plugin_sdk::kinds::transport::transport::{
-    tag, CloseRec, StreamBody, StreamFlow, StreamHead, WakeAt, CLOSE_GRACEFUL, RESET_STALLED,
-    SH_END_STREAM,
-};
 use busbar_plugin_sdk::memio::records::{
-    self, SessionRec, StreamReset, WireEnd, END_FAILED, END_FLUSH, END_NO_BODY, END_SHUTDOWN,
-    S_MULTIPLEX, WIRE_CONTROL, WIRE_PAYLOAD,
+    self, SessionRec, WireEnd, END_FAILED, END_FLUSH, END_NO_BODY, END_SHUTDOWN, S_MULTIPLEX,
+    WIRE_CONTROL, WIRE_PAYLOAD,
 };
 use busbar_plugin_sdk::memio::{Ended, MemExec, MemIo, MemLabels, Ran, Shape};
-use busbar_plugin_sdk::records::{Full, Reply, U32Rec, Writer};
+use busbar_plugin_sdk::typed::transport::{close, piece, Backlog, HeadBuf};
+use busbar_plugin_sdk::typed::Full;
 use bytes::{Buf, Bytes};
 use http::HeaderMap;
 use http_body::{Body, Frame, SizeHint};
 use hyper::client::conn::{http1, http2};
 
 use crate::wire;
+use crate::Put;
 
 /// HTTP/2 receive windows for both roles, in bytes. Give hyper the same limits the engine sees.
 pub(crate) const H2_SESSION: SessionRec = SessionRec {
@@ -87,7 +85,11 @@ pub(crate) const RESET_TIMEOUT: u32 = 0xFFFF_0002;
 /// What a task tells the engine, in order. A head and trailers stay in the wiping buffer they were written into.
 pub(crate) enum Event {
     /// STREAM_HEAD: `head` is the nested head records (a dial's response).
-    Head { stream: u64, end: bool, head: Reply },
+    Head {
+        stream: u64,
+        end: bool,
+        head: HeadBuf,
+    },
     /// STREAM_HEAD of an accepted request: its head records are written straight into the answer from
     /// hyper's parts of it ([`wire::write_request_head`]), never encoded into a buffer of their own first.
     /// The parts are boxed so that every event stays small: the queue's room is kept while the conn is
@@ -104,7 +106,7 @@ pub(crate) enum Event {
     /// so one record.
     Joined { stream: u64, buf: Vec<u8> },
     /// STREAM_TRAILERS: `pairs` is PAIR records.
-    Trailers { stream: u64, pairs: Reply },
+    Trailers { stream: u64, pairs: HeadBuf },
     /// STREAM_END.
     End(u64),
     /// STREAM_RESET. `flags`: RESET_NOT_PROCESSED when the far end guarantees it did not act on the stream.
@@ -113,7 +115,7 @@ pub(crate) enum Event {
     Writable(u64),
     /// Records the dial's fast path owed the engine when hyper's connection took the conn (SR6): written
     /// as they are, first.
-    Raw(Reply),
+    Raw(Backlog),
 }
 
 impl Event {
@@ -132,76 +134,35 @@ impl Event {
 
     /// Writes the event's records. A body that does not fit whole keeps what is left, so a re-queued event
     /// never repeats a piece already written.
-    fn write(&mut self, w: &mut impl Writer) -> Result<(), Full> {
+    fn write(&mut self, w: &mut impl Put) -> Result<(), Full> {
         match self {
-            Event::Head { stream, end, head } => w.put_pod_tail(
-                tag::STREAM_HEAD,
-                &StreamHead {
-                    stream: *stream,
-                    flags: if *end { SH_END_STREAM } else { 0 },
-                    _r: 0,
-                },
-                head.as_bytes(),
-            ),
+            Event::Head { stream, end, head } => w.head(*stream, *end, head),
             Event::Request {
                 stream,
                 end,
                 parts,
                 tls,
-            } => w.put_pod_nested(
-                tag::STREAM_HEAD,
-                &StreamHead {
-                    stream: *stream,
-                    flags: if *end { SH_END_STREAM } else { 0 },
-                    _r: 0,
-                },
-                |nested| wire::write_request_head(nested, parts, *tls),
-            ),
+            } => w.head_with(*stream, *end, |nested| {
+                wire::write_request_head(nested, parts, *tls)
+            }),
             Event::Body { stream, bytes } => {
                 while !bytes.is_empty() {
                     let n = bytes.len().min(PIECE);
-                    w.put_pod_tail(
-                        tag::STREAM_BODY,
-                        &StreamBody {
-                            stream: *stream,
-                            flags: 0,
-                            _r: 0,
-                        },
-                        &bytes[..n],
-                    )?;
+                    w.body(*stream, 0, &bytes[..n])?;
                     bytes.advance(n);
                 }
                 Ok(())
             }
-            Event::Joined { stream, buf } => w.put_pod_tail(
-                tag::STREAM_BODY,
-                &StreamBody {
-                    stream: *stream,
-                    flags: 0,
-                    _r: 0,
-                },
-                &buf[..],
-            ),
-            Event::Trailers { stream, pairs } => w.put_pod_tail(
-                tag::STREAM_TRAILERS,
-                &StreamFlow { stream: *stream },
-                pairs.as_bytes(),
-            ),
-            Event::End(stream) => w.put_pod(tag::STREAM_END, &StreamFlow { stream: *stream }),
+            Event::Joined { stream, buf } => w.body(*stream, 0, &buf[..]),
+            Event::Trailers { stream, pairs } => w.trailers(*stream, pairs),
+            Event::End(stream) => w.stream_end(*stream),
             Event::Reset {
                 stream,
                 code,
                 flags,
-            } => StreamReset {
-                stream: *stream,
-                code: *code,
-                flags: *flags,
-            }
-            .put(w),
-            Event::Writable(stream) => {
-                w.put_pod(tag::STREAM_WRITABLE, &StreamFlow { stream: *stream })
-            }
-            Event::Raw(records) => w.put_records(records),
+            } => w.reset(*stream, *code, *flags),
+            Event::Writable(stream) => w.writable(*stream),
+            Event::Raw(records) => w.append(records),
         }
     }
 }
@@ -565,7 +526,7 @@ impl State {
         highest: u64,
         no_new: bool,
         no_new_told: bool,
-        events: Reply,
+        events: Backlog,
         ends: Vec<WireEnd>,
         wires: Vec<(u64, Wire)>,
     ) {
@@ -579,7 +540,7 @@ impl State {
     pub(crate) fn adopt(
         &mut self,
         highest: u64,
-        events: Reply,
+        events: Backlog,
         ends: Vec<WireEnd>,
         wires: Vec<(u64, Wire)>,
     ) {
@@ -592,7 +553,7 @@ impl State {
                 s.wire = wire;
             }
         }
-        if !events.as_bytes().is_empty() {
+        if !events.is_empty() {
             self.events.push_front(Event::Raw(events));
         }
         self.ends.extend(ends);
@@ -1298,7 +1259,7 @@ impl Hub {
     /// RESET with code zero is the caller's cancel. A stall cut uses a transport-neutral code.
     pub(crate) fn reset(&self, stream: u64, code: u32) -> Result<(), Fail> {
         let reason = match code {
-            0 | RESET_STALLED => h2::Reason::CANCEL,
+            0 | piece::RESET_STALLED => h2::Reason::CANCEL,
             code => h2::Reason::from(code),
         };
         self.abort(stream, reason)
@@ -1611,7 +1572,7 @@ pub(crate) enum Call {
 pub(crate) fn finish(
     mio: &mut MemIo,
     hub: &Hub,
-    out: &mut impl Writer,
+    out: &mut impl Put,
     now: u64,
     call: Call,
 ) -> Result<(), Fail> {
@@ -1675,13 +1636,7 @@ pub(crate) fn finish(
     match call {
         Call::Goodbye => {
             // Nothing is called on the session after its goodbye: the answer ends the conn.
-            out.put_pod(
-                tag::CLOSE,
-                &CloseRec {
-                    how: CLOSE_GRACEFUL,
-                    _r: 0,
-                },
-            )?;
+            out.close(close::GRACEFUL)?;
         }
         _ => {
             let wake = if unfinished || (closed && call != Call::Ingest) {
@@ -1690,16 +1645,10 @@ pub(crate) fn finish(
                 mio.next_wake()
             };
             if let Some(ns) = wake {
-                out.put_pod(tag::WAKE_AT, &WakeAt { mono_ns: ns })?;
+                out.wake_at(ns)?;
             }
             if closed && call == Call::Ingest {
-                out.put_pod(
-                    tag::CLOSE,
-                    &CloseRec {
-                        how: CLOSE_GRACEFUL,
-                        _r: 0,
-                    },
-                )?;
+                out.close(close::GRACEFUL)?;
             }
         }
     }
@@ -1715,10 +1664,10 @@ pub(crate) fn finish(
 /// frames every byte. Stated first, before the call changes anything: an answer with no room for it fails
 /// whole, with the session as it was, and the records that follow it are never lost to a full answer after
 /// the session already let them go.
-pub(crate) fn put_taken(out: &mut impl Writer, n: usize) -> Result<(), Fail> {
+pub(crate) fn put_taken(out: &mut impl Put, n: usize) -> Result<(), Fail> {
     let value = u32::try_from(n)
         .map_err(|_| Fail::failed_because(F_LIMIT, "an input longer than TAKEN can state"))?;
-    out.put_pod(tag::TAKEN, &U32Rec { value, _r: 0 })?;
+    out.taken(value)?;
     Ok(())
 }
 

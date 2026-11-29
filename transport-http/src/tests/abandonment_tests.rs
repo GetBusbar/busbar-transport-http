@@ -4,7 +4,7 @@
 //! A dropped accepted session releases its hub.
 
 use super::*;
-use busbar_plugin_sdk::records::{tag as generic, U32Rec};
+use busbar_plugin_sdk::records::{tag as generic, Reply, U32Rec, Writer};
 
 #[test]
 fn dropping_accepted_session_releases_held_204_hub() {

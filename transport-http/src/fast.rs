@@ -19,15 +19,9 @@ use std::pin::Pin;
 use std::task::{Context, Waker};
 
 use busbar_plugin_sdk::fail::{failed::F_PROTOCOL, refused, Fail};
-use busbar_plugin_sdk::kinds::transport::transport::{
-    tag, CloseRec, StreamBody, StreamFlow, StreamHead, WakeAt, CLOSE_GRACEFUL, E_REFUSE_HEAD_SENT,
-    SH_END_STREAM,
-};
-use busbar_plugin_sdk::memio::records::{
-    StreamReset, WireEnd, END_FAILED, WIRE_CONTROL, WIRE_PAYLOAD,
-};
+use busbar_plugin_sdk::memio::records::{WireEnd, END_FAILED, WIRE_CONTROL, WIRE_PAYLOAD};
 use busbar_plugin_sdk::memio::{Ended, MemIo, MemLabels, MemStream, Shape};
-use busbar_plugin_sdk::records::{Reply, Writer};
+use busbar_plugin_sdk::typed::transport::{close, piece, Backlog, Sink};
 use http::{HeaderMap, StatusCode};
 use hyper::rt::Write as _;
 use zeroize::Zeroize;
@@ -35,6 +29,7 @@ use zeroize::Zeroize;
 use crate::h1::{self, BodyLen, Enc, HeadLines, LineSet, Lines, RefusalLines};
 use crate::hub::{Call, Wire, FIRST_STREAM, HIGH_WATER, RESET_CANCEL};
 use crate::wire;
+use crate::Put;
 
 /// hyper's bound on the next head's arrival (`server::HEADER_READ_TIMEOUT`), in nanoseconds.
 const HEAD_TIMEOUT_NS: u64 = 30_000_000_000;
@@ -99,7 +94,7 @@ pub(crate) struct Fast {
     /// The engine asked for a graceful goodbye while a message was in flight: the conn ends once it is whole.
     closing: bool,
     /// Records the engine is owed that no answer had room for, or that an `emit` answer may not carry.
-    events: Reply,
+    events: Backlog,
     /// The stream whose STREAM_HEAD waits in `events`: the engine knows it once they are written.
     told_later: Option<u64>,
     /// End marks this session states itself, written after the parts.
@@ -241,7 +236,7 @@ impl Fast {
             stream: None,
             finishing: Vec::new(),
             closing: false,
-            events: Reply::new(),
+            events: Backlog::new(),
             told_later: None,
             ends: Vec::new(),
             pending: Vec::new(),
@@ -383,8 +378,8 @@ impl Fast {
         wipe_free(&mut self.pending);
         self.ends = Vec::new();
         self.lines.shrink();
-        if self.events.as_bytes().is_empty() {
-            self.events = Reply::new();
+        if self.events.is_empty() {
+            self.events = Backlog::new();
         }
     }
 
@@ -426,7 +421,7 @@ impl Fast {
         req: &h1::Request,
         tls: bool,
         later: bool,
-        out: &mut impl Writer,
+        out: &mut impl Put,
     ) -> Result<(), Fail> {
         #[cfg(test)]
         crate::hub::cost::walked_in(1);
@@ -449,16 +444,12 @@ impl Fast {
             full: false,
         });
         let body = req.body(bytes);
-        let head = StreamHead {
-            stream: id,
-            flags: if body.is_empty() { SH_END_STREAM } else { 0 },
-            _r: 0,
-        };
+        let whole = body.is_empty();
         // Older events go first: once one record waits, every later one waits behind it.
-        let mut later = later || !self.events.as_bytes().is_empty();
+        let mut later = later || !self.events.is_empty();
         if !later
             && out
-                .put_pod_nested(tag::STREAM_HEAD, &head, |n| req.write(bytes, tls, n))
+                .head_with(id, whole, |n| req.write(bytes, tls, n))
                 .is_ok()
         {
             if let Some(s) = self.stream.as_mut() {
@@ -466,23 +457,17 @@ impl Fast {
             }
         } else {
             self.events
-                .put_pod_nested(tag::STREAM_HEAD, &head, |n| req.write(bytes, tls, n))?;
+                .head_with(id, whole, |n| req.write(bytes, tls, n))?;
             self.told_later = Some(id);
             later = true;
         }
         if !body.is_empty() {
-            let piece = StreamBody {
-                stream: id,
-                flags: 0,
-                _r: 0,
-            };
-            if later || out.put_pod_tail(tag::STREAM_BODY, &piece, body).is_err() {
-                self.events.put_pod_tail(tag::STREAM_BODY, &piece, body)?;
+            if later || out.body(id, 0, body).is_err() {
+                self.events.body(id, 0, body)?;
                 later = true;
             }
-            let end = StreamFlow { stream: id };
-            if later || out.put_pod(tag::STREAM_END, &end).is_err() {
-                self.events.put_pod(tag::STREAM_END, &end)?;
+            if later || out.stream_end(id).is_err() {
+                self.events.stream_end(id)?;
             }
         }
         Ok(())
@@ -625,7 +610,7 @@ impl Fast {
             return Ok(());
         };
         if mine {
-            self.events = Reply::new();
+            self.events = Backlog::new();
             self.told_later = None;
         }
         match s.phase {
@@ -666,7 +651,7 @@ impl Fast {
     /// REFUSE (`ServerSession::refuse`): a status response with the text, when no head has gone out.
     pub(crate) fn refuse(&mut self, stream: u64, arg: u32, status: StatusCode) -> Result<(), Fail> {
         self.known(stream)?;
-        let unanswered = arg & E_REFUSE_HEAD_SENT == 0
+        let unanswered = arg & piece::REFUSE_HEAD_SENT == 0
             && self
                 .stream
                 .as_ref()
@@ -793,12 +778,7 @@ impl Fast {
                     // it never drained is the far end's cancel.
                     self.labels.end(id, Ended::Failed(0));
                     if len != BodyLen::None {
-                        let reset = StreamReset {
-                            stream: id,
-                            code: RESET_CANCEL,
-                            flags: 0,
-                        };
-                        let _ = reset.put(&mut self.events);
+                        let _ = self.events.reset(id, RESET_CANCEL, 0);
                     }
                     s.phase = Phase::Done;
                     s.queue = false;
@@ -815,9 +795,7 @@ impl Fast {
             let eos = s.ended && s.trailers.is_none();
             if s.full {
                 s.full = false;
-                let _ = self
-                    .events
-                    .put_pod(tag::STREAM_WRITABLE, &StreamFlow { stream: id });
+                let _ = self.events.writable(id);
             }
             match enc {
                 Enc::Length(rest) => {
@@ -938,14 +916,14 @@ impl Fast {
     pub(crate) fn drained(
         &mut self,
         mio: &mut MemIo,
-        out: &mut impl Writer,
+        out: &mut impl Put,
         events: bool,
     ) -> Result<bool, Fail> {
-        if events && !self.events.as_bytes().is_empty() {
-            if out.put_records(&self.events).is_err() {
+        if events && !self.events.is_empty() {
+            if out.append(&self.events).is_err() {
                 return Ok(false);
             }
-            self.events = Reply::new();
+            self.events = Backlog::new();
             if let Some(id) = self.told_later.take() {
                 if let Some(s) = self.this(id) {
                     s.wire.told = true;
@@ -977,7 +955,7 @@ impl Fast {
 
     /// What hyper's connection takes over from the fast path once [`Fast::drained`]: the records no answer
     /// carried yet, and the output state of every finishing stream (its end mark then leaves from the hub).
-    pub(crate) fn owed(&mut self) -> (Reply, Vec<(u64, Wire)>) {
+    pub(crate) fn owed(&mut self) -> (Backlog, Vec<(u64, Wire)>) {
         let told = self.told_later.take();
         let wires = self
             .finishing
@@ -1011,7 +989,7 @@ impl Fast {
     pub(crate) fn finish(
         &mut self,
         mio: &mut MemIo,
-        out: &mut impl Writer,
+        out: &mut impl Put,
         now: u64,
         call: Call,
     ) -> Result<(), Fail> {
@@ -1023,7 +1001,7 @@ impl Fast {
     pub(crate) fn close(
         &mut self,
         mio: &mut MemIo,
-        out: &mut impl Writer,
+        out: &mut impl Put,
         now: u64,
         revoked: bool,
     ) -> Result<(), Fail> {
@@ -1033,16 +1011,13 @@ impl Fast {
     fn answer(
         &mut self,
         mio: &mut MemIo,
-        out: &mut impl Writer,
+        out: &mut impl Put,
         now: u64,
         call: Call,
         revoked: bool,
     ) -> Result<(), Fail> {
-        if call == Call::Ingest
-            && !self.events.as_bytes().is_empty()
-            && out.put_records(&self.events).is_ok()
-        {
-            self.events = Reply::new();
+        if call == Call::Ingest && !self.events.is_empty() && out.append(&self.events).is_ok() {
+            self.events = Backlog::new();
             if let Some(id) = self.told_later.take() {
                 if let Some(s) = self.this(id) {
                     s.wire.told = true;
@@ -1075,19 +1050,13 @@ impl Fast {
             }
         }
         self.settle();
-        let waiting = !self.events.as_bytes().is_empty()
-            || (self.stream.is_none() && self.has_pending() && !self.over);
+        let waiting =
+            !self.events.is_empty() || (self.stream.is_none() && self.has_pending() && !self.over);
         let unfinished = waiting || left.full || ends_left;
         let closed = self.over && !unfinished && left.held == 0;
         match call {
             Call::Goodbye => {
-                out.put_pod(
-                    tag::CLOSE,
-                    &CloseRec {
-                        how: CLOSE_GRACEFUL,
-                        _r: 0,
-                    },
-                )?;
+                out.close(close::GRACEFUL)?;
             }
             _ => {
                 let wake = if unfinished || (closed && call != Call::Ingest) {
@@ -1096,16 +1065,10 @@ impl Fast {
                     self.next_wake()
                 };
                 if let Some(ns) = wake {
-                    out.put_pod(tag::WAKE_AT, &WakeAt { mono_ns: ns })?;
+                    out.wake_at(ns)?;
                 }
                 if closed && call == Call::Ingest {
-                    out.put_pod(
-                        tag::CLOSE,
-                        &CloseRec {
-                            how: CLOSE_GRACEFUL,
-                            _r: 0,
-                        },
-                    )?;
+                    out.close(close::GRACEFUL)?;
                 }
             }
         }
