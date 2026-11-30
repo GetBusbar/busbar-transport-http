@@ -6,7 +6,8 @@
 //! responses, emit of every piece set, refuse, reset, consumed credit, idle, close, timer, EOF, refused begins, a
 //! refused open) was recorded from the image before its port to the typed interface, and the image must answer
 //! exactly it. A head that states no `date` carries the wall clock of the second it ran in (hyper's own on its
-//! connections, the host's on the fast path), so the recorder writes every `date` value as a fixed placeholder.
+//! connections, the host's on the fast path), which the recorder writes as a fixed placeholder; a `date` the steps
+//! state (`golden::SUPPLIED_DATE`) passes through and is recorded as answered.
 
 mod golden;
 
@@ -15,7 +16,7 @@ use busbar_plugin_sdk::transport::{self as tp, ConnInfo};
 use busbar_plugin_sdk::types::{Bytes, Str};
 use golden::{transport, Step};
 
-const DATE: &[u8] = b"Sun, 06 Nov 1994 08:49:37 GMT";
+const DATE: &[u8] = golden::SUPPLIED_DATE;
 
 fn response(status: u32, lines: &[(&str, &[u8])]) -> Vec<u8> {
     let mut r = Reply::new();
