@@ -310,7 +310,7 @@ impl ClientSession {
     ///
     /// An HTTP/1.1 dial makes no hyper connection here: the fast path serves it until a request needs
     /// one ([`ClientSession::make_hyper`]).
-    pub fn begin(
+    pub(crate) fn begin(
         alpn: &str,
         tls: bool,
         settings: Settings,
@@ -416,7 +416,12 @@ impl ClientSession {
     }
 
     /// Bytes from the conn (empty = EOF). Row 18: TAKEN is stated by the trait method (lib.rs), not here.
-    pub fn ingest(&mut self, now: u64, bytes: &[u8], out: &mut impl Put) -> Result<(), Fail> {
+    pub(crate) fn ingest(
+        &mut self,
+        now: u64,
+        bytes: &[u8],
+        out: &mut impl Put,
+    ) -> Result<(), Fail> {
         if !self.hyper {
             return self.dial.ingest(now, bytes, &mut self.mio, out);
         }
@@ -425,7 +430,7 @@ impl ClientSession {
     }
 
     /// The conn's own timer.
-    pub fn timer(&mut self, now: u64, out: &mut impl Put) -> Result<(), Fail> {
+    pub(crate) fn timer(&mut self, now: u64, out: &mut impl Put) -> Result<(), Fail> {
         if !self.hyper {
             return self.dial.timer(now, &mut self.mio, out);
         }
@@ -434,7 +439,7 @@ impl ClientSession {
 
     /// The engine's pieces (see `ServerSession::emit` for the set's grammar). HEAD comes on stream 0 and
     /// opens an exchange; the other pieces of the same set are for the stream it opened.
-    pub fn emit(
+    pub(crate) fn emit(
         &mut self,
         now: u64,
         stream: u64,

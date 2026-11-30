@@ -641,7 +641,7 @@ impl ServerSession {
     /// Only a multiplexing conn is served at once (its preface leaves with this answer, and its connection
     /// is never let go). Any other conn holds no hyper connection until its first byte: it begins as the idle
     /// notice leaves a conn that has read nothing, and `ingest` (or `timer`) makes the connection.
-    pub fn begin(
+    pub(crate) fn begin(
         alpn: &str,
         tls: bool,
         now: u64,
@@ -819,7 +819,12 @@ impl ServerSession {
     }
 
     /// Bytes from the conn (empty = EOF). Row 18: TAKEN is stated by the trait method (lib.rs), not here.
-    pub fn ingest(&mut self, now: u64, bytes: &[u8], out: &mut impl Put) -> Result<(), Fail> {
+    pub(crate) fn ingest(
+        &mut self,
+        now: u64,
+        bytes: &[u8],
+        out: &mut impl Put,
+    ) -> Result<(), Fail> {
         if !self.multiplex && !self.forced_hyper() {
             if self.retired.is_some() {
                 return self.fast_ingest(now, bytes, out);
@@ -1002,7 +1007,7 @@ impl ServerSession {
 
     /// The conn's own timer. A conn the idle notice let go of makes hyper's connection again first: the
     /// call is the next head's deadline, which that connection then reaches as hyper would have.
-    pub fn timer(&mut self, now: u64, out: &mut impl Put) -> Result<(), Fail> {
+    pub(crate) fn timer(&mut self, now: u64, out: &mut impl Put) -> Result<(), Fail> {
         if self.fast_mode() {
             let http1 = self.retired.is_some_and(|r| r.http1);
             let f = &mut self.fast;
@@ -1025,7 +1030,7 @@ impl ServerSession {
     /// the text), CONSUMED or CLOSE alone. `arg`: HEAD's flags when HEAD is present, else the lone piece's
     /// argument (RESET's code, REFUSE's status, CLOSE's reason). `credit`: CONSUMED's byte count. The END
     /// piece's own (empty) entry, when the engine sends one, is not read.
-    pub fn emit(
+    pub(crate) fn emit(
         &mut self,
         now: u64,
         stream: u64,
