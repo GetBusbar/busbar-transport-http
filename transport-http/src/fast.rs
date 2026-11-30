@@ -117,7 +117,7 @@ pub(crate) struct Fast {
     lines: Lines,
     /// A held head's records.
     held: Vec<u8>,
-    /// The host's wall clock (Unix seconds) at this call: the `date` of a head that states none.
+    /// The host's wall clock (Unix seconds) at this call: the `date` of a fast-path head that states none.
     pub(crate) wall: u64,
 }
 

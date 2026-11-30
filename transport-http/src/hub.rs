@@ -18,7 +18,7 @@
 
 use std::collections::VecDeque;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker};
 
@@ -1075,9 +1075,6 @@ pub(crate) struct Hub {
     pub(crate) exec: MemExec,
     /// The engine asked for the accepted conn's goodbye.
     pub(crate) closing: AtomicBool,
-    /// The host's wall clock (Unix seconds) at the call that runs hyper's tasks: the `date` an accepted
-    /// conn's answers state (`h1::state_date`). hyper's own `date` reads the OS clock, so it is off.
-    pub(crate) wall: AtomicU64,
     /// An HTTP/2 dial: hyper labels by wire stream, which is not the stream number the engine knows.
     translate: AtomicBool,
     /// The conn's label queue: where this session itself states that a message hyper dropped will not
@@ -1110,7 +1107,6 @@ impl Hub {
             }),
             exec,
             closing: AtomicBool::new(false),
-            wall: AtomicU64::new(0),
             translate: AtomicBool::new(false),
             labels,
         })
