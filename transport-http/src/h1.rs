@@ -20,7 +20,7 @@ use std::io::Write as _;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use busbar_plugin_sdk::fail::{refused::R_INVALID, Fail};
-use busbar_plugin_sdk::typed::transport::{Head, HeadWrite, Name};
+use busbar_plugin_sdk::typed::transport::{Head as WireHead, HeadWrite, Name};
 use busbar_plugin_sdk::typed::Full;
 use http::{HeaderMap, HeaderName, StatusCode};
 
@@ -320,7 +320,7 @@ impl Lines {
             u32::try_from((part.as_ptr() as usize).saturating_sub(head.as_ptr() as usize))
                 .unwrap_or(u32::MAX)
         };
-        for rec in Head::of(head).fields() {
+        for rec in WireHead::of(head).fields() {
             let rec = rec.map_err(|_| invalid("the head is not well-formed records"))?;
             match rec.name {
                 Name::Status => {

@@ -33,9 +33,7 @@ use busbar_plugin_sdk::memio::records::{
     self, piece, WireEnd, END_FAILED, WIRE_CONTROL, WIRE_PAYLOAD,
 };
 use busbar_plugin_sdk::memio::{Ended, MemIo, MemLabels, MemStream, Shape};
-use busbar_plugin_sdk::typed::transport::{
-    close, piece as pc, Backlog, Head, HeadWrite, Name, Sink,
-};
+use busbar_plugin_sdk::typed::transport::{close, piece as pc, Backlog, Head, HeadWrite, Name};
 use busbar_plugin_sdk::typed::Full;
 use zeroize::Zeroize;
 
