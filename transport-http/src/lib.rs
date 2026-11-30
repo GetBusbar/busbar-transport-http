@@ -46,6 +46,7 @@ mod target;
 mod wire;
 
 use busbar_plugin_sdk::fail::{refused::R_UNSUPPORTED, Fail};
+use busbar_plugin_sdk::host::HostExt;
 use busbar_plugin_sdk::memio::records::RecordPut;
 use busbar_plugin_sdk::typed::transport::{
     scheme, Conn, Declare, Emit, Methods, Role, Sides, Sink, Transport, Wire,
