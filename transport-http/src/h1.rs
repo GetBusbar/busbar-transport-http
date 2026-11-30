@@ -22,7 +22,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use busbar_plugin_sdk::fail::{refused::R_INVALID, Fail};
 use busbar_plugin_sdk::typed::transport::{Head as WireHead, HeadWrite, Name};
 use busbar_plugin_sdk::typed::Full;
-use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+use http::{HeaderMap, HeaderName, StatusCode};
 
 /// The most bytes hyper's first read of a conn takes (its read buffer's first size). A request shorter
 /// than this is read whole by hyper's first read, so its body is ONE inbound piece there too, and that read
@@ -405,15 +405,15 @@ pub(crate) struct Refused;
 const LAST_DATE_SECOND: u64 = 253_402_300_799;
 
 thread_local! {
-    /// The `date:` value of the second it was made for, as bytes and as the header value hyper is handed
-    /// (one rendering per second, as hyper caches its own).
-    static DATE: RefCell<(u64, [u8; DATE_LEN], HeaderValue)> =
-        const { RefCell::new((u64::MAX, [0; DATE_LEN], HeaderValue::from_static(""))) };
+    /// The `date:` value of the second it was made for (one rendering per second, as hyper caches its own).
+    static DATE: RefCell<(u64, [u8; DATE_LEN])> = const { RefCell::new((u64::MAX, [0; DATE_LEN])) };
 }
 
-/// The cached `date:` value of `second`, the host's wall clock in Unix seconds (`HostExt::now_s`, read
-/// once at the entry of the call): hyper's IMF-fixdate, made by hyper's own renderer. No clock is read here.
-fn with_date<R>(second: u64, f: impl FnOnce(&[u8; DATE_LEN], &HeaderValue) -> R) -> R {
+/// The `date:` value of `second`, the host's wall clock in Unix seconds (`HostExt::now_s`, read once at the
+/// entry of the call), appended to `dst`: hyper's IMF-fixdate, made by hyper's own renderer. No clock is read
+/// here. Only the fast path writes this line; on hyper's connections hyper writes its own (`auto_date_header`
+/// stays on), so the plugin itself never reads the OS clock.
+fn date(dst: &mut Vec<u8>, second: u64) {
     DATE.with(|cached| {
         let mut cached = cached.borrow_mut();
         if cached.0 != second {
@@ -421,36 +421,17 @@ fn with_date<R>(second: u64, f: impl FnOnce(&[u8; DATE_LEN], &HeaderValue) -> R)
             let mut rendered = [0u8; DATE_LEN];
             let mut w = &mut rendered[..];
             let _ = write!(w, "{}", httpdate::HttpDate::from(at));
-            let value =
-                HeaderValue::from_bytes(&rendered).unwrap_or_else(|_| HeaderValue::from_static(""));
-            *cached = (second, rendered, value);
+            *cached = (second, rendered);
         }
-        f(&cached.1, &cached.2)
-    })
-}
-
-/// The `date:` value of the host's `second`, appended to `dst`.
-fn date(dst: &mut Vec<u8>, second: u64) {
-    with_date(second, |rendered, _| dst.extend_from_slice(rendered));
-}
-
-/// THE `date` LINE OF EVERY ANSWER THIS SESSION HANDS HYPER. hyper's own `date` (its `auto_date_header`)
-/// is off on both connections: it reads the OS clock. An answer whose head states no `date` gets the
-/// host's `second` here, as the last line of its map, which is where hyper's HTTP/2 connection put its
-/// own and where [`encode_head`] writes it.
-pub(crate) fn state_date(headers: &mut HeaderMap, second: u64) {
-    if !headers.contains_key(http::header::DATE) {
-        with_date(second, |_, value| {
-            headers.insert(http::header::DATE, value.clone());
-        });
-    }
+        dst.extend_from_slice(&cached.1);
+    });
 }
 
 /// hyper's `Server::encode` for an HTTP/1.1 answer (lower-case names, no reason phrase of its own, a
 /// method that is not CONNECT, a status in 200..=599): the status line, the lines in a header map's order
-/// with hyper's handling of `content-length`, `transfer-encoding`, `connection`, `date` and `trailer`, then
-/// the host's `date:` line of `date_second` when the head states none (as [`state_date`] hands it to hyper),
-/// the framing line hyper adds, and the empty line. `dst` is cleared first.
+/// with hyper's handling of `content-length`, `transfer-encoding`, `connection`, `date` and `trailer`, the
+/// framing line hyper adds, the `date:` line of the host's `date_second` when the head states none (where
+/// hyper writes its own), and the empty line. `dst` is cleared first.
 pub(crate) fn encode_head(
     dst: &mut Vec<u8>,
     status: StatusCode,
@@ -623,13 +604,6 @@ pub(crate) fn encode_head(
             b"\r\n"
         });
     }
-    // A head that states no `date`: the host's, the last line of the map, as [`state_date`] gives it to
-    // hyper (whose own `date` is off), ahead of the framing line hyper adds.
-    if !wrote_date {
-        dst.extend_from_slice(b"date: ");
-        date(dst, date_second);
-        dst.extend_from_slice(b"\r\n");
-    }
     if !wrote_len {
         enc = match body {
             BodyLen::Unknown if can_chunked => {
@@ -657,7 +631,13 @@ pub(crate) fn encode_head(
     if !can_chunked {
         enc = Enc::Length(0);
     }
-    dst.extend_from_slice(b"\r\n");
+    if !wrote_date {
+        dst.extend_from_slice(b"date: ");
+        date(dst, date_second);
+        dst.extend_from_slice(b"\r\n\r\n");
+    } else {
+        dst.extend_from_slice(b"\r\n");
+    }
     if let (Enc::Chunked(fields), Some(names)) = (&mut enc, allowed) {
         *fields = Some(names);
     }

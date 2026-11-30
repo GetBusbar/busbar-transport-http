@@ -250,8 +250,6 @@ fn serve(mio: &mut MemIo, hub: &Arc<Hub>, tls: bool, multiplex: bool, http1_only
                     let mut builder = hyper::server::conn::http1::Builder::new();
                     builder
                         .labels(sink)
-                        // hyper's `date` reads the OS clock: every answer states the host's (`h1::state_date`).
-                        .auto_date_header(false)
                         // Preserve responses and pending admission when the peer closes only its write side.
                         // Hyper still rejects EOF before a declared request body is complete.
                         .half_close(true)
@@ -265,7 +263,6 @@ fn serve(mio: &mut MemIo, hub: &Arc<Hub>, tls: bool, multiplex: bool, http1_only
                     let mut builder = hyper::server::conn::http2::Builder::new(exec);
                     builder
                         .labels(sink)
-                        .auto_date_header(false)
                         .timer(timer)
                         .adaptive_window(false)
                         .initial_stream_window_size(H2_SESSION.stream_window)
@@ -706,11 +703,11 @@ impl ServerSession {
         self
     }
 
-    /// The host's wall clock for the call about to run (`HostExt::now_s`, Unix seconds): the `date` of every
-    /// answer head that states none, on the fast path and on hyper's connections alike. Never the OS clock.
+    /// The host's wall clock for the call about to run (`HostExt::now_s`, Unix seconds): the `date` the fast
+    /// path writes on an answer head that states none, where hyper (whose own `date` stays on for its
+    /// connections) would write it. Never the OS clock: the plugin reads no clock itself.
     pub(crate) fn wall(&mut self, second: u64) {
         self.fast.wall = second;
-        self.hub.wall.store(second, Ordering::Relaxed);
     }
 
     /// The idle notice (E_IDLE): an HTTP/1.1 conn between messages lets go of hyper's connection (the
@@ -1213,7 +1210,6 @@ impl ServerSession {
             http::header::CONTENT_TYPE,
             HeaderValue::from_static("text/plain; charset=utf-8"),
         );
-        h1::state_date(resp.headers_mut(), self.hub.wall.load(Ordering::Relaxed));
         if st.h2_server {
             st.handed(stream);
         } else {
@@ -1282,7 +1278,6 @@ impl ServerSession {
         let mut resp = Response::new(OutBody::new(self.hub.clone(), stream, true));
         *resp.status_mut() = status;
         *resp.headers_mut() = head.headers;
-        h1::state_date(resp.headers_mut(), self.hub.wall.load(Ordering::Relaxed));
         if whole {
             st.body(stream, OutQueue::empty());
         } else if complete_alone && !h2 {
