@@ -144,7 +144,10 @@ impl Transport for Http {
         put_taken(out, rx.len())?;
         let now = cx.services().mono_ns();
         match s {
-            Session::Server(s) => s.ingest(now, rx, out),
+            Session::Server(s) => {
+                s.wall(cx.services().now_s());
+                s.ingest(now, rx, out)
+            }
             Session::Client(s) => s.ingest(now, rx, out),
         }
     }
@@ -164,7 +167,10 @@ impl Transport for Http {
         let (lent, n) = e.lend::<3>();
         let args = (e.arg, e.credit);
         match s {
-            Session::Server(s) => s.emit(now, e.stream, e.pieces, args, &lent[..n], out),
+            Session::Server(s) => {
+                s.wall(cx.services().now_s());
+                s.emit(now, e.stream, e.pieces, args, &lent[..n], out)
+            }
             Session::Client(s) => s.emit(now, e.stream, e.pieces, args, &lent[..n], out),
         }
     }
@@ -174,7 +180,10 @@ impl Transport for Http {
         put_taken(out, 0)?;
         let now = cx.services().mono_ns();
         match s {
-            Session::Server(s) => s.timer(now, out),
+            Session::Server(s) => {
+                s.wall(cx.services().now_s());
+                s.timer(now, out)
+            }
             Session::Client(s) => s.timer(now, out),
         }
     }

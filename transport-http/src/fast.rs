@@ -117,6 +117,8 @@ pub(crate) struct Fast {
     lines: Lines,
     /// A held head's records.
     held: Vec<u8>,
+    /// The host's wall clock (Unix seconds) at this call: the `date` of a head that states none.
+    pub(crate) wall: u64,
 }
 
 /// `id`'s stream among the one being answered and the finishing ones.
@@ -248,6 +250,7 @@ impl Fast {
             buf: Vec::new(),
             lines: Lines::default(),
             held: Vec::new(),
+            wall: 0,
         }
     }
 
@@ -732,6 +735,7 @@ impl Fast {
                         seen,
                         len,
                         s.head_method,
+                        self.wall,
                     ),
                     len,
                 ))
@@ -754,6 +758,7 @@ impl Fast {
                         seen,
                         len,
                         s.head_method,
+                        self.wall,
                     ),
                     len,
                 ))

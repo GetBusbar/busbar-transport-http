@@ -5,7 +5,8 @@
 //! image (describe, check, open, offer per side, begin per role over HTTP/1.1 and HTTP/2, ingest of requests and
 //! responses, emit of every piece set, refuse, reset, consumed credit, idle, close, timer, EOF, refused begins, a
 //! refused open) was recorded from the image before its port to the typed interface, and the image must answer
-//! exactly it. Every response head states its own `date`, so no clock reaches the wire.
+//! exactly it. A head that states no `date` carries the host's wall clock, which the recorder's host fixes
+//! (`golden::FIXED`); hyper's own answers (its 400 to a head it cannot read) carry none. No OS clock reaches the wire.
 
 mod golden;
 
