@@ -653,6 +653,17 @@ impl ClientSession {
             }
         }
         let mut head = wire::read_request_head(bytes, self.h2)?;
+        // 1.6.0 refuses a sealed query value on an HTTP/2 dial, before anything of it reaches hyper: the
+        // HTTP/2 client loses the target's sealed places (h2 clears a request's extensions before it
+        // encodes the head), so the filler would leave in `:path` and the header slots would be numbered
+        // as if no query slot existed. No silent move to HTTP/1.1: the protocol is the operator's. Full
+        // support arrives with the I/O-layer framer (W-FORK-LABELS).
+        if self.h2 && !head.sealed_queries.is_empty() {
+            return Err(Fail::refused_because(
+                refused::R_UNSUPPORTED,
+                "a sealed query value is not supported on an HTTP/2 dial in this release",
+            ));
+        }
         // Two walks of the head: its records read into a map, and the map encoded by hyper.
         #[cfg(test)]
         crate::hub::cost::walked_out(2);
