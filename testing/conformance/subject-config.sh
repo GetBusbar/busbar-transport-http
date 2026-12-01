@@ -20,9 +20,18 @@ subject_config() {
   else
     tls='{"listen_insecure_transport": {"accept": ["plaintext"], "reason": "conformance lab: a throwaway loopback subject under test over cleartext h2c"}}'
   fi
-  mkdir -p "$d" && jq -n --arg listen "127.0.0.1:$2" --arg admin "127.0.0.1:$3" --arg plugins "$4" --arg sha "$5" --argjson tls "$tls" \
+  # Every plugin archive staged in plugins.dir, pinned by its exact SHA-256 (with plugins enabled the engine opens a
+  # native bootstrap dependency only when the base config pins its archive: kernel appbuild.rs
+  # validate_bootstrap_archive). A pinned file already present that hashes to its pin is used with no network.
+  local fetch='[]' f sum
+  for f in "$4"/*.tar.gz; do
+    [ -f "$f" ] || continue
+    sum=$( { sha256sum "$f" 2>/dev/null || shasum -a 256 "$f"; } | cut -d' ' -f1) || return 1
+    fetch=$(jq -c --arg u "https://conformance.forge.example/plugins/${f##*/}" --arg s "$sum" '. + [{url: $u, sha256: $s}]' <<< "$fetch") || return 1
+  done
+  mkdir -p "$d" && jq -n --arg listen "127.0.0.1:$2" --arg admin "127.0.0.1:$3" --arg plugins "$4" --arg sha "$5" --argjson tls "$tls" --argjson fetch "$fetch" \
     '{config_version: 1, listen: $listen, admin_listen: $admin, store: {module: "memory"}, providers: {},
-      plugins: {enabled: true, dir: $plugins},
+      plugins: {enabled: true, dir: $plugins, fetch: $fetch},
       "identity-providers": {"admin-tokens": {module: "admin-tokens", settings: {sha256: $sha}}},
       auth: {chain: ["keys"], admin_auth: ["admin-tokens"]}} + $tls' > "$d/config.yaml"
 }
