@@ -203,7 +203,8 @@ fn the_wire_is_the_recorded_golden() {
     let goaway = frame(7, 0, 0, &[0, 0, 0, 7, 0, 0, 0, 0]);
     let h2_server_settings = frame(4, 0, 0, &[]);
 
-    let steps = [
+    // On the heap: the steps are more than a stack array may hold (clippy::large_stack_arrays).
+    let steps = vec![
         Step::Offer(tp::ROLE_SERVER),
         Step::Offer(tp::ROLE_CLIENT),
         Step::Offer(9),
