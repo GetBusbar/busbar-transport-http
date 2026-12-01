@@ -61,7 +61,7 @@ dependencies = [
 [[package]]
 name = "busbar-ffi"
 version = "1.6.0-rc.2"
-source = "git+https://github.com/GetBusbar/busbar.git?rev=6015e74e2d07b096bb4dc88bfa54b2469d01502a#6015e74e2d07b096bb4dc88bfa54b2469d01502a"
+source = "git+https://github.com/GetBusbar/busbar.git?rev=1056e908b4e181baf4e858a62c02e344be7efe12#1056e908b4e181baf4e858a62c02e344be7efe12"
 dependencies = [
  "loom",
  "zerocopy",
@@ -70,7 +70,7 @@ dependencies = [
 [[package]]
 name = "busbar-plugin-sdk"
 version = "1.6.0-rc.2"
-source = "git+https://github.com/GetBusbar/busbar.git?rev=6015e74e2d07b096bb4dc88bfa54b2469d01502a#6015e74e2d07b096bb4dc88bfa54b2469d01502a"
+source = "git+https://github.com/GetBusbar/busbar.git?rev=1056e908b4e181baf4e858a62c02e344be7efe12#1056e908b4e181baf4e858a62c02e344be7efe12"
 dependencies = [
  "arc-swap",
  "base64",
@@ -261,8 +261,8 @@ dependencies = [
 
 [[package]]
 name = "h2"
-version = "0.4.20"
-source = "git+https://github.com/MattJackson/h2?rev=345627cc8d7616135be7662cb02dbe020053a0cb#345627cc8d7616135be7662cb02dbe020053a0cb"
+version = "0.4.21"
+source = "git+https://github.com/MattJackson/h2?rev=517716ab51dc0113e67d46496de1d622f8042b01#517716ab51dc0113e67d46496de1d622f8042b01"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -323,8 +323,8 @@ checksum = "df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9"
 
 [[package]]
 name = "hyper"
-version = "1.12.0"
-source = "git+https://github.com/MattJackson/hyper?rev=9847bcc20dd22134cbc288d783ed4844b57a2078#9847bcc20dd22134cbc288d783ed4844b57a2078"
+version = "1.13.0"
+source = "git+https://github.com/MattJackson/hyper?rev=8ad13d0ffb92f779892aa8544e997c243c9fb7d1#8ad13d0ffb92f779892aa8544e997c243c9fb7d1"
 dependencies = [
  "atomic-waker",
  "bytes",
