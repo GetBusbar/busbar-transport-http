@@ -5,8 +5,9 @@
 //! (H_METHOD, H_PATH, H_AUTHORITY, H_SCHEME or H_STATUS, then PAIR*, plus the core-written H_BUDGET_NS and
 //! H_BODY_LEN on a dial) and PAIR trailers.
 
-use busbar_plugin_abi::fail::{refused::R_INVALID, Fail};
-use busbar_plugin_abi::records::{tag as generic, Full, Records, Reply, U32Rec, U64Rec, Writer};
+use busbar_plugin_sdk::fail::{refused::R_INVALID, Fail};
+use busbar_plugin_sdk::typed::transport::{Head, HeadBuf, HeadWrite, Name, Value};
+use busbar_plugin_sdk::typed::Full;
 use http::{HeaderMap, HeaderName, HeaderValue};
 
 fn invalid(text: &'static str) -> Fail {
@@ -48,69 +49,62 @@ fn request_line(parts: &http::request::Parts, tls: bool) -> (&str, Option<&str>,
     (target, authority, scheme)
 }
 
-/// The head of an accepted request, as STREAM_HEAD's nested records, in a buffer of its own (allocated once,
-/// at its size). The session writes them straight into its answer instead ([`write_request_head`]).
-#[cfg(test)]
-pub(crate) fn request_head(parts: &http::request::Parts, tls: bool) -> Result<Reply, Full> {
-    let (target, authority, scheme) = request_line(parts, tls);
-    let mut w = Reply::with_capacity(
-        room(parts.method.as_str().len())
-            + room(target.len())
-            + room(authority.map_or(0, str::len))
-            + room(scheme.len())
-            + lines_room(&parts.headers),
-    );
-    write_request_head(&mut w, parts, tls)?;
-    Ok(w)
-}
-
 /// Writes the head of an accepted request as STREAM_HEAD's nested records. `tls` = the conn came in over TLS
 /// (the scheme an HTTP/1.1 head does not carry). Every field line but `host` (the authority carries it) is a
 /// PAIR.
 pub(crate) fn write_request_head(
-    w: &mut impl Writer,
+    w: &mut impl HeadWrite,
     parts: &http::request::Parts,
     tls: bool,
 ) -> Result<(), Full> {
     let (target, authority, scheme) = request_line(parts, tls);
-    w.put_text(generic::H_METHOD, parts.method.as_str())?;
-    w.put_text(generic::H_PATH, target)?;
+    w.method(parts.method.as_str())?;
+    w.path(target)?;
     if let Some(authority) = authority {
-        w.put_text(generic::H_AUTHORITY, authority)?;
+        w.authority(authority)?;
     }
-    w.put_text(generic::H_SCHEME, scheme)?;
+    w.scheme(scheme)?;
     for (name, value) in &parts.headers {
         if name == http::header::HOST {
             continue;
         }
-        w.put_pair(generic::PAIR, name.as_str(), value.as_bytes())?;
+        w.pair(name.as_str(), value.as_bytes())?;
     }
     Ok(())
 }
 
 /// The head of a dialled exchange's response: H_STATUS then every field line as a PAIR.
-pub(crate) fn response_head(parts: &http::response::Parts) -> Result<Reply, Full> {
-    let mut w = Reply::with_capacity(room(8) + lines_room(&parts.headers));
-    w.put_pod(
-        generic::H_STATUS,
-        &U32Rec {
-            value: u32::from(parts.status.as_u16()),
-            _r: 0,
-        },
-    )?;
-    for (name, value) in &parts.headers {
-        w.put_pair(generic::PAIR, name.as_str(), value.as_bytes())?;
-    }
+pub(crate) fn response_head(parts: &http::response::Parts) -> Result<HeadBuf, Full> {
+    let mut w = HeadBuf::with_capacity(room(8) + lines_room(&parts.headers));
+    write_response_head(&mut w, parts)?;
     Ok(w)
 }
 
-/// Trailers as PAIR records.
-pub(crate) fn pairs(trailers: &HeaderMap) -> Result<Reply, Full> {
-    let mut w = Reply::with_capacity(lines_room(trailers));
-    for (name, value) in trailers {
-        w.put_pair(generic::PAIR, name.as_str(), value.as_bytes())?;
+/// Writes a response head into any head writer.
+pub(crate) fn write_response_head(
+    w: &mut impl HeadWrite,
+    parts: &http::response::Parts,
+) -> Result<(), Full> {
+    w.status(u32::from(parts.status.as_u16()))?;
+    for (name, value) in &parts.headers {
+        w.pair(name.as_str(), value.as_bytes())?;
     }
+    Ok(())
+}
+
+/// Trailers as PAIR records.
+pub(crate) fn pairs(trailers: &HeaderMap) -> Result<HeadBuf, Full> {
+    let mut w = HeadBuf::with_capacity(lines_room(trailers));
+    write_pairs(&mut w, trailers)?;
     Ok(w)
+}
+
+/// Writes trailers into any head writer.
+pub(crate) fn write_pairs(w: &mut impl HeadWrite, trailers: &HeaderMap) -> Result<(), Full> {
+    for (name, value) in trailers {
+        w.pair(name.as_str(), value.as_bytes())?;
+    }
+    Ok(())
 }
 
 /// One PAIR record read as a header line, refused when its name or value is not one this wire can carry.
@@ -132,12 +126,13 @@ fn append_field(headers: &mut HeaderMap, name: HeaderName, value: HeaderValue) -
 /// PAIR records (a trailers piece) as a header map.
 pub(crate) fn read_pairs(bytes: &[u8]) -> Result<HeaderMap, Fail> {
     let mut map = HeaderMap::new();
-    for rec in Records::new(bytes) {
+    for rec in Head::of(bytes).fields() {
         let rec = rec.map_err(|_| invalid("the trailers are not well-formed records"))?;
-        if rec.tag != generic::PAIR {
+        if rec.name != Name::Pair {
             return Err(invalid("trailers carry PAIR records only"));
         }
         let (name, value) = rec
+            .value
             .pair()
             .map_err(|_| invalid("a trailer record is not a pair"))?;
         let (n, v) = field(name, value)?;
@@ -160,17 +155,19 @@ pub(crate) fn read_response_head(bytes: &[u8]) -> Result<ResponseHead, Fail> {
     let mut status = None;
     let mut headers = HeaderMap::new();
     let copy = bytes::Bytes::copy_from_slice(bytes);
-    for rec in Records::new(&copy) {
+    for rec in Head::of(&copy).fields() {
         let rec = rec.map_err(|_| invalid("the head is not well-formed records"))?;
-        match rec.tag {
-            generic::H_STATUS => {
-                let s: U32Rec = rec
-                    .pod()
+        match rec.name {
+            Name::Status => {
+                let s = rec
+                    .value
+                    .status()
                     .map_err(|_| invalid("H_STATUS is not a status record"))?;
-                status = Some(u16::try_from(s.value).map_err(|_| invalid("status out of range"))?);
+                status = Some(u16::try_from(s).map_err(|_| invalid("status out of range"))?);
             }
-            generic::PAIR => {
+            Name::Pair => {
                 let (name, value) = rec
+                    .value
                     .pair()
                     .map_err(|_| invalid("a head line is not a pair"))?;
                 let n = HeaderName::from_bytes(name.as_bytes())
@@ -207,20 +204,11 @@ pub(crate) struct RequestHead<'a> {
 /// The byte a sealed value's filler is made of. It never reaches the wire and says nothing about the value.
 const FILLER: u8 = b'x';
 
-/// Reads a sealed record's body: the name and the sealed value's length.
-fn sealed(body: &[u8]) -> Result<(&[u8], u32), Fail> {
-    let bad = || invalid("a sealed head record is not a name length, a value length and a name");
-    let fixed = body.get(..8).ok_or_else(bad)?;
-    let name_len = u32::from_le_bytes([fixed[0], fixed[1], fixed[2], fixed[3]]);
-    let len = u32::from_le_bytes([fixed[4], fixed[5], fixed[6], fixed[7]]);
-    let name = body
-        .get(8..)
-        .filter(|name| u32::try_from(name.len()).is_ok_and(|n| n == name_len))
-        .ok_or_else(bad)?;
-    if name.is_empty() || len == 0 {
-        return Err(bad());
-    }
-    Ok((name, len))
+/// Reads a sealed record: the name and the sealed value's length.
+fn sealed<'a>(value: &Value<'a>) -> Result<(&'a [u8], u32), Fail> {
+    value.sealed().ok_or_else(|| {
+        invalid("a sealed head record is not a name length, a value length and a name")
+    })
 }
 
 /// Reads `bytes` as a dialled request's head. The path, authority and scheme are lent from `bytes`.
@@ -241,23 +229,23 @@ pub(crate) fn read_request_head(bytes: &[u8], drop_host: bool) -> Result<Request
     // `read_response_head`); the path, authority and scheme stay lent from `bytes`. Both walks read the
     // same records in the same order.
     let copy = bytes::Bytes::copy_from_slice(bytes);
-    for (rec, kept) in Records::new(bytes).zip(Records::new(&copy)) {
+    for (rec, kept) in Head::of(bytes).fields().zip(Head::of(&copy).fields()) {
         let rec = rec.map_err(|_| invalid("the head is not well-formed records"))?;
-        match rec.tag {
+        match rec.name {
             // The wire carries the target before the lines, and sealed slots are covered in slot order
             // (rule L9): a sealed query after a sealed line could never be covered in order.
-            generic::H_SEALED_QUERY => {
+            Name::SealedQuery => {
                 if saw_sealed_pair {
                     return Err(invalid(
                         "a sealed query value is declared after a sealed header value",
                     ));
                 }
-                sealed_queries.push(sealed(rec.body)?);
+                sealed_queries.push(sealed(&rec.value)?);
             }
             // The serializer writes lines in the order of their names' first appearance: a sealed line
             // whose name already appeared would be written before the sealed lines declared ahead of it.
-            generic::H_SEALED_PAIR => {
-                let (name, len) = sealed(rec.body)?;
+            Name::SealedPair => {
+                let (name, len) = sealed(&rec.value)?;
                 let name = HeaderName::from_bytes(name)
                     .map_err(|_| invalid("a sealed header's name is not a field name"))?;
                 if headers.contains_key(&name) {
@@ -276,33 +264,46 @@ pub(crate) fn read_request_head(bytes: &[u8], drop_host: bool) -> Result<Request
                 append_field(&mut headers, name, value)?;
                 saw_sealed_pair = true;
             }
-            generic::H_METHOD => {
-                let m = rec.text().map_err(|_| invalid("H_METHOD is not text"))?;
+            Name::Method => {
+                let m = rec
+                    .value
+                    .text()
+                    .map_err(|_| invalid("H_METHOD is not text"))?;
                 method = Some(
                     http::Method::from_bytes(m.as_bytes())
                         .map_err(|_| invalid("H_METHOD is not an HTTP method"))?,
                 );
             }
-            generic::H_PATH => path = Some(rec.body),
-            generic::H_AUTHORITY => {
-                authority = Some(rec.text().map_err(|_| invalid("H_AUTHORITY is not text"))?);
+            Name::Path => path = Some(rec.value.bytes()),
+            Name::Authority => {
+                authority = Some(
+                    rec.value
+                        .text()
+                        .map_err(|_| invalid("H_AUTHORITY is not text"))?,
+                );
             }
-            generic::H_SCHEME => {
-                scheme = Some(rec.text().map_err(|_| invalid("H_SCHEME is not text"))?);
+            Name::Scheme => {
+                scheme = Some(
+                    rec.value
+                        .text()
+                        .map_err(|_| invalid("H_SCHEME is not text"))?,
+                );
             }
-            generic::H_BODY_LEN => {
-                let n: U64Rec = rec
-                    .pod()
-                    .map_err(|_| invalid("H_BODY_LEN is not a length record"))?;
-                body_len = Some(n.value);
+            Name::BodyLen => {
+                body_len = Some(
+                    rec.value
+                        .number()
+                        .map_err(|_| invalid("H_BODY_LEN is not a length record"))?,
+                );
             }
-            generic::PAIR => {
+            Name::Pair => {
                 let (name, value) = rec
+                    .value
                     .pair()
                     .map_err(|_| invalid("a head line is not a pair"))?;
                 let n = HeaderName::from_bytes(name.as_bytes())
                     .map_err(|_| invalid("a head line's name is not an HTTP field name"))?;
-                let shared = match kept.as_ref().ok().and_then(|k| k.pair().ok()) {
+                let shared = match kept.as_ref().ok().and_then(|k| k.value.pair().ok()) {
                     Some((_, kept)) => copy.slice_ref(kept),
                     None => bytes::Bytes::copy_from_slice(value),
                 };

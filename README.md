@@ -47,8 +47,7 @@ CI builds the release image with the `dropped-in` feature of `busbar-transport-h
 
 ## Tests
 
-The plugin's tests drive it through the SDK's safe test host (`busbar-plugin-test`): the transport and migrate
-suites, plus the unit tests of the settings, the target encoder and the head records.
+The plugin's plain unit tests cover the settings, the target encoder and the head records; `testing/conformance/cases.toml` (the transport and migrate cases) is run in CI by `busbar-plugin-conformance` against the built image.
 
 ## License
 

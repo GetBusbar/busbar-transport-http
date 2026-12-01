@@ -22,27 +22,25 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker};
 
-use busbar_plugin_abi::fail::{
+use busbar_plugin_sdk::fail::{
     failed::{F_LIMIT, F_PROTOCOL},
     refused::R_NOT_FOUND,
     Fail,
 };
-use busbar_plugin_abi::kinds::transport::transport::{
-    tag, CloseRec, StreamBody, StreamFlow, StreamHead, WakeAt, CLOSE_GRACEFUL, RESET_STALLED,
-    SH_END_STREAM,
+use busbar_plugin_sdk::memio::records::{
+    self, SessionRec, WireEnd, END_FAILED, END_FLUSH, END_NO_BODY, END_SHUTDOWN, S_MULTIPLEX,
+    WIRE_CONTROL, WIRE_PAYLOAD,
 };
-use busbar_plugin_abi::memio::records::{
-    self, SessionRec, StreamReset, WireEnd, END_FAILED, END_FLUSH, END_NO_BODY, END_SHUTDOWN,
-    S_MULTIPLEX, WIRE_CONTROL, WIRE_PAYLOAD,
-};
-use busbar_plugin_abi::memio::{Ended, MemExec, MemIo, MemLabels, Ran, Shape};
-use busbar_plugin_abi::records::{Full, Reply, U32Rec, Writer};
+use busbar_plugin_sdk::memio::{Ended, MemExec, MemIo, MemLabels, Ran, Shape};
+use busbar_plugin_sdk::typed::transport::{close, piece, Backlog, HeadBuf};
+use busbar_plugin_sdk::typed::Full;
 use bytes::{Buf, Bytes};
 use http::HeaderMap;
 use http_body::{Body, Frame, SizeHint};
 use hyper::client::conn::{http1, http2};
 
 use crate::wire;
+use crate::Put;
 
 /// HTTP/2 receive windows for both roles, in bytes. Give hyper the same limits the engine sees.
 pub(crate) const H2_SESSION: SessionRec = SessionRec {
@@ -80,14 +78,18 @@ pub(crate) const RESET_PROTOCOL: u32 = 1;
 /// The reset code of a stream the far end refused before acting on it (h2 REFUSED_STREAM's value).
 pub(crate) const RESET_REFUSED: u32 = 7;
 /// The reset code of a stream the far end cancelled (h2 CANCEL's value).
-const RESET_CANCEL: u32 = 8;
+pub(crate) const RESET_CANCEL: u32 = 8;
 /// The reset code of an exchange that outran `limits.upstream_request_timeout_secs` (outside every wire's space).
 pub(crate) const RESET_TIMEOUT: u32 = 0xFFFF_0002;
 
 /// What a task tells the engine, in order. A head and trailers stay in the wiping buffer they were written into.
 pub(crate) enum Event {
     /// STREAM_HEAD: `head` is the nested head records (a dial's response).
-    Head { stream: u64, end: bool, head: Reply },
+    Head {
+        stream: u64,
+        end: bool,
+        head: HeadBuf,
+    },
     /// STREAM_HEAD of an accepted request: its head records are written straight into the answer from
     /// hyper's parts of it ([`wire::write_request_head`]), never encoded into a buffer of their own first.
     /// The parts are boxed so that every event stays small: the queue's room is kept while the conn is
@@ -104,13 +106,16 @@ pub(crate) enum Event {
     /// so one record.
     Joined { stream: u64, buf: Vec<u8> },
     /// STREAM_TRAILERS: `pairs` is PAIR records.
-    Trailers { stream: u64, pairs: Reply },
+    Trailers { stream: u64, pairs: HeadBuf },
     /// STREAM_END.
     End(u64),
     /// STREAM_RESET. `flags`: RESET_NOT_PROCESSED when the far end guarantees it did not act on the stream.
     Reset { stream: u64, code: u32, flags: u32 },
     /// STREAM_WRITABLE.
     Writable(u64),
+    /// Records the dial's fast path owed the engine when hyper's connection took the conn (SR6): written
+    /// as they are, first.
+    Raw(Backlog),
 }
 
 impl Event {
@@ -123,80 +128,41 @@ impl Event {
             | Event::Trailers { stream, .. }
             | Event::Reset { stream, .. } => *stream,
             Event::End(stream) | Event::Writable(stream) => *stream,
+            Event::Raw(_) => 0,
         }
     }
 
     /// Writes the event's records. A body that does not fit whole keeps what is left, so a re-queued event
     /// never repeats a piece already written.
-    fn write(&mut self, w: &mut impl Writer) -> Result<(), Full> {
+    fn write(&mut self, w: &mut impl Put) -> Result<(), Full> {
         match self {
-            Event::Head { stream, end, head } => w.put_pod_tail(
-                tag::STREAM_HEAD,
-                &StreamHead {
-                    stream: *stream,
-                    flags: if *end { SH_END_STREAM } else { 0 },
-                    _r: 0,
-                },
-                head.as_bytes(),
-            ),
+            Event::Head { stream, end, head } => w.head(*stream, *end, head),
             Event::Request {
                 stream,
                 end,
                 parts,
                 tls,
-            } => w.put_pod_nested(
-                tag::STREAM_HEAD,
-                &StreamHead {
-                    stream: *stream,
-                    flags: if *end { SH_END_STREAM } else { 0 },
-                    _r: 0,
-                },
-                |nested| wire::write_request_head(nested, parts, *tls),
-            ),
+            } => w.head_with(*stream, *end, |nested| {
+                wire::write_request_head(nested, parts, *tls)
+            }),
             Event::Body { stream, bytes } => {
                 while !bytes.is_empty() {
                     let n = bytes.len().min(PIECE);
-                    w.put_pod_tail(
-                        tag::STREAM_BODY,
-                        &StreamBody {
-                            stream: *stream,
-                            flags: 0,
-                            _r: 0,
-                        },
-                        &bytes[..n],
-                    )?;
+                    w.body(*stream, 0, &bytes[..n])?;
                     bytes.advance(n);
                 }
                 Ok(())
             }
-            Event::Joined { stream, buf } => w.put_pod_tail(
-                tag::STREAM_BODY,
-                &StreamBody {
-                    stream: *stream,
-                    flags: 0,
-                    _r: 0,
-                },
-                &buf[..],
-            ),
-            Event::Trailers { stream, pairs } => w.put_pod_tail(
-                tag::STREAM_TRAILERS,
-                &StreamFlow { stream: *stream },
-                pairs.as_bytes(),
-            ),
-            Event::End(stream) => w.put_pod(tag::STREAM_END, &StreamFlow { stream: *stream }),
+            Event::Joined { stream, buf } => w.body(*stream, 0, &buf[..]),
+            Event::Trailers { stream, pairs } => w.trailers(*stream, pairs),
+            Event::End(stream) => w.stream_end(*stream),
             Event::Reset {
                 stream,
                 code,
                 flags,
-            } => StreamReset {
-                stream: *stream,
-                code: *code,
-                flags: *flags,
-            }
-            .put(w),
-            Event::Writable(stream) => {
-                w.put_pod(tag::STREAM_WRITABLE, &StreamFlow { stream: *stream })
-            }
+            } => w.reset(*stream, *code, *flags),
+            Event::Writable(stream) => w.writable(*stream),
+            Event::Raw(records) => w.append(records),
         }
     }
 }
@@ -345,29 +311,29 @@ pub(crate) struct Served {
 pub(crate) struct Wire {
     /// The engine knows the stream (its STREAM_HEAD or STREAM_OPENED is written): a record may name it
     /// (rule L2). Until then its bytes are the connection's and an end waits in `serializer`.
-    told: bool,
+    pub(crate) told: bool,
     /// A message for this stream was handed to hyper (bytes may be labelled with it from now on).
-    handed: bool,
+    pub(crate) handed: bool,
     /// The engine's END (or REFUSE) piece arrived: a successful end may be stated.
-    engine_ended: bool,
+    pub(crate) engine_ended: bool,
     /// The message is a refusal the engine asked for: its text is not a body the engine gave (rule L6).
-    refusal: bool,
+    pub(crate) refusal: bool,
     /// Bytes of the BODY pieces the engine emitted on the stream.
-    body_given: u64,
+    pub(crate) body_given: u64,
     /// PAYLOAD bytes of the stream that left the plugin.
-    payload_out: u64,
+    pub(crate) payload_out: u64,
     /// The serializer ended the message before the engine's END piece: the end mark waits for it.
-    serializer: Option<Ended>,
+    pub(crate) serializer: Option<Ended>,
     /// The stream's WIRE_END is written (or queued in `State::ends`).
-    ended: bool,
+    pub(crate) ended: bool,
     /// The serializer stated an end for the message (it is in the label queue, or already out): a body
     /// hyper drops from here on finished, it was not cut.
-    finished: bool,
+    pub(crate) finished: bool,
 }
 
 impl Wire {
     /// The end mark of a stream the serializer finished as `how`, by rules L5 and L6.
-    fn verdict(&self, how: Ended) -> (u32, u32) {
+    pub(crate) fn verdict(&self, how: Ended) -> (u32, u32) {
         let ok = match how {
             Ended::Failed(code) => return (END_FAILED, code),
             Ended::Shutdown => END_SHUTDOWN,
@@ -540,6 +506,57 @@ impl State {
     /// The conn has carried a request (an accepted conn's protocol is then chosen).
     pub(crate) fn carried(&self) -> bool {
         self.highest > 0
+    }
+
+    /// The highest stream number this session has given (0: none yet).
+    pub(crate) fn highest(&self) -> u64 {
+        self.highest
+    }
+
+    /// The fast path gave stream numbers up to `highest` (SR6): hyper's next request continues after them.
+    pub(crate) fn resume(&mut self, highest: u64) {
+        self.highest = self.highest.max(highest);
+        self.next = self.next.max(self.highest + 1);
+    }
+
+    /// hyper's dial connection takes the conn from the fast path (SR6): it numbers after the fast path's
+    /// streams, knows what the far end said of new streams, and tells what the fast path still owed first.
+    pub(crate) fn adopt_dial(
+        &mut self,
+        highest: u64,
+        no_new: bool,
+        no_new_told: bool,
+        events: Backlog,
+        ends: Vec<WireEnd>,
+        wires: Vec<(u64, Wire)>,
+    ) {
+        self.adopt(highest, events, ends, wires);
+        self.no_new |= no_new;
+        self.no_new_told |= no_new_told;
+    }
+
+    /// hyper's connection takes the conn from the fast path (SR6): it numbers after the fast path's streams,
+    /// tells what the fast path still owed first, and knows each stream whose end mark has not left.
+    pub(crate) fn adopt(
+        &mut self,
+        highest: u64,
+        events: Backlog,
+        ends: Vec<WireEnd>,
+        wires: Vec<(u64, Wire)>,
+    ) {
+        self.resume(highest);
+        // A message whose end mark has not left (its bytes are still in the pipe, or the engine's END is
+        // still owed): its stream is known here until that mark leaves, and settles then.
+        for (id, wire) in wires {
+            self.open_at(id, None, None, 0);
+            if let Some(s) = self.streams.get_mut(&id) {
+                s.wire = wire;
+            }
+        }
+        if !events.is_empty() {
+            self.events.push_front(Event::Raw(events));
+        }
+        self.ends.extend(ends);
     }
 
     /// The idle notice: the tables give back the storage they grew to (each is empty: [`State::quiet`]), and
@@ -1101,6 +1118,8 @@ impl Hub {
     }
 
     pub(crate) fn lock(&self) -> MutexGuard<'_, State> {
+        #[cfg(test)]
+        cost::locked();
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -1242,7 +1261,7 @@ impl Hub {
     /// RESET with code zero is the caller's cancel. A stall cut uses a transport-neutral code.
     pub(crate) fn reset(&self, stream: u64, code: u32) -> Result<(), Fail> {
         let reason = match code {
-            0 | RESET_STALLED => h2::Reason::CANCEL,
+            0 | piece::RESET_STALLED => h2::Reason::CANCEL,
             code => h2::Reason::from(code),
         };
         self.abort(stream, reason)
@@ -1555,7 +1574,7 @@ pub(crate) enum Call {
 pub(crate) fn finish(
     mio: &mut MemIo,
     hub: &Hub,
-    out: &mut impl Writer,
+    out: &mut impl Put,
     now: u64,
     call: Call,
 ) -> Result<(), Fail> {
@@ -1631,13 +1650,7 @@ pub(crate) fn finish(
                 ));
             }
             // Nothing is called on the session after its goodbye: the answer ends the conn.
-            out.put_pod(
-                tag::CLOSE,
-                &CloseRec {
-                    how: CLOSE_GRACEFUL,
-                    _r: 0,
-                },
-            )?;
+            out.close(close::GRACEFUL)?;
         }
         _ => {
             let wake = if unfinished || (closed && call != Call::Ingest) {
@@ -1646,16 +1659,10 @@ pub(crate) fn finish(
                 mio.next_wake()
             };
             if let Some(ns) = wake {
-                out.put_pod(tag::WAKE_AT, &WakeAt { mono_ns: ns })?;
+                out.wake_at(ns)?;
             }
             if closed && call == Call::Ingest {
-                out.put_pod(
-                    tag::CLOSE,
-                    &CloseRec {
-                        how: CLOSE_GRACEFUL,
-                        _r: 0,
-                    },
-                )?;
+                out.close(close::GRACEFUL)?;
             }
         }
     }
@@ -1671,9 +1678,69 @@ pub(crate) fn finish(
 /// frames every byte. Stated first, before the call changes anything: an answer with no room for it fails
 /// whole, with the session as it was, and the records that follow it are never lost to a full answer after
 /// the session already let them go.
-pub(crate) fn put_taken(out: &mut impl Writer, n: usize) -> Result<(), Fail> {
+pub(crate) fn put_taken(out: &mut impl Put, n: usize) -> Result<(), Fail> {
     let value = u32::try_from(n)
         .map_err(|_| Fail::failed_because(F_LIMIT, "an input longer than TAKEN can state"))?;
-    out.put_pod(tag::TAKEN, &U32Rec { value, _r: 0 })?;
+    out.taken(value)?;
     Ok(())
+}
+
+/// TEST-ONLY COST COUNTERS (SR6): what one request makes the session do, counted on the calling thread. A
+/// hub lock take, a task spawned on the conn's executor, and a walk of a message head (its bytes or its
+/// records) in each direction: `inbound` is the request an accepted conn reads (or the response a dial
+/// reads), `outbound` the head the engine gave that leaves as bytes.
+#[cfg(test)]
+pub(crate) mod cost {
+    use std::cell::Cell;
+
+    thread_local! {
+        static LOCKS: Cell<u64> = const { Cell::new(0) };
+        static SPAWNS: Cell<u64> = const { Cell::new(0) };
+        static INBOUND: Cell<u64> = const { Cell::new(0) };
+        static OUTBOUND: Cell<u64> = const { Cell::new(0) };
+    }
+
+    fn add(c: &'static std::thread::LocalKey<Cell<u64>>, n: u64) {
+        c.with(|c| c.set(c.get() + n));
+    }
+
+    /// The hub's lock was taken.
+    pub(crate) fn locked() {
+        add(&LOCKS, 1);
+    }
+
+    /// A task was spawned on the conn's executor.
+    pub(crate) fn spawned() {
+        add(&SPAWNS, 1);
+    }
+
+    /// `n` walks of an inbound head.
+    pub(crate) fn walked_in(n: u64) {
+        add(&INBOUND, n);
+    }
+
+    /// `n` walks of an outbound head.
+    pub(crate) fn walked_out(n: u64) {
+        add(&OUTBOUND, n);
+    }
+
+    /// What was counted since the last call, on this thread.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(crate) struct Cost {
+        pub(crate) hub_locks: u64,
+        pub(crate) spawned_tasks: u64,
+        pub(crate) inbound_head_walks: u64,
+        pub(crate) outbound_head_walks: u64,
+    }
+
+    /// Reads and clears the counters.
+    pub(crate) fn take() -> Cost {
+        let read = |c: &'static std::thread::LocalKey<Cell<u64>>| c.with(|c| c.replace(0));
+        Cost {
+            hub_locks: read(&LOCKS),
+            spawned_tasks: read(&SPAWNS),
+            inbound_head_walks: read(&INBOUND),
+            outbound_head_walks: read(&OUTBOUND),
+        }
+    }
 }

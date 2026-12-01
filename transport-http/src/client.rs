@@ -36,11 +36,10 @@ use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
-use busbar_plugin_abi::fail::{failed::F_LIMIT, refused, Fail};
-use busbar_plugin_abi::kinds::transport::transport::{tag, StreamFlow, CR_REVOKED, SH_END_STREAM};
-use busbar_plugin_abi::memio::records::{self, piece, SessionRec, RESET_NOT_PROCESSED};
-use busbar_plugin_abi::memio::{MemIo, MemTimer};
-use busbar_plugin_abi::records::Writer;
+use busbar_plugin_sdk::fail::{failed::F_LIMIT, refused, Fail};
+use busbar_plugin_sdk::memio::records::{piece, SessionRec, RESET_NOT_PROCESSED};
+use busbar_plugin_sdk::memio::{MemIo, MemTimer};
+use busbar_plugin_sdk::typed::transport::{close, piece::END_STREAM};
 use bytes::Bytes;
 use http::uri::{Authority, Parts, PathAndQuery, Scheme};
 use http::{HeaderValue, Method, Request, Uri};
@@ -49,17 +48,71 @@ use hyper::client::conn::{http1, http2};
 use hyper::rt::Timer as _;
 use hyper::serialization::{SealedSpan, SealedTarget};
 
+use crate::dial::{Dial, Pieces};
 use crate::hub::{
     finish, Call, Event, Hub, Live, OutBody, OutQueue, Sender, Sink, H2_SESSION, RESET_PROTOCOL,
     RESET_REFUSED, RESET_TIMEOUT,
 };
 use crate::server::{drain_credit, pump};
 use crate::settings::Settings;
+use crate::Put;
 use crate::{target, wire};
 
 /// HTTP/2 keep-alive ping interval and how long a ping may go unanswered.
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(30);
 const KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The far end's HTTP/2 frames, as far as a GOAWAY: whether one has come in whole.
+///
+/// hyper learns of a GOAWAY only when its client task is next polled, and nothing polls it until the next
+/// request is handed to it: its `SendRequest::is_closed` stays false through the ingest that carried the
+/// GOAWAY, and the request after it opens a stream that hyper then drops unsent. The contract says
+/// NO_NEW_STREAMS with that ingest and STREAM_BUSY for the next head, so the session reads the frame heads
+/// of what it feeds h2 (nine bytes each; the payloads are skipped) and knows of a GOAWAY as h2 does: once
+/// its last byte is in.
+#[derive(Default)]
+struct GoAwayWatch {
+    /// The frame head being read, and how much of it is in.
+    head: [u8; 9],
+    have: usize,
+    /// Payload bytes of the current frame still to skip.
+    skip: usize,
+    /// The current frame is a GOAWAY.
+    goaway: bool,
+    /// A whole GOAWAY came in.
+    seen: bool,
+}
+
+/// HTTP/2's GOAWAY frame type.
+const GOAWAY: u8 = 0x7;
+
+impl GoAwayWatch {
+    /// The far end's next bytes; `true` once a whole GOAWAY is among the bytes fed so far.
+    fn feed(&mut self, mut bytes: &[u8]) -> bool {
+        while !self.seen && !bytes.is_empty() {
+            if self.have < self.head.len() {
+                let n = (self.head.len() - self.have).min(bytes.len());
+                self.head[self.have..self.have + n].copy_from_slice(&bytes[..n]);
+                self.have += n;
+                bytes = &bytes[n..];
+                if self.have < self.head.len() {
+                    break;
+                }
+                self.skip =
+                    u32::from_be_bytes([0, self.head[0], self.head[1], self.head[2]]) as usize;
+                self.goaway = self.head[3] == GOAWAY;
+            }
+            let n = self.skip.min(bytes.len());
+            self.skip -= n;
+            bytes = &bytes[n..];
+            if self.skip == 0 {
+                self.seen = self.goaway;
+                self.have = 0;
+            }
+        }
+        self.seen
+    }
+}
 
 /// One dialled connection.
 pub struct ClientSession {
@@ -68,6 +121,31 @@ pub struct ClientSession {
     h2: bool,
     tls: bool,
     settings: Settings,
+    /// hyper's client connection is up: HTTP/2 from `begin`; HTTP/1.1 once a request the fast path does
+    /// not take needs it, and from then on for the conn's life.
+    hyper: bool,
+    /// The HTTP/1.1 keep-alive fast path (SR6): it serves the conn while no hyper connection is up.
+    dial: Dial,
+    /// HTTP/2: the far end's frames, read as far as a GOAWAY.
+    goaway: GoAwayWatch,
+}
+
+/// Spawns hyper's HTTP/1.1 client connection for the conn: its handshake hands the sender to the hub.
+fn spawn_h1(mio: &mut MemIo, hub: &Arc<Hub>) {
+    let io = mio.io();
+    let sink = Arc::new(Sink { hub: hub.clone() });
+    let task_hub = hub.clone();
+    #[cfg(test)]
+    crate::hub::cost::spawned();
+    mio.spawn(async move {
+        let mut b = http1::Builder::new();
+        b.labels(sink);
+        if let Ok((sender, conn)) = b.handshake::<_, OutBody>(io).await {
+            handshaken(&task_hub, Some(Sender::H1(sender)));
+            let _ = conn.await;
+        }
+        handshaken(&task_hub, None);
+    });
 }
 
 fn refuse(text: &'static str) -> Fail {
@@ -206,6 +284,9 @@ async fn run(
         .into_parts();
     let end = body.is_end_stream();
     let head = wire::response_head(&parts).map_err(|_| unsent)?;
+    // Two walks of the head: hyper parsed its bytes into parts, and the parts are written as records.
+    #[cfg(test)]
+    crate::hub::cost::walked_in(2);
     // An HTTP/1.1 answer that says `connection: close` is the far end taking no further request.
     let closing = keep.sender.is_some()
         && parts
@@ -280,12 +361,26 @@ impl ClientSession {
     /// `begin` for a conn the engine dialled. The answer is the SESSION record and the handshake's preface
     /// (an h2 SETTINGS frame) as parts on stream 0. `alpn` is what the dial's TLS negotiated (empty on a
     /// cleartext dial).
-    pub fn begin(
+    ///
+    /// An HTTP/1.1 dial makes no hyper connection here: the fast path serves it until a request needs
+    /// one ([`ClientSession::make_hyper`]).
+    pub(crate) fn begin(
         alpn: &str,
         tls: bool,
         settings: Settings,
         now: u64,
-        out: &mut impl Writer,
+        out: &mut impl Put,
+    ) -> Result<ClientSession, Fail> {
+        Self::begin_with(alpn, tls, settings, now, out, false)
+    }
+
+    fn begin_with(
+        alpn: &str,
+        tls: bool,
+        settings: Settings,
+        now: u64,
+        out: &mut impl Put,
+        hyper_only: bool,
     ) -> Result<ClientSession, Fail> {
         let h2 = match alpn {
             "h2" => true,
@@ -300,12 +395,15 @@ impl ClientSession {
         let mut mio = MemIo::new();
         let hub = Hub::new(mio.executor(), mio.labels());
         hub.lock().h2 = h2;
-        let (io, exec, timer) = (mio.io(), mio.executor(), mio.timer());
-        let sink = Arc::new(Sink { hub: hub.clone() });
-        let task_hub = hub.clone();
+        let dial = Dial::new(mio.io(), mio.labels());
         if h2 {
+            let (io, exec, timer) = (mio.io(), mio.executor(), mio.timer());
+            let sink = Arc::new(Sink { hub: hub.clone() });
+            let task_hub = hub.clone();
             // hyper labels an HTTP/2 request by its wire stream, which is not the number the engine knows.
             hub.translates();
+            #[cfg(test)]
+            crate::hub::cost::spawned();
             mio.spawn(async move {
                 let mut b = http2::Builder::new(exec);
                 // `adaptive_window(false)` first: `adaptive_window(true)` after the sizes would reset both.
@@ -322,16 +420,8 @@ impl ClientSession {
                 }
                 handshaken(&task_hub, None);
             });
-        } else {
-            mio.spawn(async move {
-                let mut b = http1::Builder::new();
-                b.labels(sink);
-                if let Ok((sender, conn)) = b.handshake::<_, OutBody>(io).await {
-                    handshaken(&task_hub, Some(Sender::H1(sender)));
-                    let _ = conn.await;
-                }
-                handshaken(&task_hub, None);
-            });
+        } else if hyper_only {
+            spawn_h1(&mut mio, &hub);
         }
         let session = if h2 {
             H2_SESSION
@@ -345,33 +435,95 @@ impl ClientSession {
             h2,
             tls,
             settings,
+            hyper: h2 || hyper_only,
+            dial,
+            goaway: GoAwayWatch::default(),
         })
     }
 
+    /// hyper's HTTP/1.1 client connection takes the conn from the fast path, as `begin` made it before the
+    /// fast path: numbered after the fast path's streams, with what the fast path still owes the engine
+    /// handed to the hub. It serves the conn from here on.
+    fn make_hyper(&mut self) {
+        self.hyper = true;
+        let (events, ends, wires) = self.dial.hand_over();
+        self.hub.lock().adopt_dial(
+            self.dial.highest,
+            self.dial.no_new,
+            self.dial.no_new_told,
+            events,
+            ends,
+            wires,
+        );
+        spawn_h1(&mut self.mio, &self.hub);
+    }
+
+    /// Test knob: a dial served by hyper alone, as every dial was before the fast path (the SR6 goldens).
+    #[cfg(test)]
+    pub(crate) fn begin_hyper_only(
+        alpn: &str,
+        tls: bool,
+        settings: Settings,
+        now: u64,
+        out: &mut impl Put,
+    ) -> Result<ClientSession, Fail> {
+        Self::begin_with(alpn, tls, settings, now, out, true)
+    }
+
     /// Bytes from the conn (empty = EOF). Row 18: TAKEN is stated by the trait method (lib.rs), not here.
-    pub fn ingest(&mut self, now: u64, bytes: &[u8], out: &mut impl Writer) -> Result<(), Fail> {
+    pub(crate) fn ingest(
+        &mut self,
+        now: u64,
+        bytes: &[u8],
+        out: &mut impl Put,
+    ) -> Result<(), Fail> {
+        if !self.hyper {
+            return self.dial.ingest(now, bytes, &mut self.mio, out);
+        }
+        // A GOAWAY is the far end taking no new stream: said with this ingest's answer, and every head
+        // after it is STREAM_BUSY, without waiting for hyper to find out on the next request.
+        if self.h2 && !self.goaway.seen && self.goaway.feed(bytes) {
+            self.hub.lock().no_new = true;
+        }
         self.mio.feed(bytes);
         finish(&mut self.mio, &self.hub, out, now, Call::Ingest)
     }
 
     /// The conn's own timer.
-    pub fn timer(&mut self, now: u64, out: &mut impl Writer) -> Result<(), Fail> {
+    pub(crate) fn timer(&mut self, now: u64, out: &mut impl Put) -> Result<(), Fail> {
+        if !self.hyper {
+            return self.dial.timer(now, &mut self.mio, out);
+        }
         finish(&mut self.mio, &self.hub, out, now, Call::Ingest)
     }
 
     /// The engine's pieces (see `ServerSession::emit` for the set's grammar). HEAD comes on stream 0 and
     /// opens an exchange; the other pieces of the same set are for the stream it opened.
-    pub fn emit(
+    pub(crate) fn emit(
         &mut self,
         now: u64,
         stream: u64,
         pieces: u32,
         (arg, credit): (u32, u64),
         blobs: &[&[u8]],
-        out: &mut impl Writer,
+        out: &mut impl Put,
     ) -> Result<(), Fail> {
         if pieces == 0 {
             return Err(refuse("an emit names no piece"));
+        }
+        if !self.hyper {
+            let settings = self.settings;
+            let set = Pieces {
+                stream,
+                pieces,
+                arg,
+                blobs,
+            };
+            if self.dial.emit(now, set, &settings, &mut self.mio, out)? {
+                return Ok(());
+            }
+            // A request the fast path does not take: hyper's client takes the set, and the conn.
+            self.make_hyper();
         }
         if pieces & piece::TOGETHER != 0 {
             if pieces & !piece::TOGETHER != 0 {
@@ -396,10 +548,10 @@ impl ClientSession {
                     .ok_or_else(|| refuse("a piece that carries bytes has no entry"))
             };
             let mut stream = stream;
-            // A head that travels with END and nothing between, or alone under SH_END_STREAM, is the whole
+            // A head that travels with END and nothing between, or alone under END_STREAM, is the whole
             // request: the engine stating the end with the head (its END piece said the older way).
             let whole = pieces == (piece::HEAD | piece::END)
-                || (pieces == piece::HEAD && arg & SH_END_STREAM != 0);
+                || (pieces == piece::HEAD && arg & END_STREAM != 0);
             if pieces & piece::HEAD != 0 {
                 if stream != 0 {
                     return Err(refuse(
@@ -410,16 +562,16 @@ impl ClientSession {
                 let Some(id) = self.open(whole, ended, next()?)? else {
                     // Busy: no stream opened, nothing written, nothing of the head kept. Not a fault: the
                     // engine opens the request on another connection.
-                    records::put_stream_busy(out)?;
+                    out.busy()?;
                     return Ok(());
                 };
-                out.put_pod(tag::STREAM_OPENED, &StreamFlow { stream: id })?;
+                out.opened(id)?;
                 stream = id;
             }
             if pieces & piece::BODY != 0
                 && self.hub.queue(stream, next()?, self.settings.body_max)?
             {
-                out.put_pod(tag::STREAM_FULL, &StreamFlow { stream })?;
+                out.full(stream)?;
             }
             if pieces & piece::TRAILERS != 0 {
                 self.hub.trailers(stream, next()?)?;
@@ -433,8 +585,8 @@ impl ClientSession {
             // Dropping the sender ends the conn when its streams do: an h2 conn says GOAWAY, an HTTP/1.1
             // conn has nothing to say.
             piece::CLOSE => {
-                // CR_REVOKED: nothing in flight may finish; any other reason lets the exchanges end.
-                if arg == CR_REVOKED {
+                // close::REVOKED: nothing in flight may finish; any other reason lets the exchanges end.
+                if arg == close::REVOKED {
                     self.hub.abort_all();
                 }
                 self.hub.lock().sender = None;
@@ -501,6 +653,9 @@ impl ClientSession {
             }
         }
         let mut head = wire::read_request_head(bytes, self.h2)?;
+        // Two walks of the head: its records read into a map, and the map encoded by hyper.
+        #[cfg(test)]
+        crate::hub::cost::walked_out(2);
         if head.body_len.is_some_and(|n| n > self.settings.body_max) {
             return Err(Fail::failed_because(
                 F_LIMIT,
@@ -571,6 +726,8 @@ impl ClientSession {
         if self.h2 {
             *req.version_mut() = http::Version::HTTP_2;
         }
+        #[cfg(test)]
+        crate::hub::cost::spawned();
         self.mio.spawn(exchange(
             self.hub.live(id),
             req,

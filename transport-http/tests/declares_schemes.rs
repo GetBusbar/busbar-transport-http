@@ -13,7 +13,7 @@ fn the_schemes_are_http_and_a_secured_https() {
     assert_eq!((SCHEMES[0].1, SCHEMES[0].2), (80, 0));
     assert_eq!(
         (SCHEMES[1].1, SCHEMES[1].2),
-        (443, busbar_plugin_abi::transport::SCH_TLS)
+        (443, busbar_plugin_sdk::transport::SCH_TLS)
     );
 }
 
