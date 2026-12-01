@@ -1,16 +1,173 @@
 #!/usr/bin/env bash
-# tlsfuzzer: TLSfuzzer @5eebc446 (the staged instrument, busbar-release instruments.tsv row tlsfuzzer), its upstream
-# scripts/test-tls13-certificate-verify.py with every case it defines (-n 0, nothing excluded), against the subject's
-# mTLS listener: it tests the engine's TLS via transport-http. TLSfuzzer's console is kept as upstream/tlsfuzzer.log;
-# the gate counts its own summary. Third-party runtime only: the pinned wheels into a venv of the gate's Python.
+# tlsfuzzer: TLSfuzzer @5eebc446 (the staged instrument, busbar-release instruments.tsv row tlsfuzzer): EVERY applicable
+# upstream script (PM ruling; K-AUDIT-tls F3), against subjects booted to match upstream's own server profiles; it tests
+# the engine's TLS via transport-http. Selection: upstream's tests/tlslite-ng.json (each profile's scripts with their
+# arguments), with each profile, script, entry or argument file that does not apply named with its reason in
+# testing/conformance/tlsfuzzer-applicability.tsv (also published as upstream/not-applicable.tsv; not-run, never passed),
+# and with the arguments that describe the tlslite-ng server (its suites, signature algorithms, groups, HRR cookie)
+# replaced by the ones that describe this subject (the table's arg rows; PM ruling, 2 Dec). Upstream's per-script
+# -e/-x/-X/--exc (tlslite-ng's own exclusions and expected failures) are dropped: every probe runs, so "check sigalgs in
+# cert request" runs (M4), against the profile 1 subject booted with client_auth optional as tlslite --reqcert is.
+# Optional argument i/N: run shard i of N of the runnable entries (each shard its own row and time budget). Credentials: upstream's
+# expired, CA-flagged test certificates are replaced by lab certificates of the same key type (client ones issued by
+# the lab client CA the mTLS subject trusts); keys and certificates are inputs, no script or probe is changed.
+# Each script's console is upstream/tlsfuzzer-p<profile>-<n>-<script>.log; report.json sums their own closing summaries
+# (PASS and XFAIL pass, FAIL and XPASS fail, SKIP skips; TOTAL = PASS+XFAIL+FAIL+XPASS, K-AUDIT-tls F8). A script that
+# ends without its summary is a harness failure, never a fabricated upstream case. Third-party runtime only: the pinned wheels into a venv of the
+# gate's Python. Control health (ours, never the verdict): test-tls13-certificate-verify.py against the pinned nginx
+# requesting a client certificate (control) and requesting none (negative control), legs/controls.json.
 set -uo pipefail
-I=/opt/busbar-conformance/tlsfuzzer; S=$(mktemp -d); mkdir -p "$S/src"
-openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=tlsfuzzer-client -keyout "$S/client.key" -out "$S/client.pem" 2>/dev/null
-CLIENT_CA="$S/client.pem"; . "$(dirname "$0")/boot.sh"; trap '[ -z "$BPID" ] || kill "$BPID" 2>/dev/null; rm -rf "$W" "$S"' EXIT
+BOOT_DEFER=1 . "$(dirname "$0")/boot.sh"
+I=/opt/busbar-conformance/tlsfuzzer; S="$W/tf"; SRC="$S/src"; mkdir -p "$SRC" "$S/rc"
 V="tlsfuzzer $(cat "$I/revision" 2>/dev/null)"; echo "$V" > "$CONFORMANCE_OUT/upstream/version"
-std="TLS 1.3 CertificateVerify (RFC 8446) as TLSfuzzer reports it (tests engine TLS via transport-http)"; plan="test-tls13-certificate-verify.py, every case (-n 0)"
-[ -z "$SERVED" ] || { verdict not-run "$std" "$plan" "$V" "$SERVED"; exit 1; }
-"${CONFORMANCE_PYTHON:?}" -m venv "$S/venv" && "$S/venv/bin/pip" install -q --no-index --no-deps "$I"/wheels/tlslite_ng-*.whl "$I"/wheels/ecdsa-*.whl "$I"/wheels/six-*.whl && tar -xf "$I/source.tar" -C "$S/src" \
+A=testing/conformance/tlsfuzzer-applicability.tsv
+std="TLS (RFC 8446, RFC 5246 and their extensions) as TLSfuzzer reports it (tests engine TLS via transport-http)"
+plan="every applicable TLSfuzzer script of upstream's tests/tlslite-ng.json profiles, every probe; exclusions with reasons: $A"
+"${CONFORMANCE_PYTHON:?}" -m venv "$S/venv" && "$S/venv/bin/pip" install -q --no-index --no-deps "$I"/wheels/tlslite_ng-*.whl "$I"/wheels/ecdsa-*.whl "$I"/wheels/six-*.whl && tar -xf "$I/source.tar" -C "$SRC" \
   || { verdict not-run "$std" "$plan" "$V" "the TLSfuzzer instrument did not install"; exit 1; }
-(cd "$S/src" && PYTHONPATH=. "$S/venv/bin/python" scripts/test-tls13-certificate-verify.py -h 127.0.0.1 -p "$PORT" -k "$S/client.key" -c "$S/client.pem" -n 0) > "$CONFORMANCE_OUT/upstream/tlsfuzzer.log" 2>&1; rc=$?
-if [ "$rc" -eq 0 ]; then verdict pass "$std" "$plan" "$V"; else verdict fail "$std" "$plan" "$V" "TLSfuzzer exit $rc: $(grep -E '^(TOTAL|PASS|FAIL|XPASS|SKIP):' "$CONFORMANCE_OUT/upstream/tlsfuzzer.log" | tr '\n' ' ')"; exit 1; fi
+M="$SRC/tests/tlslite-ng.json"
+
+# The upstream profiles and this table must agree, one row per profile, with the same server command.
+drift=$(jq -r 'to_entries[] | "\(.key)\t\(.value.server_command[3:] | join(" "))"' "$M" \
+  | diff - <(awk -F'\t' '$1 == "profile" { print $2 "\t" $4 }' "$A") | head -5)
+[ -z "$drift" ] || { verdict fail "$std" "$plan" "$V" "upstream's tests/tlslite-ng.json profiles differ from $A: $drift"; exit 1; }
+
+# Lab credentials. Server: one per key type a run profile needs. Client: a lab CA (the mTLS subject's client_ca) and leaves.
+lab_cert "$S/s-rsa" rsa:2048 && lab_cert "$S/s-rsa-pss" "rsa-pss -pkeyopt rsa_keygen_bits:2048" \
+  && lab_cert "$S/s-ec" "ec -pkeyopt ec_paramgen_curve:P-256" && lab_cert "$S/s-ed25519" ed25519 \
+  || { verdict not-run "$std" "$plan" "$V" "the lab server certificates could not be made"; exit 1; }
+client() { # client <name> <key spec>: a leaf issued by the lab client CA
+  # shellcheck disable=SC2086
+  openssl req -new -newkey $2 -nodes -subj "/CN=tlsfuzzer-client-$1" -keyout "$S/c-$1.key" -out "$S/c-$1.csr" 2>/dev/null \
+    && openssl x509 -req -in "$S/c-$1.csr" -CA "$S/ca.pem" -CAkey "$S/ca.key" -CAcreateserial -days 90 -out "$S/c-$1.pem" \
+      -extfile <(printf 'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=clientAuth\n') 2>/dev/null
+}
+openssl req -x509 -newkey rsa:2048 -nodes -days 90 -subj /CN=tlsfuzzer-lab-client-ca -keyout "$S/ca.key" -out "$S/ca.pem" 2>/dev/null \
+  && client rsa rsa:2048 && client rsapss "rsa-pss -pkeyopt rsa_keygen_bits:2048" && client ec "ec -pkeyopt ec_paramgen_curve:P-256" && client ed25519 ed25519 \
+  || { verdict not-run "$std" "$plan" "$V" "the lab client certificates could not be made"; exit 1; }
+MAP=$(jq -n --arg s "$S" '{
+  "tests/clientX509Key.pem": "\($s)/c-rsa.key", "tests/clientX509Cert.pem": "\($s)/c-rsa.pem",
+  "tests/serverX509Key.pem": "\($s)/c-rsa.key", "tests/serverX509Cert.pem": "\($s)/c-rsa.pem",
+  "tests/clientRSAPSSKey.pem": "\($s)/c-rsapss.key", "tests/clientRSAPSSCert.pem": "\($s)/c-rsapss.pem",
+  "tests/serverECKey.pem": "\($s)/c-ec.key", "tests/serverECCert.pem": "\($s)/c-ec.pem",
+  "tests/serverEd25519Key.pem": "\($s)/c-ed25519.key", "tests/serverEd25519Cert.pem": "\($s)/c-ed25519.pem",
+  "srv:tests/serverX509Key.pem": "\($s)/s-rsa/key.pem", "srv:tests/serverX509Cert.pem": "\($s)/s-rsa/cert.pem"}')
+
+# One subject per run profile.
+declare -A SPORT=() SWHY=()
+while IFS=$'\t' read -r kind key subj _ _; do
+  [ "$kind" = profile ] && [ "$subj" != - ] || continue
+  [ -n "${SPORT[$subj]:-}${SWHY[$subj]:-}" ] && continue
+  case $subj in
+    rsa) boot_subject rsa "$S/s-rsa/cert.pem" "$S/s-rsa/key.pem" ;;
+    # tlslite --reqcert REQUESTS a client certificate (a client may send none): the listener's opt-in client_auth optional.
+    # A core without that setting refuses the key at boot; it is then booted with mandatory mTLS, and the verdict says so.
+    rsa-reqcert) boot_subject rsa-reqcert "$S/s-rsa/cert.pem" "$S/s-rsa/key.pem" "$S/ca.pem" optional
+      if [ -n "$SUBJECT_SERVED" ] && grep -q client_auth "$CONFORMANCE_OUT/subject-rsa-reqcert.log"; then
+        boot_subject rsa-reqcert "$S/s-rsa/cert.pem" "$S/s-rsa/key.pem" "$S/ca.pem"
+        RQNOTE="; the subject has no client_auth optional setting: profile 1 ran against mandatory mTLS"
+      fi ;;
+    rsa-pss) boot_subject rsa-pss "$S/s-rsa-pss/cert.pem" "$S/s-rsa-pss/key.pem" ;;
+    ec) boot_subject ec "$S/s-ec/cert.pem" "$S/s-ec/key.pem" ;;
+    ed25519) boot_subject ed25519 "$S/s-ed25519/cert.pem" "$S/s-ed25519/key.pem" ;;
+    *) verdict fail "$std" "$plan" "$V" "$A names an unknown subject $subj"; exit 1 ;;
+  esac
+  SPORT[$subj]=$SUBJECT_PORT; SWHY[$subj]=$SUBJECT_SERVED
+done < <(grep -v '^#' "$A")
+
+# The jobs: every test entry of every run profile, minus the profiles, scripts, argument files and entries the table
+# names NOT APPLICABLE (published as upstream/not-applicable.tsv; they count as not-run, never as passed); the rest runs.
+# Arguments: upstream's, minus -e/-x/-X/--exc (every probe runs) and -h/-p (the subject's), with tlslite-ng's test
+# credentials mapped to the lab ones, and with each `arg` row of the table applied: an upstream argument that describes
+# the tlslite-ng server (its signature algorithms, its cipher suites, its HRR cookie, ...) is replaced by the one that
+# describes this subject, as the script's own --help defines it. No script and no probe is changed.
+# Sharding (optional first argument i/N): this run takes the runnable entries whose sequence number is i modulo N.
+UP="$CONFORMANCE_OUT/upstream"; : > "$S/jobs"; printf 'profile\tscript\targuments\treason\n' > "$UP/not-applicable.tsv"; printf 'profile\tscript\targuments\treason\n' > "$UP/lab-gaps.tsv"
+SHARD=${1:-1/1}; SI=${SHARD%/*}; SN=${SHARD#*/}
+[[ $SI =~ ^[1-9][0-9]*$ && $SN =~ ^[1-9][0-9]*$ ]] && [ "$SI" -le "$SN" ] || { verdict fail "$std" "$plan" "$V" "bad shard $SHARD (i/N)"; exit 1; }
+n=0; seq=0
+while IFS=$'\t' read -r p subj name args own; do
+  why=$(awk -F'\t' -v p="$p" -v s="$name" -v o="${own:--}" '($1 == "profile" && $2 == p && $3 == "-") || ($1 == "script" && $2 == s) || ($1 == "entry" && $2 == s && ($3 == "*" || $3 == p) && $4 == o) { print $5; exit }' "$A")
+  [ -n "$why" ] || why=$(jq -r '.[]' <<< "$args" | while read -r a; do awk -F'\t' -v a="$a" '$1 == "argfile" && $2 == a { print $5; exit }' "$A"; done | head -1)
+  if [ -n "$why" ]; then
+    excluded="$UP/not-applicable.tsv"
+    [[ $why == "LAB GAP:"* ]] && excluded="$UP/lab-gaps.tsv"
+    printf '%s\t%s\t%s\t%s\n' "$p" "$name" "${own:--}" "$why" >> "$excluded"
+    continue
+  fi
+  seq=$((seq + 1)); [ $(( (seq - 1) % SN + 1 )) -eq "$SI" ] || continue
+  n=$((n + 1))
+  over=$(awk -F'\t' -v p="$p" -v s="$name" '$1 == "arg" && $2 == s && ($3 == "*" || $3 == p) { i = index($4, " "); printf "%s\t%s\n", substr($4, 1, i - 1), substr($4, i + 1) }' "$A" \
+    | jq -R -s -c 'split("\n") | map(select(. != "") | split("\t") | {flag: .[0], value: .[1]})')
+  printf '%03d\t%s\t%s\t%s\t%s\n' "$seq" "$p" "$name" "$subj" \
+    "$(jq -c --argjson m "$MAP" --argjson o "$over" 'reduce .[] as $a ({out: [], skip: false, prev: null};
+        if .skip then .skip = false
+        elif ($a | IN("-e", "-x", "-X", "--exc", "-h", "-p")) then .skip = true
+        elif ($o | map(.flag) | index($a)) != null then (if ($o[] | select(.flag == $a) | .value) != "-" then .skip = true else . end)
+        elif (.prev | IN("-k", "-c")) and ($m[$a] != null) then .out += [$m[$a]]
+        elif (.prev | IN("--srv-key", "--srv-cert")) and ($m["srv:" + $a] != null) then .out += [$m["srv:" + $a]]
+        else .out += [$a] end | .prev = $a) | .out + [$o[] | select(.value != "-") | .flag, .value]' <<< "$args")" >> "$S/jobs"
+done < <(jq -r --slurpfile a <(awk -F'\t' '$1 == "profile" { print "{\"p\":" $2 ",\"s\":\"" $3 "\"}" }' "$A") \
+  'to_entries[] | .key as $p | ($a | map(select(.p == $p))[0].s) as $s | .value as $v
+   | $v.tests[] | [$p, $s, .name, (($v.common_arguments // []) + (.arguments // []) | tojson), ((.arguments // []) | join(" "))] | @tsv' "$M")
+
+run_one() {
+  local seq p name subj args port log
+  IFS=$'\t' read -r seq p name subj args <<< "$1"
+  log="$UP/tlsfuzzer-p$p-$seq-${name%.py}.log"; port=${SPORT[$subj]}
+  if [ -n "${SWHY[$subj]}" ]; then echo "${SWHY[$subj]}" > "$log"; echo 1 > "$S/rc/$seq"; return; fi
+  mapfile -t a < <(jq -r '.[]' <<< "$args")
+  (cd "$SRC" && PYTHONPATH=. timeout 900 "$S/venv/bin/python" "scripts/$name" -h 127.0.0.1 -p "$port" "${a[@]}") > "$log" 2>&1
+  echo $? > "$S/rc/$seq"
+}
+export -f run_one; export UP S SRC
+# Bash cannot export arrays: hand them over as declarations.
+ARRAYS=$(declare -p SPORT SWHY)
+tr '\n' '\0' < "$S/jobs" | xargs -0 -P "$(nproc)" -I{} bash -c "$ARRAYS"'; run_one "$1"' _ {}
+
+# tally <log>: "passed failed skipped" from the script's own closing summary, or nothing.
+tally() {
+  awk -F': ' '$1 ~ /^(TOTAL|SKIP|PASS|XFAIL|FAIL|XPASS)$/ && $2 ~ /^[0-9]+$/ { n[$1]++; v[$1] = $2 }
+    END { for (k in n) if (n[k] != 1) exit 1
+          if (!("TOTAL" in v) || !("SKIP" in v) || !("PASS" in v) || !("XFAIL" in v) || !("FAIL" in v) || !("XPASS" in v)) exit 1
+          r = v["PASS"] + v["XFAIL"] + v["FAIL"] + v["XPASS"]
+          if (r != v["TOTAL"] && r + v["SKIP"] != v["TOTAL"]) exit 1
+          print v["PASS"] + v["XFAIL"], v["FAIL"] + v["XPASS"], v["SKIP"] }' "$1" 2>/dev/null
+}
+sp=0; sf=0; ss=0; broken=(); red=()
+while IFS=$'\t' read -r seq p name _; do
+  log="$UP/tlsfuzzer-p$p-$seq-${name%.py}.log"
+  if read -r a b c <<< "$(tally "$log")" && [ -n "${c:-}" ]; then
+    sp=$((sp + a)); sf=$((sf + b)); ss=$((ss + c)); [ "$b" = 0 ] && [ "$(cat "$S/rc/$seq" 2>/dev/null)" = 0 ] || red+=("p$p:$name")
+  else
+    broken+=("p$p:$name"); red+=("p$p:$name")
+  fi
+done < "$S/jobs"
+
+# Control health (ours): the certificate-verify script against the pinned nginx.
+L="$CONFORMANCE_OUT/legs"; cv() { (cd "$SRC" && PYTHONPATH=. timeout 900 "$S/venv/bin/python" scripts/test-tls13-certificate-verify.py -h 127.0.0.1 -p "$2" -k "$S/c-rsa.key" -c "$S/c-rsa.pem" -n 0) > "$1" 2>&1; }
+control=not-run; negative=not-run
+if PEER_CERT="$S/s-rsa/cert.pem" PEER_KEY="$S/s-rsa/key.pem" nginx_peer control "    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_client_certificate $S/ca.pem; ssl_verify_client optional;
+    location / { return 200 \"tlsfuzzer control\\n\"; }"; then
+  cv "$L/control-cv.log" "$PEER_PORT"; crc=$?; read -r _ cf _ <<< "$(tally "$L/control-cv.log")"
+  control=fail; [ "$crc" -eq 0 ] && [ "${cf:-x}" = 0 ] && control=pass
+fi
+if PEER_CERT="$S/s-rsa/cert.pem" PEER_KEY="$S/s-rsa/key.pem" nginx_peer negative "    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_verify_client off;
+    location / { return 200 \"tlsfuzzer negative control\\n\"; }"; then
+  cv "$L/negative-cv.log" "$PEER_PORT"; nrc=$?; read -r _ nf _ <<< "$(tally "$L/negative-cv.log")"
+  negative=not-red; [ "$nrc" -ne 0 ] && [ "${nf:-0}" -gt 0 ] && negative=graded-red
+fi
+jq -n --arg c "$control" --arg n "$negative" '{origin: "ours", control: $c, negative_control: $n}' > "$L/controls.json"
+
+report tlsfuzzer "$V" "$sp" "$sf" "$ss" "$control" "$negative"
+na=$(($(wc -l < "$UP/not-applicable.tsv") - 1))
+lab_gaps=$(($(wc -l < "$UP/lab-gaps.tsv") - 1))
+printf '%s\n' "${broken[@]}" | jq -R -s 'split("\n") | map(select(. != "")) | {origin: "ours", missing_summaries: .}' > "$UP/harness-errors.json"
+why="$n scripts run ($na entries not applicable, upstream/not-applicable.tsv; $lab_gaps required entries blocked by lab gaps, upstream/lab-gaps.tsv): $sp passed, $sf failed, $ss skipped probes; red scripts: ${red[*]:-none}; without summary: ${broken[*]:-none}; control health (ours): control $control, negative control $negative${RQNOTE:-}"
+if [ "$n" -gt 0 ] && [ "$sf" = 0 ] && [ ${#red[@]} = 0 ] && [ "$lab_gaps" = 0 ]; then
+  verdict pass "$std" "$plan" "$V" "$why"
+else
+  verdict fail "$std" "$plan" "$V" "$(cut -c1-3000 <<< "$why")"; exit 1
+fi
