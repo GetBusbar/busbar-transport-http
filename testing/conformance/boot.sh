@@ -35,17 +35,16 @@ wait_port() { local _; for _ in $(seq 1 90); do (exec 3<>"/dev/tcp/127.0.0.1/$1"
 # Empty cert/key select the existing cleartext listener. Otherwise it serves that certificate (and verifies client certificates against that CA when given: required, or with client_auth
 # optional a client may present none, as an operator can configure the listener). Sets SUBJECT_PORT and SUBJECT_SERVED (empty when
 # it serves, else why not). Its log is subject.log (the default subject) or subject-<name>.log.
+# shellcheck source=testing/conformance/subject-config.sh
+. "$(dirname "$0")/subject-config.sh"
 boot_subject() {
-  local d="$W/subject-$1" log="$CONFORMANCE_OUT/subject-$1.log" admin ca= pid
+  local d="$W/subject-$1" log="$CONFORMANCE_OUT/subject-$1.log" admin digest pid
   [ "$1" = default ] && log="$CONFORMANCE_OUT/subject.log"
-  mkdir -p "$d"; SUBJECT_PORT=$(free_port); admin=$(free_port)
-  [ -z "${4:-}" ] || ca=", \"client_ca\": {\"file\": \"$4\"}"
-  [ -z "${5:-}" ] || ca="$ca, \"client_auth\": \"$5\""
-  printf '{"listen": "127.0.0.1:%s", "admin_listen": "127.0.0.1:%s", "store": {"module": "memory"}, "providers": {}, "models": {}, "plugins": {"dir": "%s"},\n "identity-providers": {"admin-tokens": {"module": "admin-tokens", "token": {"env": "BUSBAR_ADMIN_TOKEN"}}}, "auth": {"chain": [], "admin_auth": ["admin-tokens"]},\n "tls": {"cert": {"file": "%s"}, "key": {"file": "%s"}%s}}\n' "$SUBJECT_PORT" "$admin" "$W/plugins" "$2" "$3" "$ca" > "$d/config.yaml"
-  if [ -z "$2" ] && [ -z "$3" ]; then
-    jq 'del(.tls)' "$d/config.yaml" > "$d/cleartext.yaml" && mv "$d/cleartext.yaml" "$d/config.yaml" || return 1
-  fi
-  (cd "$d" && BUSBAR_ADMIN_TOKEN=$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n') BUSBAR_CONFIG="$d/config.yaml" exec "$BUSBAR_CONFORMANCE_SUBJECT") > "$log" 2>&1 &
+  SUBJECT_PORT=$(free_port); admin=$(free_port)
+  # The operator credential: the digest of a random token nobody holds (the harness never calls the admin API).
+  digest=$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n' | sha256sum | cut -d' ' -f1)
+  subject_config "$d" "$SUBJECT_PORT" "$admin" "$W/plugins" "$digest" "$2" "$3" "${4:-}" "${5:-}" || { SUBJECT_SERVED="the subject ($1) could not be configured"; return 1; }
+  (cd "$d" && BUSBAR_CONFIG="$d/config.yaml" exec "$BUSBAR_CONFORMANCE_SUBJECT") > "$log" 2>&1 &
   pid=$!; PIDS+=("$pid")
   SUBJECT_SERVED=; wait_port "$SUBJECT_PORT" "$pid" || SUBJECT_SERVED="the subject ($1) did not serve: $(tail -3 "$log" | tr "\n" " ")"
 }

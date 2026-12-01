@@ -16,6 +16,17 @@ tf_map() {
   "srv:tests/serverX509Key.pem": "\($s)/s-rsa/key.pem", "srv:tests/serverX509Cert.pem": "\($s)/s-rsa/cert.pem"}'
 }
 
+# tf_entries <manifest> <table>: every test entry of upstream's tests/tlslite-ng.json, one per line:
+# "<profile>\t<subject>\t<script>\t<arguments JSON>\t<its own upstream arguments, space-joined>", the subject from the
+# table's profile rows. The arguments JSON is written as is (JSON text holds no raw tab or newline), never through
+# @tsv, which doubles every backslash and so broke an argument holding a quote or \r\n; the own arguments keep @tsv's
+# form, the form the table's entry rows are written in.
+tf_entries() {
+  jq -r --slurpfile a <(awk -F'\t' '$1 == "profile" { print "{\"p\":" $2 ",\"s\":\"" $3 "\"}" }' "$2") \
+    'to_entries[] | .key as $p | ($a | map(select(.p == $p))[0].s) as $s | .value as $v
+     | $v.tests[] | "\($p)\t\($s // "")\t\(.name)\t\(($v.common_arguments // []) + (.arguments // []) | tojson)\t\([(.arguments // []) | join(" ")] | @tsv)"' "$1"
+}
+
 # tf_reason <table> <map> <subject gaps> <profile> <subject> <script> <its upstream arguments or -> <arguments JSON>:
 # the entry's NOT APPLICABLE or LAB GAP reason, or - when it runs. In order: the table's profile, script and entry rows;
 # its argfile rows; a LAB GAP of the entry's subject (<subject gaps>: JSON {subject: reason}, a subject whose own
