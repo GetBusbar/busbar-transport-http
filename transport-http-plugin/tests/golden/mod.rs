@@ -93,17 +93,18 @@ impl HostCrypto for NoCrypto {
     }
 }
 
-/// The answer block every crossing writes into (16 MiB, the reply cap).
+/// The answer block every crossing writes into (16 MiB, the reply cap), unless a [`Step::Room`] states less.
 const MAX_OUT: usize = 16 << 20;
 
-/// One crossing, recorded as a line. Returns its answer bytes.
+/// One crossing, recorded as a line, its answer written into a block of `room` bytes. Returns its answer bytes.
 fn cross(
     log: &mut String,
     conn: &mut Conn,
     label: &str,
+    room: usize,
     f: impl FnOnce(&mut OutLease) -> Status,
 ) -> Vec<u8> {
-    let mut lease = OutLease::new(vec![0; MAX_OUT], MAX_OUT).expect("an out lease");
+    let mut lease = OutLease::new(vec![0; room], room).expect("an out lease");
     let status = f(&mut lease);
     let bytes = lease.with_answer(<[u8]>::to_vec);
     let _ = write!(log, "{label} {} ", status.0);
@@ -913,17 +914,24 @@ pub enum Step<'a> {
     Timer,
     /// Drop the session (core's cancel), recorded as its own line.
     Drop,
+    /// From here on every call is handed this clock reading (`mono_ns`): a stated jump, as core's clock moves
+    /// between calls, so a deadline can pass. Recorded as its own line.
+    At(u64),
+    /// From here on every answer is written into a block of this many bytes (an answer the engine funded
+    /// tight), so what does not fit waits for a later answer. Recorded as its own line.
+    Room(usize),
 }
 
 /// A transport image's transcript: describe; check, then open, with `settings`; then every step, one line each,
-/// on a fixed clock (`mono_ns` 1e9 in every call and from the host).
+/// on a fixed clock (`mono_ns` 1e9 in every call, until a [`Step::At`] moves it; 1e9 from the host).
 pub fn transport(plugin: &'static LinkedPlugin, settings: &[u8], steps: &[Step<'_>]) -> String {
-    const NOW: u64 = 1_000_000_000;
+    let mut now: u64 = 1_000_000_000;
+    let mut room = MAX_OUT;
     let mut log = String::new();
     // The current session's connection bytes, as the recorder follows them (a new one per `Begin`).
     let mut wire = Conn::new();
     let image = Admitted::linked(plugin).expect("a linked image");
-    cross(&mut log, &mut wire, "describe", |lease| {
+    cross(&mut log, &mut wire, "describe", room, |lease| {
         image.describe(&FIXED, lease)
     });
     let open =
@@ -936,11 +944,11 @@ pub fn transport(plugin: &'static LinkedPlugin, settings: &[u8], steps: &[Step<'
             }
             OpenAnswer::Chain(_) => Status::FAULT,
         };
-    cross(&mut log, &mut wire, "check", |lease| {
+    cross(&mut log, &mut wire, "check", room, |lease| {
         open(OPEN_DRY_RUN, lease, &mut None)
     });
     let mut inst = None;
-    cross(&mut log, &mut wire, "open", |lease| {
+    cross(&mut log, &mut wire, "open", room, |lease| {
         open(0, lease, &mut inst)
     });
     let Some(inst) = inst.map(std::sync::Arc::new) else {
@@ -956,30 +964,39 @@ pub fn transport(plugin: &'static LinkedPlugin, settings: &[u8], steps: &[Step<'
             None => Status::FAULT,
         };
         match step {
-            Step::Offer(role) => cross(&mut log, &mut wire, &format!("{n}.offer"), |lease| {
-                tp::pack::offer(NOW, *role, |c| inst.call(tp::slot::offer, c, lease))
+            Step::Offer(role) => cross(&mut log, &mut wire, &format!("{n}.offer"), room, |lease| {
+                tp::pack::offer(now, *role, |c| inst.call(tp::slot::offer, c, lease))
             }),
-            Step::Begin(conn) => cross(&mut log, wire.renew(), &format!("{n}.begin"), |lease| {
-                let (status, opened) =
-                    tp::pack::begin(NOW, conn, |c| inst.open_session(tp::slot::begin, c, lease));
-                session = opened;
-                status
-            }),
-            Step::Ingest(bytes) => cross(&mut log, &mut wire, &format!("{n}.ingest"), |lease| {
-                tp::pack::ingest(NOW, Bytes::new(bytes), |c| {
-                    on(&mut session, tp::slot::ingest, lease, c)
+            Step::Begin(conn) => cross(
+                &mut log,
+                wire.renew(),
+                &format!("{n}.begin"),
+                room,
+                |lease| {
+                    let (status, opened) = tp::pack::begin(now, conn, |c| {
+                        inst.open_session(tp::slot::begin, c, lease)
+                    });
+                    session = opened;
+                    status
+                },
+            ),
+            Step::Ingest(bytes) => {
+                cross(&mut log, &mut wire, &format!("{n}.ingest"), room, |lease| {
+                    tp::pack::ingest(now, Bytes::new(bytes), |c| {
+                        on(&mut session, tp::slot::ingest, lease, c)
+                    })
                 })
-            }),
+            }
             Step::Emit {
                 stream,
                 pieces,
                 arg,
                 credit,
                 parts,
-            } => cross(&mut log, &mut wire, &format!("{n}.emit"), |lease| {
+            } => cross(&mut log, &mut wire, &format!("{n}.emit"), room, |lease| {
                 let blobs: Vec<Bytes<'_>> = parts.iter().map(|p| Bytes::new(p)).collect();
                 tp::pack::emit(
-                    NOW,
+                    now,
                     *stream,
                     *pieces,
                     *arg,
@@ -988,12 +1005,22 @@ pub fn transport(plugin: &'static LinkedPlugin, settings: &[u8], steps: &[Step<'
                     |c| on(&mut session, tp::slot::emit, lease, c),
                 )
             }),
-            Step::Timer => cross(&mut log, &mut wire, &format!("{n}.timer"), |lease| {
-                tp::pack::timer(NOW, |c| on(&mut session, tp::slot::timer, lease, c))
+            Step::Timer => cross(&mut log, &mut wire, &format!("{n}.timer"), room, |lease| {
+                tp::pack::timer(now, |c| on(&mut session, tp::slot::timer, lease, c))
             }),
             Step::Drop => {
                 session = None;
                 let _ = writeln!(log, "{n}.drop");
+                Vec::new()
+            }
+            Step::At(at) => {
+                now = *at;
+                let _ = writeln!(log, "{n}.at {at}");
+                Vec::new()
+            }
+            Step::Room(bytes) => {
+                room = *bytes;
+                let _ = writeln!(log, "{n}.room {bytes}");
                 Vec::new()
             }
         };
