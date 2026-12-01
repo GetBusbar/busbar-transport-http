@@ -164,3 +164,35 @@ fn every_staged_plugin_archive_is_pinned_by_its_sha256() {
     assert!(ok, "{err}");
     std::fs::remove_dir_all(&dir).expect("scratch removed");
 }
+
+/// The chain names the built-in `keys` verifier, which needs `auth.signing_key` (BUSBAR-3115; there is no default key,
+/// pipeline 71738: every subject refused). The subject gets a fresh ed25519 key per run: 64 hex characters, the
+/// format `busbar --generate-signing-key` prints (busbar root/cli.rs), with no trailing newline (a `file` secret is
+/// its bytes untouched), in the subject's own directory, referenced as a `file` secret.
+#[test]
+fn the_subject_signs_its_keys_with_a_fresh_key_of_its_own() {
+    let dir = scratch("signing-key");
+    let subject = dir.join("subject");
+    let (ok, err) = configure(
+        &subject,
+        &[
+            "20011",
+            "20012",
+            "/lab/plugins",
+            DIGEST,
+            "/lab/cert.pem",
+            "/lab/key.pem",
+        ],
+        &format!(
+            r#".auth.signing_key == {{file: "{}/signing.key"}}"#,
+            subject.display()
+        ),
+    );
+    assert!(ok, "{err}");
+    let key = std::fs::read_to_string(subject.join("signing.key")).expect("signing.key");
+    assert!(
+        key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()),
+        "64 hex characters and nothing else: {key:?}"
+    );
+    std::fs::remove_dir_all(&dir).expect("scratch removed");
+}
