@@ -111,3 +111,25 @@ fn the_secret_module_the_subjects_tls_references_name_is_a_companion() {
         "busbar-secret-file resolves the subject's `file` references: {companions}"
     );
 }
+
+/// The subject loads its candidate pack and companions: `plugins.enabled` is the engine's master switch, default
+/// false, under which every tarball in plugins.dir is inert (kernel config/mod.rs PluginsCfg::enabled; pipeline
+/// 71274: the sealed busbar-secret-file never loaded, so `{file: …}` stayed undeclared, BUSBAR-3121).
+#[test]
+fn the_subject_enables_its_plugins() {
+    let dir = scratch("plugins-enabled");
+    let (ok, err) = configure(
+        &dir,
+        &[
+            "20007",
+            "20008",
+            "/lab/plugins",
+            DIGEST,
+            "/lab/cert.pem",
+            "/lab/key.pem",
+        ],
+        r#".plugins.enabled == true and .plugins.dir == "/lab/plugins""#,
+    );
+    assert!(ok, "{err}");
+    std::fs::remove_dir_all(&dir).expect("scratch removed");
+}
