@@ -133,3 +133,34 @@ fn the_subject_enables_its_plugins() {
     assert!(ok, "{err}");
     std::fs::remove_dir_all(&dir).expect("scratch removed");
 }
+
+/// Each plugin archive the gate staged in the subject's plugins.dir is pinned by its exact SHA-256 in
+/// `plugins.fetch`: with plugins enabled, the engine opens a native bootstrap dependency only when the operator's base
+/// config pins its archive (kernel appbuild.rs validate_bootstrap_archive; pipeline 71557: admin-tokens refused,
+/// BUSBAR-6013). A pinned file already present and hashing to its pin is used with no network (preflight.rs).
+#[test]
+fn every_staged_plugin_archive_is_pinned_by_its_sha256() {
+    let dir = scratch("fetch-pins");
+    let plugins = dir.join("plugins");
+    std::fs::create_dir_all(&plugins).expect("plugins dir");
+    std::fs::write(plugins.join("busbar-auth-admin-tokens.tar.gz"), b"a").expect("archive");
+    std::fs::write(plugins.join("busbar-transport-http.tar.gz"), b"b").expect("archive");
+    std::fs::write(plugins.join("README"), b"not an archive").expect("other file");
+    let (ok, err) = configure(
+        &dir.join("subject"),
+        &[
+            "20009",
+            "20010",
+            plugins.to_str().expect("utf-8"),
+            DIGEST,
+            "/lab/cert.pem",
+            "/lab/key.pem",
+        ],
+        // sha256("a") and sha256("b").
+        r#"[.plugins.fetch[] | {file: (.url | split("/") | last), sha256}] | sort_by(.file) == [
+             {file: "busbar-auth-admin-tokens.tar.gz", sha256: "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb"},
+             {file: "busbar-transport-http.tar.gz", sha256: "3e23e8160039594a33894f6564e1b1348bbd7a0088d42c4acb73eeaed59c009d"}]"#,
+    );
+    assert!(ok, "{err}");
+    std::fs::remove_dir_all(&dir).expect("scratch removed");
+}
