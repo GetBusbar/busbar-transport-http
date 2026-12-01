@@ -83,3 +83,31 @@ fn a_cleartext_subject_is_stamped_and_states_its_plaintext() {
     assert!(ok, "{err}");
     std::fs::remove_dir_all(&dir).expect("scratch removed");
 }
+
+/// The subject's TLS certificate and key are `{file: …}` secret references, which the core resolves only through an
+/// admitted secret module declaring `file` (BUSBAR-3121, transport-http pipeline 70997: no subject served). The
+/// companions the gate loads beside the candidate (testing/conformance/plugins) carry it: busbar-secret-file.
+#[test]
+fn the_secret_module_the_subjects_tls_references_name_is_a_companion() {
+    let dir = scratch("secret-ref");
+    let (ok, err) = configure(
+        &dir,
+        &[
+            "20005",
+            "20006",
+            "/lab/plugins",
+            DIGEST,
+            "/lab/cert.pem",
+            "/lab/key.pem",
+        ],
+        r#"(.tls.cert | keys) == ["file"] and (.tls.key | keys) == ["file"]"#,
+    );
+    assert!(ok, "{err}");
+    std::fs::remove_dir_all(&dir).expect("scratch removed");
+    let companions =
+        std::fs::read_to_string(conformance("plugins")).expect("testing/conformance/plugins");
+    assert!(
+        companions.lines().any(|l| l.trim() == "busbar-secret-file"),
+        "busbar-secret-file resolves the subject's `file` references: {companions}"
+    );
+}
