@@ -177,6 +177,15 @@ fn the_wire_is_the_recorded_golden() {
         ],
         None,
     );
+    // HTTP/2: a sealed header alone. 1.6.0 refuses a sealed query value on an HTTP/2 dial (R_UNSUPPORTED;
+    // the unit test `an_h2_dial_refuses_a_sealed_query_value_and_writes_nothing_of_it`).
+    let client_sealed_h2 = dialled(
+        "GET",
+        "/feed?a=1",
+        &[("x-req", b"2")],
+        &[(tag::H_SEALED_PAIR, "x-api-key", 7)],
+        None,
+    );
     // A line that changes how hyper keeps the conn: hyper's client takes it, and what the fast path owes.
     let client_keep = request("GET", "/kept", &[("connection", b"keep-alive")]);
     // A body at the queue's high-water mark (hub::HIGH_WATER, 256 KiB): STREAM_FULL, then STREAM_WRITABLE.
@@ -587,12 +596,21 @@ fn the_wire_is_the_recorded_golden() {
             parts: &[&client_post, b"abc"],
         },
         Step::Ingest(&h2_resp_trailed),
+        // A sealed query value on an HTTP/2 dial: refused (R_UNSUPPORTED), nothing of it on the wire.
         Step::Emit {
             stream: 0,
             pieces: tp::E_HEAD,
             arg: tp::SH_END_STREAM,
             credit: 0,
             parts: &[&client_sealed],
+        },
+        // A sealed header alone on the same dial: its place leaves as WIRE_SEALED.
+        Step::Emit {
+            stream: 0,
+            pieces: tp::E_HEAD,
+            arg: tp::SH_END_STREAM,
+            credit: 0,
+            parts: &[&client_sealed_h2],
         },
         Step::Ingest(&h2_resp5),
         Step::Emit {
