@@ -1895,3 +1895,40 @@ fn an_over_ceiling_body_with_the_head_fails_without_opening_an_exchange() {
     assert_eq!(count(&answer, tag::STREAM_OPENED), 1);
     assert_eq!(count(&answer, tag::STREAM_BUSY), 0);
 }
+
+/// An HTTP/2 GOAWAY from the far end is NO_NEW_STREAMS in the answer to the ingest that carries it, while the
+/// stream below its last-stream-id stays open; the next request head is STREAM_BUSY alone: no stream opened,
+/// nothing written (transport ABI: NO_NEW_STREAMS, STREAM_BUSY).
+#[test]
+fn an_h2_goaway_is_no_new_streams_at_once_and_the_next_head_is_busy() {
+    let (mut s, _) = open_post(Settings::default(), "h2", None);
+    let mut out = Reply::new();
+    s.ingest(4, &h2_open_answer(), &mut out).expect("ingest");
+    assert_eq!(heads(&read(&out)), [(1, false)]);
+
+    // GOAWAY, last-stream-id 1, NO_ERROR: stream 1 goes on, no new stream is taken.
+    let goaway = b"\x00\x00\x08\x07\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00";
+    let mut out = Reply::new();
+    s.ingest(5, goaway, &mut out).expect("ingest");
+    let answer = read(&out);
+    assert_eq!(
+        count(&answer, tag::NO_NEW_STREAMS),
+        1,
+        "the GOAWAY was not told: {answer:?}"
+    );
+    assert_eq!(count(&answer, tag::CLOSE), 0, "{answer:?}");
+
+    let mut out = Reply::new();
+    s.emit(
+        6,
+        0,
+        E_HEAD | E_END,
+        (0, 0),
+        &[dial_head("/next").as_bytes()],
+        &mut out,
+    )
+    .expect("a head the session cannot carry is not a fault");
+    let answer = read(&out);
+    let tags: Vec<u16> = answer.iter().map(|(t, _)| *t).collect();
+    assert_eq!(tags, [tag::STREAM_BUSY], "{answer:?}");
+}
