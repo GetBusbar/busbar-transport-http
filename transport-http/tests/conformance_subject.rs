@@ -1,0 +1,85 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! The configuration boot.sh gives each subject (testing/conformance/subject-config.sh `subject_config`), run under
+//! bash and read back with jq: the engine's current config format, stamped `config_version: 1` (engine-green
+//! busbar-contract src/upgrade.rs:29 CONFIG_FORMAT). Unstamped, the engine took it for a 1.5.5 config and ran its
+//! one-time upgrade, which refused (BUSBAR-9007, transport-http pipeline 70106: no subject served). Format 1: the
+//! operator credential as admin-tokens' settings digest, a non-empty chain, no legacy keys, no stand-in catalog file.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn conformance(file: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../testing/conformance")
+        .join(file)
+}
+
+/// `subject_config` with `args`, then `check` (a jq filter over config.yaml) under bash: exit ok and stderr.
+fn configure(dir: &Path, args: &[&str], check: &str) -> (bool, String) {
+    let out = Command::new("bash")
+        .arg("-c")
+        .arg(r#". "$0" && d=$1 && shift && subject_config "$d" "$@" && jq -e "$CHECK" "$d/config.yaml" > /dev/null"#)
+        .arg(conformance("subject-config.sh"))
+        .arg(dir)
+        .args(args)
+        .env("CHECK", check)
+        .output()
+        .expect("bash runs");
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+fn scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("busbar-subject-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("scratch");
+    dir
+}
+
+const DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+#[test]
+fn every_subject_config_is_stamped_in_the_engines_current_format() {
+    let dir = scratch("tls");
+    let (ok, err) = configure(
+        &dir,
+        &[
+            "20001",
+            "20002",
+            "/lab/plugins",
+            DIGEST,
+            "/lab/cert.pem",
+            "/lab/key.pem",
+            "/lab/ca.pem",
+            "optional",
+        ],
+        r#"(keys_unsorted | first) == "config_version" and .config_version == 1
+           and .listen == "127.0.0.1:20001" and .admin_listen == "127.0.0.1:20002" and .plugins.dir == "/lab/plugins"
+           and .["identity-providers"]["admin-tokens"] == {module: "admin-tokens", settings: {sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}}
+           and .auth.chain == ["keys"] and .auth.admin_auth == ["admin-tokens"]
+           and (has("models") | not) and (has("listen_insecure_transport") | not)
+           and .tls == {cert: {file: "/lab/cert.pem"}, key: {file: "/lab/key.pem"}, client_ca: {file: "/lab/ca.pem"}, client_auth: "optional"}"#,
+    );
+    assert!(ok, "{err}");
+    assert!(
+        !dir.join("providers.yaml").exists(),
+        "no stand-in catalog: a stamped config needs none"
+    );
+    std::fs::remove_dir_all(&dir).expect("scratch removed");
+}
+
+#[test]
+fn a_cleartext_subject_is_stamped_and_states_its_plaintext() {
+    let dir = scratch("cleartext");
+    let (ok, err) = configure(
+        &dir,
+        &["20003", "20004", "/lab/plugins", DIGEST, "", ""],
+        r#".config_version == 1 and (has("tls") | not) and .listen_insecure_transport.accept == ["plaintext"]"#,
+    );
+    assert!(ok, "{err}");
+    std::fs::remove_dir_all(&dir).expect("scratch removed");
+}
