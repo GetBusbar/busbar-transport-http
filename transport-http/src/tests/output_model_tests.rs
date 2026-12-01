@@ -449,6 +449,55 @@ fn a_sealed_query_value_is_slot_zero_in_the_target() {
     );
 }
 
+/// 1.6.0 refuses a sealed query value on an HTTP/2 dial (R_UNSUPPORTED), before anything of the request
+/// reaches hyper: hyper's HTTP/2 client loses the target's sealed places (h2 clears a request's extensions
+/// before it encodes the head), so the filler would leave in `:path` and the header slots would be numbered
+/// as if no query slot existed. Nothing of the refused request is on the wire, and the conn still carries
+/// the next request. Full support arrives with the I/O-layer framer (W-FORK-LABELS).
+#[test]
+fn an_h2_dial_refuses_a_sealed_query_value_and_writes_nothing_of_it() {
+    let mut d = Dialled::begin("h2");
+    let before = d.host.wire().to_vec();
+    let head = messages_head(8, 0, Some(12));
+    let mut out = Reply::new();
+    d.now += 1;
+    let refused = d.session.emit(
+        d.now,
+        0,
+        piece::HEAD | piece::END,
+        (0, 0),
+        &[head.as_bytes()],
+        &mut out,
+    );
+    let fail = refused.expect_err("an HTTP/2 dial refuses a sealed query value");
+    assert_eq!(
+        fail.code(),
+        busbar_plugin_sdk::fail::refused::R_UNSUPPORTED,
+        "{fail:?}"
+    );
+    assert!(
+        Answer::new(out.as_bytes()).all(|rec| !matches!(
+            rec,
+            Ok(Rec::Part(..)) | Ok(Rec::Sealed(..)) | Ok(Rec::Opened(..))
+        )),
+        "the refused request left something"
+    );
+    d.pump();
+    assert_eq!(
+        d.host.wire(),
+        before.as_slice(),
+        "the refused request reached the wire"
+    );
+    assert!(!text(d.host.wire()).contains("xxxx"));
+    // The conn carries the next request, which has no sealed query value.
+    let next = messages_head(8, 0, None);
+    assert!(
+        d.open(piece::HEAD | piece::END, &[next.as_bytes()], &[8])
+            .is_some(),
+        "the conn still carries a request"
+    );
+}
+
 /// An HTTP/2 dial states S_MULTIPLEX; a stream the far end refuses comes back RESET_NOT_PROCESSED.
 #[test]
 fn an_h2_dial_states_multiplexing() {
