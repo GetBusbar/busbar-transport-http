@@ -1159,6 +1159,8 @@ impl Hub {
     pub(crate) fn abort_all(&self) {
         let ended: Vec<(Option<Waker>, Option<http::Response<OutBody>>)> = {
             let mut st = self.lock();
+            // Terminal revocation drops pending notifications, including those for retired streams.
+            st.events.clear();
             let open: Vec<u64> = st.stream_ids().collect();
             open.into_iter()
                 .map(|id| st.abort(id, h2::Reason::CANCEL))
@@ -1608,6 +1610,12 @@ pub(crate) fn finish(
         ));
     }
     if call == Call::Goodbye {
+        if left.full {
+            return Err(Fail::failed_because(
+                F_LIMIT,
+                "the goodbye answer cannot fit all pending output",
+            ));
+        }
         st.fail_open();
     }
     let mut ends_left = false;
@@ -1635,6 +1643,12 @@ pub(crate) fn finish(
     let closed = (over || ran == Ran::Closed) && !unfinished && left.held == 0;
     match call {
         Call::Goodbye => {
+            if ends_left {
+                return Err(Fail::failed_because(
+                    F_LIMIT,
+                    "the goodbye answer cannot fit all stream end marks",
+                ));
+            }
             // Nothing is called on the session after its goodbye: the answer ends the conn.
             out.close(close::GRACEFUL)?;
         }
