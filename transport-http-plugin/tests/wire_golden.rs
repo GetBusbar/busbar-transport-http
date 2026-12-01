@@ -203,8 +203,8 @@ fn the_wire_is_the_recorded_golden() {
     let goaway = frame(7, 0, 0, &[0, 0, 0, 7, 0, 0, 0, 0]);
     let h2_server_settings = frame(4, 0, 0, &[]);
 
-    // On the heap: the steps are more than a stack array may hold (clippy::large_stack_arrays).
-    let steps = vec![
+    // In parts, each within what a stack array may hold (clippy::large_stack_arrays), then one run on the heap.
+    let part1 = [
         Step::Offer(tp::ROLE_SERVER),
         Step::Offer(tp::ROLE_CLIENT),
         Step::Offer(9),
@@ -345,6 +345,8 @@ fn the_wire_is_the_recorded_golden() {
             credit: 0,
             parts: &[b"busy"],
         },
+    ];
+    let part2 = [
         // HTTP/2 server: two streams, a body on the third, refuse, reset, credit, GOAWAY.
         Step::Begin(conn(tp::ROLE_SERVER, "h2")),
         Step::Ingest(&settings),
@@ -396,6 +398,8 @@ fn the_wire_is_the_recorded_golden() {
         Step::Begin(conn(tp::ROLE_SERVER, "h2")),
         Step::Ingest(&both),
         Step::Ingest(b"junk"),
+    ];
+    let part3 = [
         // HTTP/1.1 server, the fast path: an answer that states no date (the fast path writes the host's), a
         // refusal before any head (a status response, its date the fast path's), a head out and its body not,
         // then CLOSE with CR_REVOKED (the conn ends at once, the stream failed).
@@ -522,6 +526,8 @@ fn the_wire_is_the_recorded_golden() {
             parts: &[&client_head],
         },
         Step::Ingest(b""),
+    ];
+    let part4 = [
         // Answers funded tight: the fast path's bytes wait; the next request is hyper's, which takes what the
         // fast path still owed (its Backlog) and sends it first.
         Step::Begin(conn(tp::ROLE_CLIENT, "")),
@@ -559,6 +565,8 @@ fn the_wire_is_the_recorded_golden() {
         Step::Timer,
         Step::Room(1 << 24),
         Step::Drop,
+    ];
+    let part5 = [
         // HTTP/2 client: a bodiless exchange, a sized body answered with trailers, sealed values, an open body
         // (DATA frames), GOAWAY (NO_NEW_STREAMS), a request then BUSY, CLOSE with CR_REVOKED.
         Step::Begin(conn(tp::ROLE_CLIENT, "h2")),
@@ -641,6 +649,13 @@ fn the_wire_is_the_recorded_golden() {
         Step::At(SECOND),
         Step::Begin(conn(tp::ROLE_DATAGRAM, "")),
     ];
+    let steps: Vec<Step<'_>> = part1
+        .into_iter()
+        .chain(part2)
+        .chain(part3)
+        .chain(part4)
+        .chain(part5)
+        .collect();
     let mut wire = transport(plugin, b"{}", &steps);
     let prior = [
         Step::Offer(tp::ROLE_SERVER),
