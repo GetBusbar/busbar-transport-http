@@ -81,25 +81,22 @@ done < <(grep -v '^#' "$A")
 # credentials mapped to the lab ones, and with each `arg` row of the table applied: an upstream argument that describes
 # the tlslite-ng server (its signature algorithms, its cipher suites, its HRR cookie, ...) is replaced by the one that
 # describes this subject, as the script's own --help defines it. No script and no probe is changed.
-# Sharding (optional first argument i/N): this run takes the runnable entries whose sequence number is i modulo N.
+# Sharding (optional first argument i/N): tlsfuzzer-deal.sh tf_deal deals every required entry (a runnable one or a LAB
+# GAP) to exactly one shard, entry k to shard ((k - 1) mod N) + 1; NOT APPLICABLE entries are published by every shard.
 UP="$CONFORMANCE_OUT/upstream"; : > "$S/jobs"; printf 'profile\tscript\targuments\treason\n' > "$UP/not-applicable.tsv"; printf 'profile\tscript\targuments\treason\n' > "$UP/lab-gaps.tsv"
 SHARD=${1:-1/1}; SI=${SHARD%/*}; SN=${SHARD#*/}
 [[ $SI =~ ^[1-9][0-9]*$ && $SN =~ ^[1-9][0-9]*$ ]] && [ "$SI" -le "$SN" ] || { verdict fail "$std" "$plan" "$V" "bad shard $SHARD (i/N)"; exit 1; }
-n=0; seq=0
-while IFS=$'\t' read -r p subj name args own; do
-  why=$(awk -F'\t' -v p="$p" -v s="$name" -v o="${own:--}" '($1 == "profile" && $2 == p && $3 == "-") || ($1 == "script" && $2 == s) || ($1 == "entry" && $2 == s && ($3 == "*" || $3 == p) && $4 == o) { print $5; exit }' "$A")
-  [ -n "$why" ] || why=$(jq -r '.[]' <<< "$args" | while read -r a; do awk -F'\t' -v a="$a" '$1 == "argfile" && $2 == a { print $5; exit }' "$A"; done | head -1)
-  if [ -n "$why" ]; then
-    excluded="$UP/not-applicable.tsv"
-    [[ $why == "LAB GAP:"* ]] && excluded="$UP/lab-gaps.tsv"
-    printf '%s\t%s\t%s\t%s\n' "$p" "$name" "${own:--}" "$why" >> "$excluded"
-    continue
-  fi
-  seq=$((seq + 1)); [ $(( (seq - 1) % SN + 1 )) -eq "$SI" ] || continue
+. "$(dirname "$0")/tlsfuzzer-deal.sh"
+n=0
+while IFS=$'\t' read -r place seq p subj name args own why; do
+  case $place in
+    not-applicable) printf '%s\t%s\t%s\t%s\n' "$p" "$name" "$own" "$why" >> "$UP/not-applicable.tsv"; continue ;;
+    lab-gap) printf '%s\t%s\t%s\t%s\n' "$p" "$name" "$own" "$why" >> "$UP/lab-gaps.tsv"; continue ;;
+  esac
   n=$((n + 1))
   over=$(awk -F'\t' -v p="$p" -v s="$name" '$1 == "arg" && $2 == s && ($3 == "*" || $3 == p) { i = index($4, " "); printf "%s\t%s\n", substr($4, 1, i - 1), substr($4, i + 1) }' "$A" \
     | jq -R -s -c 'split("\n") | map(select(. != "") | split("\t") | {flag: .[0], value: .[1]})')
-  printf '%03d\t%s\t%s\t%s\t%s\n' "$seq" "$p" "$name" "$subj" \
+  printf '%s\t%s\t%s\t%s\t%s\n' "$seq" "$p" "$name" "$subj" \
     "$(jq -c --argjson m "$MAP" --argjson o "$over" 'reduce .[] as $a ({out: [], skip: false, prev: null};
         if .skip then .skip = false
         elif ($a | IN("-e", "-x", "-X", "--exc", "-h", "-p")) then .skip = true
@@ -107,9 +104,14 @@ while IFS=$'\t' read -r p subj name args own; do
         elif (.prev | IN("-k", "-c")) and ($m[$a] != null) then .out += [$m[$a]]
         elif (.prev | IN("--srv-key", "--srv-cert")) and ($m["srv:" + $a] != null) then .out += [$m["srv:" + $a]]
         else .out += [$a] end | .prev = $a) | .out + [$o[] | select(.value != "-") | .flag, .value]' <<< "$args")" >> "$S/jobs"
+done < <(while IFS=$'\t' read -r p subj name args own; do
+  why=$(awk -F'\t' -v p="$p" -v s="$name" -v o="${own:--}" '($1 == "profile" && $2 == p && $3 == "-") || ($1 == "script" && $2 == s) || ($1 == "entry" && $2 == s && ($3 == "*" || $3 == p) && $4 == o) { print $5; exit }' "$A")
+  [ -n "$why" ] || why=$(jq -r '.[]' <<< "$args" | while read -r a; do awk -F'\t' -v a="$a" '$1 == "argfile" && $2 == a { print $5; exit }' "$A"; done | head -1)
+  printf '%s\t%s\t%s\t%s\t%s\t%s\n' "${why:--}" "$p" "$subj" "$name" "$args" "${own:--}"
 done < <(jq -r --slurpfile a <(awk -F'\t' '$1 == "profile" { print "{\"p\":" $2 ",\"s\":\"" $3 "\"}" }' "$A") \
   'to_entries[] | .key as $p | ($a | map(select(.p == $p))[0].s) as $s | .value as $v
-   | $v.tests[] | [$p, $s, .name, (($v.common_arguments // []) + (.arguments // []) | tojson), ((.arguments // []) | join(" "))] | @tsv' "$M")
+   | $v.tests[] | [$p, $s, .name, (($v.common_arguments // []) + (.arguments // []) | tojson), ((.arguments // []) | join(" "))] | @tsv' "$M") \
+  | tf_deal "$SI" "$SN")
 
 run_one() {
   local seq p name subj args port log
