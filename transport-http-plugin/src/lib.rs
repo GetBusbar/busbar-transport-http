@@ -4,7 +4,7 @@
 //! The `http` transport as a droppable busbar plugin: the `cdylib` a signed tarball carries (`kind: transport`,
 //! identity `busbar-transport-http`, former name `http`). It re-exports the logic crate's header and, built
 //! with the `dropped-in` feature, exports it as this image's ONE symbol, `busbar_plugin`, with
-//! `busbar_plugin_abi::export!`.
+//! `busbar_plugin_sdk::export!`.
 
 #![forbid(unsafe_code)]
 #![doc(test(attr(forbid(unsafe_code))))]
@@ -12,4 +12,4 @@
 pub use busbar_transport_http::PLUGIN;
 
 #[cfg(feature = "dropped-in")]
-busbar_plugin_abi::export!(busbar_transport_http::PLUGIN);
+busbar_plugin_sdk::export!(busbar_transport_http::PLUGIN);

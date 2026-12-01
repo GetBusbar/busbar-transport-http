@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The reference transport as a loadable image: `busbar_plugin_abi::memio::reference::Line` behind the
+//! The reference transport as a loadable image: `busbar_plugin_sdk::memio::reference::Line` behind the
 //! transport kind's trait. THE BOUNDARY TEST, engine side: the engine's transport adapter is driven against
 //! this image, so the adapter proves alone, with no HTTP, no hyper and no fork in the picture.
 //!
@@ -15,16 +15,16 @@
 
 #![forbid(unsafe_code)]
 
-use busbar_plugin_abi::fail::{refused::R_INVALID, Fail};
-use busbar_plugin_abi::host::Host;
-use busbar_plugin_abi::memio::records::Answer;
-use busbar_plugin_abi::memio::reference::{Break, Line};
-use busbar_plugin_abi::need::ChainBytes;
-use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
-use busbar_plugin_abi::records::{tag as generic, Out, U32Rec, Writer};
-use busbar_plugin_abi::transport::{self, ConnInfo};
-use busbar_plugin_abi::types::{Bytes, Slice};
-use busbar_plugin_abi::Transport;
+use busbar_plugin_sdk::fail::{refused::R_INVALID, Fail};
+use busbar_plugin_sdk::host::Host;
+use busbar_plugin_sdk::memio::records::Answer;
+use busbar_plugin_sdk::memio::reference::{Break, Line};
+use busbar_plugin_sdk::need::ChainBytes;
+use busbar_plugin_sdk::plugin::{Describe, Endpoints, Open};
+use busbar_plugin_sdk::records::{tag as generic, Out, U32Rec, Writer};
+use busbar_plugin_sdk::transport::{self, ConnInfo};
+use busbar_plugin_sdk::types::{Bytes, Slice};
+use busbar_plugin_sdk::Transport;
 
 /// One opened instance: the rule its sessions break, if any.
 #[derive(Debug)]
@@ -73,7 +73,7 @@ fn taken(out: &mut Out<'_>, n: usize) -> Result<(), Fail> {
 /// The value length of the first sealed record of a head, if it has one.
 fn sealed_len(head: &[u8]) -> Option<u32> {
     Answer::new(head).find_map(|rec| match rec {
-        Ok(busbar_plugin_abi::memio::records::Rec::Other(
+        Ok(busbar_plugin_sdk::memio::records::Rec::Other(
             generic::H_SEALED_PAIR | generic::H_SEALED_QUERY,
             body,
         )) => {
@@ -171,4 +171,4 @@ impl Open for Reference {
     }
 }
 
-busbar_plugin_abi::plugin!(Transport, Reference);
+busbar_plugin_sdk::plugin!(Transport, Reference);

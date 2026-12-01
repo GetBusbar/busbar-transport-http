@@ -12,7 +12,7 @@ description = "The reference transport of the transport kind's one output model:
 crate-type = ["rlib"]
 
 [dependencies]
-busbar-plugin-abi = { workspace = true, features = ["memio"] }
+busbar-plugin-sdk = { workspace = true, features = ["memio"] }
 
 [lints]
 workspace = true

@@ -4,11 +4,32 @@
 //! Heads between hyper's types and the kind's records: an accepted request's head records, a dial's response
 //! head, trailer pairs, and core's heads read back.
 
-use busbar_plugin_abi::records::{tag as generic, Records, Reply, U32Rec, U64Rec, Writer};
+use busbar_plugin_sdk::records::{tag as generic, Records, Reply, U32Rec, U64Rec, Writer};
 
 use crate::wire::{
-    pairs, read_pairs, read_request_head, read_response_head, request_head, response_head,
+    read_pairs, read_request_head, read_response_head, write_pairs, write_request_head,
+    write_response_head,
 };
+
+type Built = Result<Reply, busbar_plugin_sdk::records::Full>;
+
+fn request_head(p: &http::request::Parts, tls: bool) -> Built {
+    let mut w = Reply::new();
+    write_request_head(&mut w, p, tls)?;
+    Ok(w)
+}
+
+fn response_head(p: &http::response::Parts) -> Built {
+    let mut w = Reply::new();
+    write_response_head(&mut w, p)?;
+    Ok(w)
+}
+
+fn pairs(t: &http::HeaderMap) -> Built {
+    let mut w = Reply::new();
+    write_pairs(&mut w, t)?;
+    Ok(w)
+}
 
 fn parts(req: http::Request<()>) -> http::request::Parts {
     req.into_parts().0

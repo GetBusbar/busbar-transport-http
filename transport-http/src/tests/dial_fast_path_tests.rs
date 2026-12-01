@@ -1,0 +1,1225 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! SR6, THE HTTP/1.1 KEEP-ALIVE FAST PATH of the dial side (ROLE_CLIENT).
+//!
+//! * THE COST PIN: a warm kept-alive upstream request (a whole GET, a POST whose body travels with its
+//!   head) takes no hub lock, spawns no task on the conn's executor and walks each head once (the engine's
+//!   request records once, the far end's response bytes once), counted by the test-only counters in
+//!   `hub::cost`.
+//! * THE GOLDENS: every scenario is driven, call for call and at the same stated times, on a dial served by
+//!   hyper alone (`ClientSession::begin_hyper_only`, the client every conformance suite was pinned against)
+//!   and on an ordinary dial. Every answer must be the same record for record and byte for byte, with ONE
+//!   normalisation: adjacent STREAM_BODY records of one stream are compared joined. Where hyper cuts a
+//!   response body into pieces is its read buffer's (its sizes and growth), and the engine reads a body as
+//!   the bytes of its pieces in order; every other record (heads, trailers, ends, resets, wire parts and
+//!   sealed marks, end marks, NO_NEW_STREAMS, BUSY, WAKE_AT, CLOSE) is compared as written. Failures must
+//!   be the same failure.
+
+use busbar_plugin_sdk::kinds::transport::transport::{CR_DRAIN, CR_REVOKED, SH_END_STREAM};
+use busbar_plugin_sdk::memio::records::piece;
+use busbar_plugin_sdk::records::{tag as generic, Fixed, Records, Reply, U64Rec, Writer};
+use busbar_plugin_sdk::transport::tag;
+
+use crate::client::ClientSession;
+use crate::hub::cost;
+use crate::settings::Settings;
+
+const HEAD: u32 = piece::HEAD;
+const BODY: u32 = piece::BODY;
+const TRAILERS: u32 = piece::TRAILERS;
+const END: u32 = piece::END;
+const RESET: u32 = piece::RESET;
+const REFUSE: u32 = piece::REFUSE;
+const CONSUMED: u32 = piece::CONSUMED;
+const CLOSE: u32 = piece::CLOSE;
+const SECOND: u64 = 1_000_000_000;
+
+/// One record of an engine's request head.
+#[derive(Clone, Copy)]
+enum P<'a> {
+    Method(&'a str),
+    Path(&'a str),
+    Authority(&'a str),
+    Scheme(&'a str),
+    Line(&'a str, &'a str),
+    BodyLen(u64),
+    SealedPair(&'a str, u32),
+    SealedQuery(&'a str, u32),
+}
+
+/// A sealed record's body: the name's length, the value's length, the name.
+fn sealed(name: &str, len: u32) -> Vec<u8> {
+    let mut body = u32::try_from(name.len())
+        .expect("a short name")
+        .to_le_bytes()
+        .to_vec();
+    body.extend_from_slice(&len.to_le_bytes());
+    body.extend_from_slice(name.as_bytes());
+    body
+}
+
+/// The head records core writes for a dialled request.
+fn head(parts: &[P<'_>]) -> Vec<u8> {
+    let mut w = Reply::new();
+    for p in parts {
+        match *p {
+            P::Method(m) => w.put_text(generic::H_METHOD, m),
+            P::Path(p) => w.put_text(generic::H_PATH, p),
+            P::Authority(a) => w.put_text(generic::H_AUTHORITY, a),
+            P::Scheme(s) => w.put_text(generic::H_SCHEME, s),
+            P::Line(n, v) => w.put_pair(generic::PAIR, n, v.as_bytes()),
+            P::BodyLen(n) => w.put_pod(generic::H_BODY_LEN, &U64Rec { value: n }),
+            P::SealedPair(n, len) => w.put(generic::H_SEALED_PAIR, &sealed(n, len)),
+            P::SealedQuery(n, len) => w.put(generic::H_SEALED_QUERY, &sealed(n, len)),
+        }
+        .expect("a head record");
+    }
+    w.as_bytes().to_vec()
+}
+
+/// A body-less `method` of `path` at `peer.test`, with the offer's `accept` line.
+fn req(method: &str, path: &str) -> Vec<u8> {
+    head(&[
+        P::Method(method),
+        P::Path(path),
+        P::Authority("peer.test"),
+        P::Scheme("http"),
+        P::Line("accept", "*/*"),
+    ])
+}
+
+/// A POST of `path` stating a body of `len` bytes.
+fn post(path: &str, len: u64) -> Vec<u8> {
+    head(&[
+        P::Method("POST"),
+        P::Path(path),
+        P::Authority("peer.test"),
+        P::Scheme("http"),
+        P::Line("accept", "*/*"),
+        P::Line("content-type", "application/json"),
+        P::BodyLen(len),
+    ])
+}
+
+/// One call as core makes it.
+#[derive(Clone)]
+enum Call {
+    Ingest(Vec<u8>),
+    Eof,
+    Timer,
+    /// `(stream, pieces, arg, blobs)`.
+    Emit(u64, u32, u32, Vec<Vec<u8>>),
+    /// The call, answered into a room of this many bytes (an answer the engine funded tight).
+    Tight(usize, Box<Call>),
+}
+
+fn ingest(bytes: &[u8]) -> Call {
+    Call::Ingest(bytes.to_vec())
+}
+
+fn emit(stream: u64, pieces: u32, arg: u32, blobs: &[&[u8]]) -> Call {
+    Call::Emit(
+        stream,
+        pieces,
+        arg,
+        blobs.iter().map(|b| b.to_vec()).collect(),
+    )
+}
+
+/// A whole request: its head and END in one set.
+fn whole(head: &[u8]) -> Call {
+    emit(0, HEAD | END, 0, &[head])
+}
+
+/// An answer's records, adjacent STREAM_BODY records of one stream joined.
+fn records(answer: &[u8]) -> Vec<(u16, Vec<u8>)> {
+    let mut kept: Vec<(u16, Vec<u8>)> = Vec::new();
+    for rec in Records::new(answer) {
+        let rec = rec.expect("an answer is well-formed records");
+        if rec.tag == tag::STREAM_BODY {
+            if let Some((last, body)) = kept.last_mut() {
+                if *last == tag::STREAM_BODY && body[..16] == rec.body[..16] {
+                    body.extend_from_slice(&rec.body[16..]);
+                    continue;
+                }
+            }
+        }
+        kept.push((rec.tag, rec.body.to_vec()));
+    }
+    kept
+}
+
+/// What one call answered: its records, or the failure's code and text.
+fn answered(result: Result<(), busbar_plugin_sdk::fail::Fail>, out: &Reply) -> String {
+    answered_bytes(result, out.as_bytes())
+}
+
+fn answered_bytes(result: Result<(), busbar_plugin_sdk::fail::Fail>, out: &[u8]) -> String {
+    match result {
+        Ok(()) => format!("{:?}", records(out)),
+        Err(fail) => format!("FAIL {} {fail:?}", fail.code()),
+    }
+}
+
+fn call(s: &mut ClientSession, now: u64, c: &Call) -> String {
+    if let Call::Tight(room, c) = c {
+        let mut room = vec![0u8; *room];
+        let mut out = Fixed::new(&mut room);
+        let result = call_into(s, now, c, &mut out);
+        return answered_bytes(result, out.as_bytes());
+    }
+    let mut out = Reply::new();
+    let result = call_into(s, now, c, &mut out);
+    answered(result, &out)
+}
+
+fn call_into(
+    s: &mut ClientSession,
+    now: u64,
+    c: &Call,
+    out: &mut impl Writer,
+) -> Result<(), busbar_plugin_sdk::fail::Fail> {
+    match c {
+        Call::Ingest(bytes) => s.ingest(now, bytes, out),
+        Call::Eof => s.ingest(now, &[], out),
+        Call::Timer => s.timer(now, out),
+        Call::Emit(stream, pieces, arg, blobs) => {
+            let lent: Vec<&[u8]> = blobs.iter().map(Vec::as_slice).collect();
+            s.emit(now, *stream, *pieces, (*arg, 0), &lent, out)
+        }
+        Call::Tight(_, c) => call_into(s, now, c, out),
+    }
+}
+
+/// Drives `script` (each call at its stated time) on a dial served by hyper alone and on an ordinary one,
+/// and requires every answer to be the same.
+fn golden_with(name: &str, alpn: &str, tls: bool, settings: Settings, script: &[(u64, Call)]) {
+    let mut a = Reply::new();
+    let mut b = Reply::new();
+    let hyper = ClientSession::begin_hyper_only(alpn, tls, settings, 1, &mut a);
+    let fast = ClientSession::begin(alpn, tls, settings, 1, &mut b);
+    let (Ok(mut hyper), Ok(mut fast)) = (hyper, fast) else {
+        panic!("{name}: a dial did not begin");
+    };
+    assert_eq!(answered(Ok(()), &b), answered(Ok(()), &a), "{name}: begin");
+    for (i, (now, c)) in script.iter().enumerate() {
+        let want = call(&mut hyper, *now, c);
+        let got = call(&mut fast, *now, c);
+        assert_eq!(got, want, "{name}: call {i} at {now} differs from hyper's");
+    }
+}
+
+fn golden(name: &str, script: &[(u64, Call)]) {
+    golden_with(name, "", false, Settings::default(), script);
+}
+
+const OK: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 2\r\n\r\nok";
+const CHUNKED: &[u8] =
+    b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n4\r\npart\r\n5\r\nmore!\r\n0\r\n\r\n";
+const TRAILED: &[u8] = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\ntrailer: x-t\r\n\r\n3\r\nabc\r\n0\r\nx-t: 1\r\nX-U: 2\r\nx-t: 3\r\n\r\n";
+
+/// THE COST PIN. Two exchanges warm the conn; the third (a whole GET answered with a two-byte body) and the
+/// fourth (a POST whose body travels with its head) are counted, from the request's `emit` to the end of
+/// its answer.
+#[test]
+fn a_warm_kept_alive_upstream_request_takes_no_hub_lock_spawns_no_task_and_walks_each_head_once() {
+    let mut out = Reply::new();
+    let mut s = ClientSession::begin("", false, Settings::default(), 1, &mut out).expect("begin");
+    let get = req("GET", "/x/entries");
+    let body = post("/x/echo", 2);
+    let mut now = 2;
+    let mut exchange = |s: &mut ClientSession, c: Call| {
+        for c in [c, ingest(OK)] {
+            let answer = call(s, now, &c);
+            assert!(!answer.starts_with("FAIL"), "{answer}");
+            now += 1;
+        }
+    };
+    exchange(&mut s, whole(&get));
+    exchange(&mut s, whole(&get));
+    let _ = cost::take();
+    exchange(&mut s, whole(&get));
+    let g = cost::take();
+    exchange(&mut s, emit(0, HEAD | BODY | END, 0, &[&body, b"hi"]));
+    let p = cost::take();
+    assert_eq!(
+        (g.hub_locks, p.hub_locks),
+        (0, 0),
+        "hub lock takes by a warm kept-alive upstream GET and POST: {g:?} {p:?}"
+    );
+    assert_eq!(
+        (g.spawned_tasks, p.spawned_tasks),
+        (0, 0),
+        "tasks spawned per upstream request (GET, POST): {g:?} {p:?}"
+    );
+    assert_eq!(
+        (
+            g.outbound_head_walks,
+            g.inbound_head_walks,
+            p.outbound_head_walks,
+            p.inbound_head_walks
+        ),
+        (1, 1, 1, 1),
+        "head walks per direction of a warm upstream GET and POST: {g:?} {p:?}"
+    );
+}
+
+#[test]
+fn golden_kept_alive_exchanges_in_every_answer_framing() {
+    let get = req("GET", "/x/entries/my item1?alt=sse");
+    let head_req = req("HEAD", "/h");
+    for (name, answer) in [
+        ("length", OK),
+        ("chunked", CHUNKED),
+        ("trailers", TRAILED),
+        ("empty length", b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n" as &[u8]),
+        ("204", b"HTTP/1.1 204 No Content\r\nx-a: 1\r\n\r\n"),
+        ("304", b"HTTP/1.1 304 Not Modified\r\netag: \"e\"\r\n\r\n"),
+        ("404 length", b"HTTP/1.1 404 Not Found\r\ncontent-length: 3\r\n\r\nno!"),
+        ("chunk extensions", b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n4;a=b\r\npart\r\n4 \r\nmore\r\n0;z\r\n\r\n"),
+        ("upper hex", b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\nA\r\n0123456789\r\n0\r\n\r\n"),
+        ("gzip, chunked", b"HTTP/1.1 200 OK\r\ntransfer-encoding: gzip, chunked\r\n\r\n2\r\nzz\r\n0\r\n\r\n"),
+        ("two equal lengths", b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-length: 2\r\n\r\nok"),
+        ("a length list", b"HTTP/1.1 200 OK\r\ncontent-length: 2, 2\r\n\r\nok"),
+        ("lines grouped and lowered", b"HTTP/1.1 200 OK\r\nX-A: 1\r\nx-b: 2\r\nx-a: 3\r\nSet-Cookie: a\r\nset-cookie: b\r\nContent-Length: 2\r\n\r\nok"),
+        ("obs-text value", b"HTTP/1.1 200 OK\r\nx-a: caf\xc3\xa9\r\ncontent-length: 2\r\n\r\nok"),
+        ("odd reason", b"HTTP/1.1 200 Fine Thanks\r\ncontent-length: 2\r\n\r\nok"),
+        ("599", b"HTTP/1.1 599 Whatever\r\ncontent-length: 0\r\n\r\n"),
+    ] {
+        golden(
+            name,
+            &[
+                (2, whole(&get)),
+                (3, ingest(answer)),
+                (4, Call::Timer),
+                (5, whole(&get)),
+                (6, ingest(answer)),
+                (7, whole(&head_req)),
+                (8, ingest(b"HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\n")),
+                (9, whole(&get)),
+                (10, ingest(OK)),
+                (11, Call::Timer),
+            ],
+        );
+    }
+}
+
+#[test]
+fn golden_an_answer_split_at_every_byte() {
+    let get = req("GET", "/s");
+    for answer in [OK, CHUNKED, TRAILED] {
+        for cut in 1..answer.len() {
+            golden(
+                &format!("{:?} cut at {cut}", String::from_utf8_lossy(answer)),
+                &[
+                    (2, whole(&get)),
+                    (3, ingest(&answer[..cut])),
+                    (4, Call::Timer),
+                    (5, ingest(&answer[cut..])),
+                    (6, whole(&get)),
+                    (7, ingest(OK)),
+                ],
+            );
+        }
+    }
+    // One byte per ingest.
+    let mut script = vec![(2, whole(&get))];
+    for (i, b) in TRAILED.iter().enumerate() {
+        script.push((3 + i as u64, ingest(&[*b])));
+    }
+    golden("a byte at a time", &script);
+}
+
+#[test]
+fn golden_informational_answers_and_an_upgrade() {
+    let get = req("GET", "/i");
+    let cont = b"HTTP/1.1 100 Continue\r\n\r\n";
+    let hints = b"HTTP/1.1 103 Early Hints\r\nlink: </s>\r\n\r\n";
+    golden(
+        "100 then 200 in one read",
+        &[
+            (2, whole(&get)),
+            (3, ingest(&[&cont[..], OK].concat())),
+            (4, whole(&get)),
+            (5, ingest(OK)),
+        ],
+    );
+    golden(
+        "103 and 100 then 200 in three reads",
+        &[
+            (2, whole(&get)),
+            (3, ingest(hints)),
+            (4, ingest(cont)),
+            (5, Call::Timer),
+            (6, ingest(OK)),
+            (7, Call::Timer),
+        ],
+    );
+    golden(
+        "103 split",
+        &[
+            (2, whole(&get)),
+            (3, ingest(&hints[..10])),
+            (4, ingest(&[&hints[10..], &OK[..20]].concat())),
+            (5, ingest(&OK[20..])),
+        ],
+    );
+    golden(
+        "an unasked 101",
+        &[
+            (2, whole(&get)),
+            (
+                3,
+                ingest(b"HTTP/1.1 101 Switching Protocols\r\nupgrade: x\r\nconnection: upgrade\r\n\r\nafter"),
+            ),
+            (4, Call::Timer),
+            (5, whole(&get)),
+        ],
+    );
+}
+
+#[test]
+fn golden_answers_that_end_the_conn() {
+    let get = req("GET", "/c");
+    for (name, answer, then_eof) in [
+        (
+            "connection: close",
+            b"HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 2\r\n\r\nok" as &[u8],
+            false,
+        ),
+        (
+            "Connection: Keep-Alive, Close",
+            b"HTTP/1.1 200 OK\r\nConnection: Keep-Alive, Close\r\ncontent-length: 2\r\n\r\nok",
+            false,
+        ),
+        (
+            "close on a second connection line",
+            b"HTTP/1.1 200 OK\r\nconnection: keep-alive\r\nconnection: close\r\ncontent-length: 2\r\n\r\nok",
+            false,
+        ),
+        (
+            "HTTP/1.0",
+            b"HTTP/1.0 200 OK\r\ncontent-length: 2\r\n\r\nok",
+            false,
+        ),
+        (
+            "close-delimited",
+            b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\n\r\nuntil the end",
+            true,
+        ),
+        (
+            "close-delimited by a coding",
+            b"HTTP/1.1 200 OK\r\ntransfer-encoding: gzip\r\n\r\nzzzz",
+            true,
+        ),
+        (
+            "HTTP/1.0 close-delimited",
+            b"HTTP/1.0 200 OK\r\n\r\nold",
+            true,
+        ),
+        ("a 204 that says close", b"HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n", false),
+    ] {
+        let mut script = vec![(2, whole(&get)), (3, ingest(answer))];
+        if then_eof {
+            script.push((4, Call::Eof));
+        }
+        script.extend([(5, Call::Timer), (6, whole(&get)), (7, ingest(OK))]);
+        golden(name, &script);
+    }
+    // A close whose body is still arriving: NO_NEW_STREAMS first, then the end.
+    golden(
+        "connection: close, body later",
+        &[
+            (2, whole(&get)),
+            (
+                3,
+                ingest(b"HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 4\r\n\r\nab"),
+            ),
+            (4, whole(&get)),
+            (5, ingest(b"cd")),
+            (6, Call::Timer),
+        ],
+    );
+    // HTTP/1.0 kept alive: the next request is HTTP/1.0 and asks to keep the conn.
+    golden(
+        "HTTP/1.0 keep-alive",
+        &[
+            (2, whole(&get)),
+            (
+                3,
+                ingest(b"HTTP/1.0 200 OK\r\nconnection: keep-alive\r\ncontent-length: 2\r\n\r\nok"),
+            ),
+            (4, whole(&get)),
+            (5, ingest(OK)),
+            (6, whole(&get)),
+            (7, ingest(OK)),
+        ],
+    );
+}
+
+#[test]
+fn golden_answers_hyper_refuses() {
+    let get = req("GET", "/e");
+    for (name, answer) in [
+        ("not http", b"\x01\x02 this is not http\r\n\r\n" as &[u8]),
+        (
+            "bad length",
+            b"HTTP/1.1 200 OK\r\ncontent-length: x\r\n\r\n",
+        ),
+        (
+            "differing lengths",
+            b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\ncontent-length: 3\r\n\r\nok",
+        ),
+        (
+            "a length past the maximum",
+            b"HTTP/1.1 200 OK\r\ncontent-length: 18446744073709551615\r\n\r\n",
+        ),
+        (
+            "HTTP/1.0 chunked",
+            b"HTTP/1.0 200 OK\r\ntransfer-encoding: chunked\r\n\r\n0\r\n\r\n",
+        ),
+        (
+            "a bad chunk size",
+            b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\nzz\r\n",
+        ),
+        (
+            "a chunk without its CRLF",
+            b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n2\r\nabX",
+        ),
+        (
+            "a newline in an extension",
+            b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n2;a\nb\r\n",
+        ),
+        (
+            "a chunk size overflow",
+            b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n12345678901234567\r\n",
+        ),
+        (
+            "a bad trailer",
+            b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n0\r\nbad trailer\r\n\r\n",
+        ),
+        (
+            "a space before a colon",
+            b"HTTP/1.1 200 OK\r\nx-a : 1\r\ncontent-length: 0\r\n\r\n",
+        ),
+        (
+            "a folded line",
+            b"HTTP/1.1 200 OK\r\nx-a: 1\r\n folded\r\ncontent-length: 0\r\n\r\n",
+        ),
+        (
+            "status 000",
+            b"HTTP/1.1 000 Zero\r\ncontent-length: 0\r\n\r\n",
+        ),
+        ("HTTP/2.0", b"HTTP/2.0 200 OK\r\ncontent-length: 0\r\n\r\n"),
+    ] {
+        golden(
+            name,
+            &[
+                (2, whole(&get)),
+                (3, ingest(answer)),
+                (4, Call::Timer),
+                (5, whole(&get)),
+                (6, Call::Timer),
+            ],
+        );
+    }
+    let mut many = String::from("HTTP/1.1 200 OK\r\n");
+    for i in 0..100 {
+        many.push_str(&format!("x-h{i}: v\r\n"));
+    }
+    golden(
+        "a hundred lines and a length",
+        &[
+            (2, whole(&get)),
+            (
+                3,
+                ingest(format!("{many}content-length: 0\r\n\r\n").as_bytes()),
+            ),
+            (4, Call::Timer),
+        ],
+    );
+    let mut ninety_nine = String::from("HTTP/1.1 200 OK\r\n");
+    for i in 0..99 {
+        ninety_nine.push_str(&format!("x-h{i}: v\r\n"));
+    }
+    golden(
+        "a hundred lines in all",
+        &[
+            (2, whole(&get)),
+            (
+                3,
+                ingest(format!("{ninety_nine}content-length: 0\r\n\r\n").as_bytes()),
+            ),
+            (4, whole(&get)),
+            (5, ingest(OK)),
+        ],
+    );
+}
+
+#[test]
+fn golden_the_end_of_the_conn_in_every_position() {
+    let get = req("GET", "/eof");
+    golden(
+        "eof before the head",
+        &[(2, whole(&get)), (3, Call::Eof), (4, Call::Timer)],
+    );
+    golden(
+        "eof in the head",
+        &[
+            (2, whole(&get)),
+            (3, ingest(&OK[..10])),
+            (4, Call::Eof),
+            (5, Call::Timer),
+        ],
+    );
+    golden(
+        "eof in a length body",
+        &[
+            (2, whole(&get)),
+            (3, ingest(&OK[..OK.len() - 1])),
+            (4, Call::Eof),
+            (5, Call::Timer),
+        ],
+    );
+    golden(
+        "eof in a chunked body",
+        &[
+            (2, whole(&get)),
+            (3, ingest(&CHUNKED[..CHUNKED.len() - 4])),
+            (4, Call::Eof),
+            (5, Call::Timer),
+        ],
+    );
+    golden(
+        "eof between exchanges",
+        &[
+            (2, whole(&get)),
+            (3, ingest(OK)),
+            (4, Call::Eof),
+            (5, whole(&get)),
+            (6, Call::Timer),
+        ],
+    );
+    golden(
+        "eof before any request",
+        &[(2, Call::Eof), (3, whole(&get)), (4, Call::Timer)],
+    );
+}
+
+#[test]
+fn golden_bytes_no_request_asked_for() {
+    let get = req("GET", "/u");
+    golden(
+        "a second answer hidden behind the first",
+        &[
+            (2, whole(&get)),
+            (
+                3,
+                ingest(&[OK, b"HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nevil"].concat()),
+            ),
+            (4, Call::Timer),
+            (5, whole(&get)),
+        ],
+    );
+    golden(
+        "a byte past a chunked answer",
+        &[
+            (2, whole(&get)),
+            (3, ingest(&[CHUNKED, b"x"].concat())),
+            (4, Call::Timer),
+        ],
+    );
+    golden(
+        "a body past a 204",
+        &[
+            (2, whole(&get)),
+            (3, ingest(b"HTTP/1.1 204 No Content\r\n\r\nbody")),
+            (4, Call::Timer),
+        ],
+    );
+    golden(
+        "bytes on an idle conn",
+        &[
+            (2, whole(&get)),
+            (3, ingest(OK)),
+            (4, ingest(b"HTTP/1.1 200 OK\r\n")),
+            (5, Call::Timer),
+            (6, whole(&get)),
+        ],
+    );
+    golden(
+        "bytes before any request",
+        &[(2, ingest(OK)), (3, Call::Timer), (4, whole(&get))],
+    );
+}
+
+#[test]
+fn golden_the_request_timeout_in_every_position() {
+    let tight = Settings {
+        request_timeout: std::time::Duration::from_secs(1),
+        ..Settings::default()
+    };
+    let get = req("GET", "/t");
+    for (name, first) in [
+        ("no answer", None),
+        ("half a head", Some(&OK[..10])),
+        ("a head and half a body", Some(&OK[..OK.len() - 1])),
+        (
+            "a chunked body under way",
+            Some(&CHUNKED[..CHUNKED.len() - 6]),
+        ),
+    ] {
+        let mut script = vec![(2, whole(&get))];
+        if let Some(bytes) = first {
+            script.push((3, ingest(bytes)));
+        }
+        script.extend([
+            (SECOND, Call::Timer),
+            (SECOND + 1, Call::Timer),
+            (SECOND + 2, Call::Timer),
+            (SECOND + 3, whole(&get)),
+            (SECOND + 4, Call::Timer),
+        ]);
+        golden_with(name, "", false, tight, &script);
+    }
+    golden_with(
+        "an answer just in time",
+        "",
+        false,
+        tight,
+        &[
+            (2, whole(&get)),
+            (SECOND, ingest(OK)),
+            (SECOND + 1, Call::Timer),
+            (SECOND + 2, whole(&get)),
+            (SECOND + 3, ingest(OK)),
+            (3 * SECOND, Call::Timer),
+        ],
+    );
+}
+
+#[test]
+fn golden_resets_refusals_and_closes_in_every_position() {
+    let get = req("GET", "/r");
+    let positions: [(&str, Vec<(u64, Call)>); 4] = [
+        ("waiting for the head", vec![(2, whole(&get))]),
+        (
+            "in the head",
+            vec![(2, whole(&get)), (3, ingest(&OK[..10]))],
+        ),
+        (
+            "in the body",
+            vec![(2, whole(&get)), (3, ingest(&CHUNKED[..CHUNKED.len() - 6]))],
+        ),
+        ("after the answer", vec![(2, whole(&get)), (3, ingest(OK))]),
+    ];
+    for (at, steps) in positions {
+        for (what, c) in [
+            ("reset", emit(1, RESET, 0, &[])),
+            ("reset 8", emit(1, RESET, 8, &[])),
+            ("refuse", emit(1, REFUSE, 503, &[b"gone"])),
+            ("refuse 500", emit(1, REFUSE, 500, &[b"fault"])),
+            ("close", emit(0, CLOSE, 0, &[])),
+            ("close drain", emit(0, CLOSE, CR_DRAIN, &[])),
+            ("close revoked", emit(0, CLOSE, CR_REVOKED, &[])),
+            ("body", emit(1, BODY, 0, &[b"late"])),
+            ("trailers", emit(1, TRAILERS, 0, &[&pairs(&[("x-t", "1")])])),
+            ("bad trailers", emit(1, TRAILERS, 0, &[b"\x01"])),
+            ("end", emit(1, END, 0, &[])),
+            ("body and end", emit(1, BODY | END, 0, &[b"late"])),
+            ("a piece without its entry", emit(1, BODY, 0, &[])),
+            ("unknown stream", emit(7, RESET, 0, &[])),
+            ("stream 0 body", emit(0, BODY, 0, &[b"x"])),
+            ("consumed", emit(1, CONSUMED, 0, &[])),
+            ("idle", emit(0, piece::IDLE, 0, &[])),
+            ("reset with end", emit(1, RESET | END, 0, &[])),
+            ("nothing", emit(1, 0, 0, &[])),
+            ("a head on stream 1", emit(1, HEAD | END, 0, &[&get])),
+            ("busy", whole(&get)),
+        ] {
+            let mut script: Vec<(u64, Call)> = steps.clone();
+            script.extend([
+                (10, c),
+                (11, Call::Timer),
+                (12, ingest(&CHUNKED[CHUNKED.len() - 6..])),
+                (13, Call::Timer),
+                (14, whole(&get)),
+                (15, ingest(OK)),
+                (16, Call::Timer),
+            ]);
+            golden(&format!("{what} {at}"), &script);
+        }
+    }
+}
+
+/// Trailers: PAIR records.
+fn pairs(lines: &[(&str, &str)]) -> Vec<u8> {
+    let mut w = Reply::new();
+    for (name, value) in lines {
+        w.put_pair(generic::PAIR, name, value.as_bytes())
+            .expect("pair");
+    }
+    w.as_bytes().to_vec()
+}
+
+#[test]
+fn golden_request_heads_and_bodies() {
+    let sealed_auth = head(&[
+        P::Method("GET"),
+        P::Path("/s?a=1"),
+        P::Authority("peer.test"),
+        P::Scheme("https"),
+        P::SealedQuery("key", 5),
+        P::Line("accept", "*/*"),
+        P::SealedPair("authorization", 12),
+        P::Line("x-b", "2"),
+    ]);
+    let hosts = head(&[
+        P::Method("GET"),
+        P::Path("/h"),
+        P::Authority("peer.test"),
+        P::Line("Accept", "*/*"),
+        P::Line("X-Dup", "1"),
+        P::Line("host", "other.test"),
+        P::Line("x-dup", "2"),
+    ]);
+    let no_authority = head(&[P::Method("GET"), P::Path("/n"), P::Line("accept", "*/*")]);
+    let odd_target = req("GET", "/a b/c%2F?q=1 2&r=é");
+    let cases: Vec<(&str, Call)> = vec![
+        ("sealed values", whole(&sealed_auth)),
+        ("lines grouped, host kept", whole(&hosts)),
+        ("no authority", whole(&no_authority)),
+        ("a target encoded", whole(&odd_target)),
+        ("put without a body", whole(&req("PUT", "/p"))),
+        ("patch without a body", whole(&req("PATCH", "/p"))),
+        ("delete", whole(&req("DELETE", "/d"))),
+        ("options", whole(&req("OPTIONS", "/o"))),
+        ("an extension method", whole(&req("PURGE", "/x"))),
+        (
+            "a head alone under SH_END_STREAM",
+            emit(0, HEAD, SH_END_STREAM, &[&req("GET", "/a")]),
+        ),
+        (
+            "a post with its body",
+            emit(0, HEAD | BODY | END, 0, &[&post("/p", 5), b"hello"]),
+        ),
+        (
+            "a post with its own length line",
+            emit(
+                0,
+                HEAD | BODY | END,
+                0,
+                &[
+                    &head(&[
+                        P::Method("POST"),
+                        P::Path("/p"),
+                        P::Authority("peer.test"),
+                        P::Line("content-length", "5"),
+                        P::BodyLen(5),
+                    ]),
+                    b"hello",
+                ],
+            ),
+        ),
+        (
+            "a post with a length line that differs",
+            emit(
+                0,
+                HEAD | BODY | END,
+                0,
+                &[
+                    &head(&[
+                        P::Method("POST"),
+                        P::Path("/p"),
+                        P::Authority("peer.test"),
+                        P::Line("content-length", "6"),
+                        P::BodyLen(5),
+                    ]),
+                    b"hello",
+                ],
+            ),
+        ),
+        (
+            "a post whose body is short of its length",
+            emit(0, HEAD | BODY | END, 0, &[&post("/p", 6), b"hello"]),
+        ),
+        (
+            "a post with an empty body",
+            emit(0, HEAD | BODY | END, 0, &[&post("/p", 0), b""]),
+        ),
+        ("a whole post stating a length", whole(&post("/p", 3))),
+        (
+            "a post with no length",
+            emit(0, HEAD | BODY | END, 0, &[&req("POST", "/p"), b"abc"]),
+        ),
+        (
+            "a body over the ceiling",
+            emit(0, HEAD | BODY | END, 0, &[&post("/p", 1 << 40), b"abc"]),
+        ),
+        ("a length over the ceiling", whole(&post("/p", 1 << 40))),
+        (
+            "a head with trailers",
+            emit(
+                0,
+                HEAD | BODY | TRAILERS | END,
+                0,
+                &[&post("/p", 3), b"abc", &pairs(&[("x-t", "1")])],
+            ),
+        ),
+        (
+            "connection: close",
+            whole(&head(&[
+                P::Method("GET"),
+                P::Path("/c"),
+                P::Authority("peer.test"),
+                P::Line("connection", "close"),
+            ])),
+        ),
+        (
+            "an upgrade",
+            whole(&head(&[
+                P::Method("GET"),
+                P::Path("/w"),
+                P::Authority("peer.test"),
+                P::Line("upgrade", "websocket"),
+                P::Line("connection", "upgrade"),
+            ])),
+        ),
+        (
+            "expect",
+            emit(
+                0,
+                HEAD | BODY | END,
+                0,
+                &[
+                    &head(&[
+                        P::Method("POST"),
+                        P::Path("/e"),
+                        P::Authority("peer.test"),
+                        P::Line("expect", "100-continue"),
+                        P::BodyLen(2),
+                    ]),
+                    b"hi",
+                ],
+            ),
+        ),
+        (
+            "a transfer coding",
+            emit(
+                0,
+                HEAD | BODY | END,
+                0,
+                &[
+                    &head(&[
+                        P::Method("POST"),
+                        P::Path("/t"),
+                        P::Authority("peer.test"),
+                        P::Line("transfer-encoding", "chunked"),
+                    ]),
+                    b"hi",
+                ],
+            ),
+        ),
+        (
+            "te: trailers",
+            whole(&head(&[
+                P::Method("GET"),
+                P::Path("/te"),
+                P::Authority("peer.test"),
+                P::Line("te", "trailers"),
+            ])),
+        ),
+        (
+            "connect",
+            whole(&head(&[
+                P::Method("CONNECT"),
+                P::Path("peer.test:443"),
+                P::Authority("peer.test:443"),
+            ])),
+        ),
+        ("no method", whole(&head(&[P::Path("/x")]))),
+        ("no path", whole(&head(&[P::Method("GET")]))),
+        (
+            "a bad method",
+            whole(&head(&[P::Method("G T"), P::Path("/x")])),
+        ),
+        (
+            "a bad line name",
+            whole(&head(&[
+                P::Method("GET"),
+                P::Path("/x"),
+                P::Line("a b", "1"),
+            ])),
+        ),
+        (
+            "a bad line value",
+            whole(&head(&[
+                P::Method("GET"),
+                P::Path("/x"),
+                P::Line("a", "1\r\n"),
+            ])),
+        ),
+        ("a target with CR", whole(&req("GET", "/a\rb"))),
+        (
+            "a sealed name repeated",
+            whole(&head(&[
+                P::Method("GET"),
+                P::Path("/x"),
+                P::Line("authorization", "a"),
+                P::SealedPair("authorization", 3),
+            ])),
+        ),
+        (
+            "a line after a sealed name",
+            whole(&head(&[
+                P::Method("GET"),
+                P::Path("/x"),
+                P::SealedPair("authorization", 3),
+                P::Line("Authorization", "a"),
+            ])),
+        ),
+        (
+            "a sealed query after a sealed line",
+            whole(&head(&[
+                P::Method("GET"),
+                P::Path("/x"),
+                P::SealedPair("authorization", 3),
+                P::SealedQuery("k", 2),
+            ])),
+        ),
+        ("not records", whole(b"\x01\x02\x03")),
+        ("no entry", emit(0, HEAD | END, 0, &[])),
+        (
+            "a head then its body later",
+            emit(0, HEAD, 0, &[&post("/p", 2)]),
+        ),
+    ];
+    for (name, c) in cases {
+        golden(
+            name,
+            &[
+                (2, c),
+                (3, emit(1, BODY, 0, &[b"hi"])),
+                (4, emit(1, END, 0, &[])),
+                (5, Call::Timer),
+                (6, ingest(OK)),
+                (7, whole(&req("GET", "/next"))),
+                (8, ingest(OK)),
+                (9, whole(&req("GET", "/after"))),
+                (10, ingest(CHUNKED)),
+                (11, Call::Timer),
+            ],
+        );
+    }
+}
+
+#[test]
+fn golden_negotiated_and_tls_dials() {
+    let get = req("GET", "/n");
+    for (alpn, tls) in [("", false), ("", true), ("http/1.1", true)] {
+        golden_with(
+            &format!("alpn {alpn:?} tls {tls}"),
+            alpn,
+            tls,
+            Settings::default(),
+            &[
+                (2, whole(&get)),
+                (3, ingest(OK)),
+                (4, emit(0, HEAD | BODY | END, 0, &[&post("/p", 2), b"hi"])),
+                (5, ingest(TRAILED)),
+                (6, Call::Timer),
+            ],
+        );
+    }
+}
+
+#[test]
+fn golden_a_large_answer() {
+    let get = req("GET", "/big");
+    let body: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+    let mut cl = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", body.len()).into_bytes();
+    cl.extend_from_slice(&body);
+    let mut chunked = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n".to_vec();
+    for piece in body.chunks(7000) {
+        chunked.extend_from_slice(format!("{:x}\r\n", piece.len()).as_bytes());
+        chunked.extend_from_slice(piece);
+        chunked.extend_from_slice(b"\r\n");
+    }
+    chunked.extend_from_slice(b"0\r\n\r\n");
+    for (name, answer) in [("length", &cl), ("chunked", &chunked)] {
+        golden(
+            &format!("a large {name} answer in one read"),
+            &[
+                (2, whole(&get)),
+                (3, ingest(answer)),
+                (4, Call::Timer),
+                (5, Call::Timer),
+                (6, whole(&get)),
+                (7, ingest(OK)),
+            ],
+        );
+        let mut script = vec![(2, whole(&get))];
+        for (i, piece) in answer.chunks(9000).enumerate() {
+            script.push((3 + i as u64, ingest(piece)));
+        }
+        golden(&format!("a large {name} answer in pieces"), &script);
+    }
+    let mut head = String::from("HTTP/1.1 200 OK\r\n");
+    while head.len() < 20_000 {
+        head.push_str("x-pad: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n");
+    }
+    golden(
+        "a head larger than one read",
+        &[
+            (2, whole(&get)),
+            (
+                3,
+                ingest(format!("{head}content-length: 0\r\n\r\n").as_bytes()),
+            ),
+        ],
+    );
+    golden(
+        "a head that never ends",
+        &[
+            (2, whole(&get)),
+            (3, ingest(&vec![b'a'; 300_000])),
+            (4, ingest(&vec![b'a'; 300_000])),
+            (5, Call::Timer),
+        ],
+    );
+}
+
+fn tight(room: usize, c: Call) -> Call {
+    Call::Tight(room, Box::new(c))
+}
+
+/// A request that arrives while the last request's bytes still wait to leave (the answers it went out in
+/// had no room for them) is opened as hyper opens it, in order after them: never BUSY. Whether the fast
+/// path takes it or hands the conn to hyper, the waiting bytes leave first under their own stream.
+#[test]
+fn golden_a_request_while_the_last_ones_bytes_still_wait() {
+    let get = req("GET", "/w/first");
+    let next_fast = req("GET", "/w/next");
+    let next_hyper = head(&[
+        P::Method("GET"),
+        P::Path("/w/hyper"),
+        P::Authority("peer.test"),
+        P::Line("connection", "keep-alive"),
+    ]);
+    for room in [40usize, 48, 56, 64, 80] {
+        for (which, next) in [("fast", &next_fast), ("hyper", &next_hyper)] {
+            golden(
+                &format!("room {room}, next {which}"),
+                &[
+                    (2, tight(room, whole(&get))),
+                    (3, tight(room, ingest(OK))),
+                    (4, whole(next)),
+                    (5, Call::Timer),
+                    (6, ingest(OK)),
+                    (7, Call::Timer),
+                ],
+            );
+            golden(
+                &format!("room {room}, a post, next {which}"),
+                &[
+                    (
+                        2,
+                        tight(
+                            room,
+                            emit(0, HEAD | BODY | END, 0, &[&post("/p", 5), b"hello"]),
+                        ),
+                    ),
+                    (3, tight(room, ingest(CHUNKED))),
+                    (4, whole(next)),
+                    (5, ingest(TRAILED)),
+                    (6, Call::Timer),
+                ],
+            );
+        }
+    }
+}
+
+/// THE REQUEST CEILING AGAINST LATE BYTES. Bytes that arrive at or after the deadline with no timer call
+/// between: hyper's timer and the bytes meet in one run, where hyper's connection reads them first and
+/// hands its exchange the head and ONE body frame, and the exchange's sleep then ends it (RESET_TIMEOUT)
+/// unless that frame completed the answer (or the bytes failed it first).
+#[test]
+fn golden_bytes_that_arrive_after_the_request_ceiling() {
+    let tight_ceiling = Settings {
+        request_timeout: std::time::Duration::from_secs(1),
+        ..Settings::default()
+    };
+    let get = req("GET", "/late");
+    let two_chunks: &[u8] =
+        b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n4\r\npart\r\n5\r\nmore!\r\n";
+    let big_cl = {
+        let mut b = b"HTTP/1.1 200 OK\r\ncontent-length: 20000\r\n\r\n".to_vec();
+        b.resize(b.len() + 20000, b'z');
+        b
+    };
+    let answers: Vec<(&str, Vec<u8>)> = vec![
+        ("a length answer", OK.to_vec()),
+        ("half a length answer", OK[..OK.len() - 1].to_vec()),
+        ("a head alone", OK[..OK.len() - 2].to_vec()),
+        ("half a head", OK[..10].to_vec()),
+        ("a chunked answer", CHUNKED.to_vec()),
+        ("two chunks, no end", two_chunks.to_vec()),
+        ("trailers", TRAILED.to_vec()),
+        (
+            "an empty chunked answer",
+            b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n0\r\n\r\n".to_vec(),
+        ),
+        ("a 204", b"HTTP/1.1 204 No Content\r\n\r\n".to_vec()),
+        ("close-delimited", b"HTTP/1.1 200 OK\r\n\r\nsome".to_vec()),
+        ("not http", b"\x01\x02 junk\r\n\r\n".to_vec()),
+        (
+            "a bad chunk",
+            b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\nzz\r\n".to_vec(),
+        ),
+        ("a big length answer", big_cl),
+    ];
+    for (name, answer) in &answers {
+        for at in [SECOND + 2, 5 * SECOND] {
+            golden_with(
+                &format!("{name} at {at}"),
+                "",
+                false,
+                tight_ceiling,
+                &[
+                    (2, whole(&get)),
+                    (at, ingest(answer)),
+                    (at + 1, Call::Timer),
+                    (at + 2, whole(&get)),
+                    (at + 3, Call::Timer),
+                ],
+            );
+        }
+        // Part before the deadline, the rest after it.
+        let cut = answer.len() / 2;
+        golden_with(
+            &format!("{name} across the deadline"),
+            "",
+            false,
+            tight_ceiling,
+            &[
+                (2, whole(&get)),
+                (3, ingest(&answer[..cut])),
+                (SECOND + 2, ingest(&answer[cut..])),
+                (SECOND + 3, Call::Timer),
+            ],
+        );
+        golden_with(
+            &format!("{name} then the end, late"),
+            "",
+            false,
+            tight_ceiling,
+            &[
+                (2, whole(&get)),
+                (3, ingest(answer)),
+                (SECOND + 2, Call::Eof),
+                (SECOND + 3, Call::Timer),
+            ],
+        );
+    }
+}
