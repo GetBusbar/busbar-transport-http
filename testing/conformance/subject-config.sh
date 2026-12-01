@@ -29,9 +29,13 @@ subject_config() {
     sum=$( { sha256sum "$f" 2>/dev/null || shasum -a 256 "$f"; } | cut -d' ' -f1) || return 1
     fetch=$(jq -c --arg u "https://conformance.forge.example/plugins/${f##*/}" --arg s "$sum" '. + [{url: $u, sha256: $s}]' <<< "$fetch") || return 1
   done
-  mkdir -p "$d" && jq -n --arg listen "127.0.0.1:$2" --arg admin "127.0.0.1:$3" --arg plugins "$4" --arg sha "$5" --argjson tls "$tls" --argjson fetch "$fetch" \
+  # The `keys` verifier's signing key (BUSBAR-3115: required, no default): a fresh ed25519 seed per run, 64 hex as
+  # `busbar --generate-signing-key` prints it, no trailing newline (a `file` secret is its bytes), in this subject's
+  # own directory (the run's temporary directory: never committed, never under CONFORMANCE_OUT).
+  mkdir -p "$d" && od -An -tx1 -N32 /dev/urandom | tr -d ' \n' > "$d/signing.key" || return 1
+  jq -n --arg listen "127.0.0.1:$2" --arg admin "127.0.0.1:$3" --arg plugins "$4" --arg sha "$5" --arg key "$d/signing.key" --argjson tls "$tls" --argjson fetch "$fetch" \
     '{config_version: 1, listen: $listen, admin_listen: $admin, store: {module: "memory"}, providers: {},
       plugins: {enabled: true, dir: $plugins, fetch: $fetch},
       "identity-providers": {"admin-tokens": {module: "admin-tokens", settings: {sha256: $sha}}},
-      auth: {chain: ["keys"], admin_auth: ["admin-tokens"]}} + $tls' > "$d/config.yaml"
+      auth: {chain: ["keys"], admin_auth: ["admin-tokens"], signing_key: {file: $key}}} + $tls' > "$d/config.yaml"
 }
