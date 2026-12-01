@@ -765,18 +765,20 @@ impl Fast {
             }
             _ => None,
         };
+        let mut write_head = false;
         if let Some((encoded, len)) = encoded {
             match encoded {
                 Ok(h) => {
-                    put(&mut self.io, &self.labels, id, false, &self.buf);
                     s.last = h.last;
                     if h.enc == Enc::Length(0) {
+                        put(&mut self.io, &self.labels, id, false, &self.buf);
                         // The head is the whole message.
                         self.labels.end(id, Ended::Flush);
                         self.message_done(now);
                         return;
                     }
                     s.phase = Phase::Writing(h.enc);
+                    write_head = true;
                 }
                 Err(h1::Refused) => {
                     // hyper refused the head: nothing is written, the message is given up, and a body
@@ -795,13 +797,35 @@ impl Fast {
         let Phase::Writing(enc) = &mut s.phase else {
             return;
         };
-        // The body piece.
         if let Some(chunk) = body.filter(|b| !b.is_empty()) {
-            let eos = s.ended && s.trailers.is_none();
             if s.full {
                 s.full = false;
                 let _ = self.events.writable(id);
             }
+            if s.ended
+                && s.trailers.is_none()
+                && matches!(enc, Enc::Length(rest) if (chunk.len() as u64) < *rest)
+            {
+                // Hyper 1.13's write_body_and_end fails before flushing its buffer. Its
+                // labels describe the discarded bytes, but neither bytes nor an end
+                // mark leave the pipe. Preserve that ordering even when HEAD shares
+                // this call with the short final BODY.
+                if write_head {
+                    self.labels.span(id, false, self.buf.len());
+                }
+                self.labels.span(id, true, chunk.len());
+                s.phase = Phase::Done;
+                s.queue = false;
+                self.over = true;
+                return;
+            }
+        }
+        if write_head {
+            put(&mut self.io, &self.labels, id, false, &self.buf);
+        }
+        // The body piece.
+        if let Some(chunk) = body.filter(|b| !b.is_empty()) {
+            let eos = s.ended && s.trailers.is_none();
             match enc {
                 Enc::Length(rest) => {
                     let owed = *rest;
