@@ -116,9 +116,7 @@ while IFS=$'\t' read -r place seq p subj name args own why; do
   printf '%s\t%s\t%s\t%s\t%s\n' "$seq" "$p" "$name" "$subj" "$run" >> "$S/jobs"
 done < <(while IFS=$'\t' read -r p subj name args own; do
   printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$(tf_reason "$A" "$MAP" "$SGAPS" "$p" "$subj" "$name" "${own:--}" "$args")" "$p" "$subj" "$name" "$args" "${own:--}"
-done < <(jq -r --slurpfile a <(awk -F'\t' '$1 == "profile" { print "{\"p\":" $2 ",\"s\":\"" $3 "\"}" }' "$A") \
-  'to_entries[] | .key as $p | ($a | map(select(.p == $p))[0].s) as $s | .value as $v
-   | $v.tests[] | [$p, $s, .name, (($v.common_arguments // []) + (.arguments // []) | tojson), ((.arguments // []) | join(" "))] | @tsv' "$M") \
+done < <(tf_entries "$M" "$A") \
   | tf_deal "$SI" "$SN")
 
 run_one() {
