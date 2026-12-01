@@ -160,7 +160,8 @@ fn h2spec_runs_every_group_at_its_default_timeout() {
 
 #[test]
 fn tlsfuzzer_runs_every_probe_of_every_applicable_script() {
-    let text = conformance("tlsfuzzer.sh");
+    // The launcher is tlsfuzzer.sh with its selection functions, tlsfuzzer-deal.sh.
+    let text = conformance("tlsfuzzer.sh") + &conformance("tlsfuzzer-deal.sh");
     for marker in [
         "\"scripts/$name\"",
         "scripts/test-tls13-certificate-verify.py",
@@ -290,7 +291,7 @@ fn tlsfuzzer_passes_arguments_that_describe_the_subject_not_tlslite_ng() {
             );
         }
     }
-    let launcher = conformance("tlsfuzzer.sh");
+    let launcher = conformance("tlsfuzzer.sh") + &conformance("tlsfuzzer-deal.sh");
     assert!(
         launcher.contains(r#"$1 == "arg""#) && launcher.contains(r#"$1 == "entry""#),
         "the launcher applies the table's arg and entry rows"

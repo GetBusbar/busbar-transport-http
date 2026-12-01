@@ -10,7 +10,8 @@
 # cert request" runs (M4), against the profile 1 subject booted with client_auth optional as tlslite --reqcert is.
 # Optional argument i/N: run shard i of N of the runnable entries (each shard its own row and time budget). Credentials: upstream's
 # expired, CA-flagged test certificates are replaced by lab certificates of the same key type (client ones issued by
-# the lab client CA the mTLS subject trusts); keys and certificates are inputs, no script or probe is changed.
+# the lab client CA the mTLS subject trusts; ML-DSA-65 minted by busbar-conformance-mint); keys and certificates are
+# inputs, no script or probe is changed.
 # Each script's console is upstream/tlsfuzzer-p<profile>-<n>-<script>.log; report.json sums their own closing summaries
 # (PASS and XFAIL pass, FAIL and XPASS fail, SKIP skips; TOTAL = PASS+XFAIL+FAIL+XPASS, K-AUDIT-tls F8). A script that
 # ends without its summary is a harness failure, never a fabricated upstream case. Third-party runtime only: the pinned wheels into a venv of the
@@ -23,7 +24,9 @@ V="tlsfuzzer $(cat "$I/revision" 2>/dev/null)"; echo "$V" > "$CONFORMANCE_OUT/up
 A=testing/conformance/tlsfuzzer-applicability.tsv
 std="TLS (RFC 8446, RFC 5246 and their extensions) as TLSfuzzer reports it (tests engine TLS via transport-http)"
 plan="every applicable TLSfuzzer script of upstream's tests/tlslite-ng.json profiles, every probe; exclusions with reasons: $A"
-"${CONFORMANCE_PYTHON:?}" -m venv "$S/venv" && "$S/venv/bin/pip" install -q --no-index --no-deps "$I"/wheels/tlslite_ng-*.whl "$I"/wheels/ecdsa-*.whl "$I"/wheels/six-*.whl && tar -xf "$I/source.tar" -C "$SRC" \
+# tlslite-ng with upstream's optional post-quantum closure, as upstream's CI installs it (.github/workflows/ci.yml:325-330):
+# dilithium-py (ML-DSA) and kyber-py (ML-KEM); without them those entries end with no summary.
+"${CONFORMANCE_PYTHON:?}" -m venv "$S/venv" && "$S/venv/bin/pip" install -q --no-index --no-deps "$I"/wheels/tlslite_ng-*.whl "$I"/wheels/ecdsa-*.whl "$I"/wheels/six-*.whl "$I"/wheels/dilithium_py-*.whl "$I"/wheels/kyber_py-*.whl && tar -xf "$I/source.tar" -C "$SRC" \
   || { verdict not-run "$std" "$plan" "$V" "the TLSfuzzer instrument did not install"; exit 1; }
 M="$SRC/tests/tlslite-ng.json"
 
@@ -45,13 +48,20 @@ client() { # client <name> <key spec>: a leaf issued by the lab client CA
 openssl req -x509 -newkey rsa:2048 -nodes -days 90 -subj /CN=tlsfuzzer-lab-client-ca -keyout "$S/ca.key" -out "$S/ca.pem" 2>/dev/null \
   && client rsa rsa:2048 && client rsapss "rsa-pss -pkeyopt rsa_keygen_bits:2048" && client ec "ec -pkeyopt ec_paramgen_curve:P-256" && client ed25519 ed25519 \
   || { verdict not-run "$std" "$plan" "$V" "the lab client certificates could not be made"; exit 1; }
-MAP=$(jq -n --arg s "$S" '{
-  "tests/clientX509Key.pem": "\($s)/c-rsa.key", "tests/clientX509Cert.pem": "\($s)/c-rsa.pem",
-  "tests/serverX509Key.pem": "\($s)/c-rsa.key", "tests/serverX509Cert.pem": "\($s)/c-rsa.pem",
-  "tests/clientRSAPSSKey.pem": "\($s)/c-rsapss.key", "tests/clientRSAPSSCert.pem": "\($s)/c-rsapss.pem",
-  "tests/serverECKey.pem": "\($s)/c-ec.key", "tests/serverECCert.pem": "\($s)/c-ec.pem",
-  "tests/serverEd25519Key.pem": "\($s)/c-ed25519.key", "tests/serverEd25519Cert.pem": "\($s)/c-ed25519.pem",
-  "srv:tests/serverX509Key.pem": "\($s)/s-rsa/key.pem", "srv:tests/serverX509Cert.pem": "\($s)/s-rsa/cert.pem"}')
+# ML-DSA-65 (profile 1's client leaf from the lab client CA above, profile 14's server certificate), minted by this
+# repository's busbar-conformance-mint: rcgen over aws-lc-rs, the engine's own minter (no OpenSSL with ML-DSA is assumed
+# or staged). Like every lab credential: minted per run into this run's temporary directory, never committed, never
+# under CONFORMANCE_OUT; upstream's tests/serverMldsa65*.pem (expired, "O=Example CA", serverAuth) are never used.
+# A minting failure is recorded, never fatal: the entries that need these credentials become a LAB GAP (tf_reason) on
+# the one shard tf_deal gives them, and every other entry runs.
+SGAPS='{}'
+if ! mint_err=$("${BUSBAR_CARGO:-cargo}" run --quiet --locked -p busbar-conformance-capabilities --bin busbar-conformance-mint -- \
+    "$S/ca.pem" "$S/ca.key" "$S/c-mldsa65" "$S/s-mldsa65" "$NAME" "$(date -u +%Y-%m-%d)" "$(date -u -d '+90 days' +%Y-%m-%d)" 2>&1 >/dev/null); then
+  rm -rf "$S/c-mldsa65.pem" "$S/c-mldsa65.key" "$S/s-mldsa65"
+  SGAPS=$(jq -cn --arg r "LAB GAP: the ML-DSA-65 lab credentials could not be minted: $(tail -c 600 <<< "$mint_err" | tr '\n\t' '  ')" '{mldsa65: $r}')
+fi
+. "$(dirname "$0")/tlsfuzzer-deal.sh"
+MAP=$(tf_map "$S")
 
 # One subject per run profile.
 declare -A SPORT=() SWHY=()
@@ -70,6 +80,10 @@ while IFS=$'\t' read -r kind key subj _ _; do
     rsa-pss) boot_subject rsa-pss "$S/s-rsa-pss/cert.pem" "$S/s-rsa-pss/key.pem" ;;
     ec) boot_subject ec "$S/s-ec/cert.pem" "$S/s-ec/key.pem" ;;
     ed25519) boot_subject ed25519 "$S/s-ed25519/cert.pem" "$S/s-ed25519/key.pem" ;;
+    # Profile 14: an ML-DSA-65 server (the rustls aws-lc-rs provider signs ML-DSA). Not booted when its credential
+    # could not be minted: its entries are then a LAB GAP and never run.
+    mldsa65) if jq -e 'has("mldsa65")' <<< "$SGAPS" > /dev/null; then SUBJECT_PORT=0; SUBJECT_SERVED=$(jq -r .mldsa65 <<< "$SGAPS")
+             else boot_subject mldsa65 "$S/s-mldsa65/cert.pem" "$S/s-mldsa65/key.pem"; fi ;;
     *) verdict fail "$std" "$plan" "$V" "$A names an unknown subject $subj"; exit 1 ;;
   esac
   SPORT[$subj]=$SUBJECT_PORT; SWHY[$subj]=$SUBJECT_SERVED
@@ -77,16 +91,17 @@ done < <(grep -v '^#' "$A")
 
 # The jobs: every test entry of every run profile, minus the profiles, scripts, argument files and entries the table
 # names NOT APPLICABLE (published as upstream/not-applicable.tsv; they count as not-run, never as passed); the rest runs.
-# Arguments: upstream's, minus -e/-x/-X/--exc (every probe runs) and -h/-p (the subject's), with tlslite-ng's test
-# credentials mapped to the lab ones, and with each `arg` row of the table applied: an upstream argument that describes
+# Arguments (tf_args): upstream's, minus -e/-x/-X/--exc (every probe runs) and -h/-p (the subject's), with each test
+# credential mapped to its lab file (an unmapped one is refused: that script is red with the harness's reason, upstream's
+# file never reaches it), and with each `arg` row of the table applied: an upstream argument that describes
 # the tlslite-ng server (its signature algorithms, its cipher suites, its HRR cookie, ...) is replaced by the one that
 # describes this subject, as the script's own --help defines it. No script and no probe is changed.
+# Reasons (tf_reason): the table's rows, then a LAB GAP for an entry whose lab credential or subject was not minted.
 # Sharding (optional first argument i/N): tlsfuzzer-deal.sh tf_deal deals every required entry (a runnable one or a LAB
 # GAP) to exactly one shard, entry k to shard ((k - 1) mod N) + 1; NOT APPLICABLE entries are published by every shard.
 UP="$CONFORMANCE_OUT/upstream"; : > "$S/jobs"; printf 'profile\tscript\targuments\treason\n' > "$UP/not-applicable.tsv"; printf 'profile\tscript\targuments\treason\n' > "$UP/lab-gaps.tsv"
 SHARD=${1:-1/1}; SI=${SHARD%/*}; SN=${SHARD#*/}
 [[ $SI =~ ^[1-9][0-9]*$ && $SN =~ ^[1-9][0-9]*$ ]] && [ "$SI" -le "$SN" ] || { verdict fail "$std" "$plan" "$V" "bad shard $SHARD (i/N)"; exit 1; }
-. "$(dirname "$0")/tlsfuzzer-deal.sh"
 n=0
 while IFS=$'\t' read -r place seq p subj name args own why; do
   case $place in
@@ -96,18 +111,11 @@ while IFS=$'\t' read -r place seq p subj name args own why; do
   n=$((n + 1))
   over=$(awk -F'\t' -v p="$p" -v s="$name" '$1 == "arg" && $2 == s && ($3 == "*" || $3 == p) { i = index($4, " "); printf "%s\t%s\n", substr($4, 1, i - 1), substr($4, i + 1) }' "$A" \
     | jq -R -s -c 'split("\n") | map(select(. != "") | split("\t") | {flag: .[0], value: .[1]})')
-  printf '%s\t%s\t%s\t%s\t%s\n' "$seq" "$p" "$name" "$subj" \
-    "$(jq -c --argjson m "$MAP" --argjson o "$over" 'reduce .[] as $a ({out: [], skip: false, prev: null};
-        if .skip then .skip = false
-        elif ($a | IN("-e", "-x", "-X", "--exc", "-h", "-p")) then .skip = true
-        elif ($o | map(.flag) | index($a)) != null then (if ($o[] | select(.flag == $a) | .value) != "-" then .skip = true else . end)
-        elif (.prev | IN("-k", "-c")) and ($m[$a] != null) then .out += [$m[$a]]
-        elif (.prev | IN("--srv-key", "--srv-cert")) and ($m["srv:" + $a] != null) then .out += [$m["srv:" + $a]]
-        else .out += [$a] end | .prev = $a) | .out + [$o[] | select(.value != "-") | .flag, .value]' <<< "$args")" >> "$S/jobs"
+  run=$(tf_args "$MAP" "$over" "$args" 2> "$S/refused") \
+    || run=$(jq -cn --arg why "$(tr '\n' ' ' < "$S/refused")" '["REFUSED", $why]')
+  printf '%s\t%s\t%s\t%s\t%s\n' "$seq" "$p" "$name" "$subj" "$run" >> "$S/jobs"
 done < <(while IFS=$'\t' read -r p subj name args own; do
-  why=$(awk -F'\t' -v p="$p" -v s="$name" -v o="${own:--}" '($1 == "profile" && $2 == p && $3 == "-") || ($1 == "script" && $2 == s) || ($1 == "entry" && $2 == s && ($3 == "*" || $3 == p) && $4 == o) { print $5; exit }' "$A")
-  [ -n "$why" ] || why=$(jq -r '.[]' <<< "$args" | while read -r a; do awk -F'\t' -v a="$a" '$1 == "argfile" && $2 == a { print $5; exit }' "$A"; done | head -1)
-  printf '%s\t%s\t%s\t%s\t%s\t%s\n' "${why:--}" "$p" "$subj" "$name" "$args" "${own:--}"
+  printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$(tf_reason "$A" "$MAP" "$SGAPS" "$p" "$subj" "$name" "${own:--}" "$args")" "$p" "$subj" "$name" "$args" "${own:--}"
 done < <(jq -r --slurpfile a <(awk -F'\t' '$1 == "profile" { print "{\"p\":" $2 ",\"s\":\"" $3 "\"}" }' "$A") \
   'to_entries[] | .key as $p | ($a | map(select(.p == $p))[0].s) as $s | .value as $v
    | $v.tests[] | [$p, $s, .name, (($v.common_arguments // []) + (.arguments // []) | tojson), ((.arguments // []) | join(" "))] | @tsv' "$M") \
@@ -119,6 +127,8 @@ run_one() {
   log="$UP/tlsfuzzer-p$p-$seq-${name%.py}.log"; port=${SPORT[$subj]}
   if [ -n "${SWHY[$subj]}" ]; then echo "${SWHY[$subj]}" > "$log"; echo 1 > "$S/rc/$seq"; return; fi
   mapfile -t a < <(jq -r '.[]' <<< "$args")
+  # A credential tf_args refused: the script does not run; its log says why (ours), and it is red with no summary.
+  if [ "${a[0]:-}" = REFUSED ]; then printf 'harness (ours): not run: %s\n' "${a[1]:-}" > "$log"; echo 1 > "$S/rc/$seq"; return; fi
   (cd "$SRC" && PYTHONPATH=. timeout 900 "$S/venv/bin/python" "scripts/$name" -h 127.0.0.1 -p "$port" "${a[@]}") > "$log" 2>&1
   echo $? > "$S/rc/$seq"
 }

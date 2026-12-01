@@ -17,6 +17,11 @@
 #           valueless flag. Upstream's arguments there describe the tlslite-ng server, not the subject.
 # NOT APPLICABLE entries count as not-run, never as passed (#39); they are published in upstream/not-applicable.tsv.
 # LAB GAP entries are required coverage blocked by the lab, published separately in upstream/lab-gaps.tsv; they block green.
+# LAB GAP rows here: none. The runner's lab mints every credential a RUN entry needs (tlsfuzzer.sh: host openssl, and
+# busbar-conformance-mint for ML-DSA-65); one it could not mint in a run becomes a LAB GAP of that run (tf_reason).
+# Verdict scope: the SOFTWARE edition (busbar-crypto-backend over aws-lc-rs). The FIPS backend has no ML-DSA (FIPS 204) in
+# its SIG_ALGS (busbar-lib-crypto-fips busbar-crypto-backend/src/tls.rs): a FIPS-edition run needs its own applicability,
+# with profile 14 and test-tls13-mldsa-in-certificate-verify.py NOT APPLICABLE for that reason (FIPS-GAP).
 # The -n 0 argument below is upstream's full-probe mode, not subject description or sampling.
 # The listener's TLS (engine busbar-crypto, rustls + aws-lc-rs default provider): TLS 1.3 and 1.2; TLS 1.2 suites
 # ECDHE-{ECDSA,RSA} with AES-GCM or ChaCha20-Poly1305 only; groups X25519MLKEM768, X25519, P-256, P-384; no CBC, RSA key
@@ -36,14 +41,13 @@ profile	10	-	server --echo -k tests/serverX509Key.pem -c tests/serverX509Cert.pe
 profile	11	-	server -k tests/serverDSAKey.pem -c tests/serverDSACert.pem localhost:4433	NOT APPLICABLE: DSA server certificate; no DSA in TLS 1.3 nor in the listener's provider
 profile	12	-	server --reqcert -k tests/serverDSAKey.pem -c tests/serverDSACert.pem localhost:4433	NOT APPLICABLE: DSA server certificate requesting client certificates; as profile 11
 profile	13	ed25519	server -k tests/serverEd25519Key.pem -c tests/serverEd25519Cert.pem localhost:4433	RUN: Ed25519 lab certificate
-profile	14	-	server -k tests/serverMldsa65Key.pem -c tests/serverMldsa65Cert.pem localhost:4433	NOT APPLICABLE: ML-DSA-65 server certificate; the listener's crypto provider offers no ML-DSA signing (to confirm against busbar-crypto-backend at the first run)
+profile	14	mldsa65	server -k tests/serverMldsa65Key.pem -c tests/serverMldsa65Cert.pem localhost:4433	RUN: ML-DSA-65 lab certificate, minted per run by busbar-conformance-mint (rcgen over aws-lc-rs, the engine's minter); the listener signs ML-DSA-65 through the rustls aws-lc-rs provider (PqdsaSigningKey). Software edition only: the FIPS backend has no ML-DSA (FIPS-GAP)
 profile	15	-	server -k tests/serverEd448Key.pem -c tests/serverEd448Cert.pem localhost:4433	NOT APPLICABLE: Ed448 server certificate; rustls has no Ed448
 profile	16	-	server -k tests/serverBrainpoolP256r1ECKey.pem -c tests/serverBrainpoolP256r1ECCert.pem --groups brainpoolP256r1tls13,brainpoolP384r1tls13,brainpoolP512r1tls13,x25519 localhost:4433	NOT APPLICABLE: brainpool TLS 1.3 groups and certificate; rustls has no brainpool curves
 profile	17	-	server --reqcert -k tests/serverBrainpoolP256r1ECKey.pem -c tests/serverBrainpoolP256r1ECCert.pem --groups brainpoolP256r1tls13,brainpoolP384r1tls13,brainpoolP512r1tls13,x25519 localhost:4433	NOT APPLICABLE: brainpool, requesting client certificates; as profile 16
 script	test-tls13-minerva.py	-	-	NOT APPLICABLE HERE: a timing side-channel measurement (tcpdump capture on lo as root, 100+ repeats, the server private key, offline statistical analysis), not a pass/fail conformance probe; it belongs to a timing rig
 argfile	tests/clientDSAKey.pem	-	-	NOT APPLICABLE: DSA client certificate; the listener's client verifier accepts no DSA
 argfile	tests/serverEd448Key.pem	-	-	NOT APPLICABLE: Ed448 client certificate; rustls has no Ed448
-argfile	tests/serverMldsa65Key.pem	-	-	LAB GAP: an ML-DSA-65 client certificate; the listener verifies ML-DSA (rustls aws-lc-rs mapping ML_DSA_44/65/87) but the lab cannot mint an ML-DSA client certificate with the runner's OpenSSL; required coverage remains not-run and blocks this row until the lab can supply it (W-PRE-TLS)
 argfile	tests/serverBrainpoolP256r1ECKey.pem	-	-	NOT APPLICABLE: brainpool client certificate; rustls has no brainpool
 argfile	tests/serverBrainpoolP384r1ECKey.pem	-	-	NOT APPLICABLE: brainpool client certificate; rustls has no brainpool
 argfile	tests/serverBrainpoolP512r1ECKey.pem	-	-	NOT APPLICABLE: brainpool client certificate; rustls has no brainpool
@@ -170,6 +174,7 @@ arg	test-tls13-certificate-request.py	1	-s ecdsa_secp384r1_sha384 ecdsa_secp256r
 arg	test-tls13-certificate-verify.py	1	-s ecdsa_secp384r1_sha384 ecdsa_secp256r1_sha256 ecdsa_secp521r1_sha512 ed25519 rsa_pss_rsae_sha512 rsa_pss_rsae_sha384 rsa_pss_rsae_sha256 rsa_pkcs1_sha512 rsa_pkcs1_sha384 rsa_pkcs1_sha256 mldsa44 mldsa65 mldsa87	the listener's CertificateRequest signature_algorithms, in its order (rustls WebPkiClientVerifier over the aws-lc-rs provider; TLS 1.2 drops the schemes with no TLS 1.2 algorithm); upstream's list is tlslite-ng's
 arg	test-tls13-ecdsa-in-certificate-verify.py	1	-s ecdsa_secp384r1_sha384 ecdsa_secp256r1_sha256 ecdsa_secp521r1_sha512 ed25519 rsa_pss_rsae_sha512 rsa_pss_rsae_sha384 rsa_pss_rsae_sha256 rsa_pkcs1_sha512 rsa_pkcs1_sha384 rsa_pkcs1_sha256 mldsa44 mldsa65 mldsa87	the listener's CertificateRequest signature_algorithms, in its order (rustls WebPkiClientVerifier over the aws-lc-rs provider; TLS 1.2 drops the schemes with no TLS 1.2 algorithm); upstream's list is tlslite-ng's
 arg	test-tls13-eddsa-in-certificate-verify.py	1	-s ecdsa_secp384r1_sha384 ecdsa_secp256r1_sha256 ecdsa_secp521r1_sha512 ed25519 rsa_pss_rsae_sha512 rsa_pss_rsae_sha384 rsa_pss_rsae_sha256 rsa_pkcs1_sha512 rsa_pkcs1_sha384 rsa_pkcs1_sha256 mldsa44 mldsa65 mldsa87	the listener's CertificateRequest signature_algorithms, in its order (rustls WebPkiClientVerifier over the aws-lc-rs provider; TLS 1.2 drops the schemes with no TLS 1.2 algorithm); upstream's list is tlslite-ng's
+arg	test-tls13-mldsa-in-certificate-verify.py	1	-s ecdsa_secp384r1_sha384 ecdsa_secp256r1_sha256 ecdsa_secp521r1_sha512 ed25519 rsa_pss_rsae_sha512 rsa_pss_rsae_sha384 rsa_pss_rsae_sha256 rsa_pkcs1_sha512 rsa_pkcs1_sha384 rsa_pkcs1_sha256 mldsa44 mldsa65 mldsa87	the listener's CertificateRequest signature_algorithms, in its order (rustls WebPkiClientVerifier over the aws-lc-rs provider; TLS 1.2 drops the schemes with no TLS 1.2 algorithm); upstream's list is tlslite-ng's
 arg	test-tls13-certificate-request.py	1	-E certificate_authorities:CR key_share:SH supported_versions:SH	the extensions the listener sends: certificate_authorities in its CertificateRequest (the client CA's subject), no compress_certificate (compression is off by design)
 arg	test-tls13-0rtt-garbage.py	0	--cookie -	dropped: --cookie expects a cookie in HelloRetryRequest, which tlslite-ng sends and the listener (rustls) does not
 arg	test-tls13-hrr.py	0	--cookie -	dropped: --cookie expects a cookie in HelloRetryRequest, which tlslite-ng sends and the listener (rustls) does not

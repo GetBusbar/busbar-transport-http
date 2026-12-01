@@ -2,18 +2,27 @@
 [package]
 name = "busbar-conformance-capabilities"
 version = "0.1.0"
-publish = false            # conformance tooling run by testing/conformance/run.sh, never shipped
+publish = false            # conformance tooling run by testing/conformance/, never shipped
 edition = "2021"
 rust-version.workspace = true
-description = "Refuses conformance suites whose isolated runtime was not provisioned by the controller."
+description = "Conformance tooling: refuses suites whose isolated runtime was not provisioned, and mints the lab's ML-DSA-65 credentials."
 license = "Apache-2.0"
 
 [[bin]]
 name = "busbar-conformance-capabilities"
 path = "src/main.rs"
 
+# TLSfuzzer's ML-DSA-65 credentials for one run (testing/conformance/tlsfuzzer.sh).
+[[bin]]
+name = "busbar-conformance-mint"
+path = "src/mint_main.rs"
+
 [dependencies]
 serde_json = { workspace = true }
+base64 = { workspace = true }
+# The engine's minter: busbar-crypto-backend mints with rcgen 0.14 over aws-lc-rs (features crypto, aws_lc_rs, pem).
+# ML-DSA exists in rcgen only over aws-lc-rs (PKCS_ML_DSA_65, PqdsaKeyPair).
+rcgen = { workspace = true, features = ["aws_lc_rs", "pem"] }
 
 [lints]
 workspace = true
