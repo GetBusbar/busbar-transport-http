@@ -20,6 +20,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "testing/conformance/capabilities",
     "transport-http",
     "transport-http-plugin",
     # The reference transport (a test image for the engine adapter's boundary test).

@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "busbar-conformance-capabilities"
+version = "0.1.0"
+publish = false            # conformance tooling run by testing/conformance/run.sh, never shipped
+edition = "2021"
+rust-version.workspace = true
+description = "Refuses conformance suites whose isolated runtime was not provisioned by the controller."
+license = "Apache-2.0"
+
+[[bin]]
+name = "busbar-conformance-capabilities"
+path = "src/main.rs"
+
+[dependencies]
+serde_json = { workspace = true }
+
+[lints]
+workspace = true
