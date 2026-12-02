@@ -1,0 +1,8 @@
+# h2spec v2.6.0: the subject cases that are NOT APPLICABLE on a leg, and why (PM ruling, 1 Dec: h2spec 3.5/2 on the
+# cleartext leg). This is not an allow-list: a row applies only when the subject, sent the case's own bytes on that leg,
+# gives the refusal the row names (h2spec.sh checks it every run, on a fresh connection); otherwise the case grades as
+# h2spec reports it. A NOT APPLICABLE case counts as not-run, never as passed (#39), whatever h2spec said, and is published
+# in upstream/h2spec-not-applicable.tsv. The upstream JUnit and log stay pristine. No row may name the tls leg.
+#
+# leg  package  classname (h2spec's JUnit, verbatim)  probe (h2spec's bytes, printf %b)  expect (status-line prefix)  reason
+cleartext	http2/3.5	Sends invalid connection preface	INVALID CONNECTION PREFACE\r\n\r\n	HTTP/1.1 400 	NOT APPLICABLE: the cleartext leg is a dual-protocol listener (HTTP/1.1 and h2c prior knowledge on one port, auto-detected). h2spec sends INVALID CONNECTION PREFACE, which does not begin with the h2 preface prefix PRI * HTTP/2.0, so the client never committed to HTTP/2 (RFC 9113 3.4 applies only to an HTTP/2 connection): the bytes are an HTTP/1.1 request line with an invalid HTTP-version, and 400 is the RFC 9112 answer. A stream that begins with PRI * HTTP/2.0 and is malformed is an HTTP/2 connection error. 3.5/2 stays applicable on the tls leg (ALPN h2 only) and on any h2-only listener.
