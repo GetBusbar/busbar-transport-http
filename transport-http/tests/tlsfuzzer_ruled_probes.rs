@@ -87,3 +87,43 @@ fn the_ruled_aead_only_and_decode_error_probes_are_not_applicable_by_their_exact
         );
     }
 }
+
+/// PM rulings (1 Dec, x86 job 314494): TLS 1.1 (RFC 8996), ed448 (not in aws-lc-rs) and SHA-1/SHA-224 ECDSA (RFC 9155)
+/// probes are NOT APPLICABLE by their exact refusal. The other probes of these scripts are never excused.
+#[test]
+fn tls11_ed448_and_sha1_sha224_ecdsa_probes_are_not_applicable_by_their_exact_refusal() {
+    let t = table();
+    let rows = probe_rows(&t);
+    let pv = "AssertionError: Unexpected message from peer: Alert(fatal, protocol_version)";
+    let vn = "test-tls13-version-negotiation.py";
+    let ed = "test-tls13-eddsa.py";
+    let fx = "test-ecdsa-sig-flexibility.py";
+    let want = [
+        (vn, "0", "fallback from TLS 1.8 to 1.1", pv, "RFC 8996"),
+        (ed, "13", "ed448 only", HF, "RFC 8446 4.2.3"),
+        (fx, "9", "connect with sha1+ecdsa only", HF, "RFC 9155"),
+        (fx, "9", "connect with sha224+ecdsa only", HF, "RFC 9155"),
+    ];
+    for (script, profile, probe, refusal, cite) in want {
+        let Some(r) = rows.iter().find(|r| r[1] == script && r[3] == probe) else {
+            panic!("{script} \"{probe}\" has a probe row");
+        };
+        assert!(
+            r.len() == 6
+                && r[2] == profile
+                && r[4] == refusal
+                && r[5].starts_with("NOT APPLICABLE: ")
+                && r[5].contains(cite),
+            "{script} \"{probe}\" asserts {refusal} and cites {cite}: {r:?}"
+        );
+    }
+    for r in &rows {
+        if [vn, ed, fx].contains(&r[1]) {
+            assert!(
+                want.iter().any(|w| w.0 == r[1] && w.2 == r[3]),
+                "only the ruled probes of {} are excused: {r:?}",
+                r[1]
+            );
+        }
+    }
+}
