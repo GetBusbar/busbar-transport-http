@@ -21,10 +21,15 @@ std="TLS server posture as testssl.sh reports it (tests engine TLS via transport
 [ -z "$SERVED" ] || { verdict not-run "$std" "$plan" "testssl.sh $V" "$SERVED"; exit 1; }
 [ -x "$T/testssl.sh" ] || { verdict not-run "$std" "$plan" "testssl.sh $V" "the testssl instrument is not staged"; exit 1; }
 
-# testssl needs hexdump and a resolver; where the runner has none, the pinned BusyBox of the same bundle provides them.
+# testssl needs a resolver that can ask for CAA (DNS_CAArecord, type257): the drill busbar-release stages from the pinned
+# testssl image, run by that image's own glibc loader (BusyBox's nslookup has no type257: p77733 job 329544 reported LOW
+# DNS_CAArecord "--" on the subject and the nginx control alike). Where the runner has no hexdump, the pinned BusyBox of
+# the same bundle provides it.
+[ -x "$T/drill/drill" ] || { verdict not-run "$std" "$plan" "testssl.sh $V" "the testssl instrument stages no drill"; exit 1; }
 mkdir -p "$W/bin"
-for applet in hexdump nslookup; do
-  [ "$applet" = nslookup ] && { command -v dig || command -v host || command -v drill || command -v nslookup; } >/dev/null 2>&1 && continue
+printf '#!/usr/bin/env bash\nexec %q --library-path %q %q "$@"\n' "$T/drill/lib/ld-linux-x86-64.so.2" "$T/drill/lib" "$T/drill/drill" > "$W/bin/drill"
+chmod +x "$W/bin/drill"
+for applet in hexdump; do
   command -v "$applet" >/dev/null 2>&1 && continue
   printf '#!/usr/bin/env bash\nexec %q --library-path %q %q %q "$@"\n' "$NGINX_LOADER" "$TB/nginx/lib" "$TB/nginx/busybox" "$applet" > "$W/bin/$applet"
   chmod +x "$W/bin/$applet"
