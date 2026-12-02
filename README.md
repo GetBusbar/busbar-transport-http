@@ -56,17 +56,19 @@ does not apply, with its reason. A `probe` row names the exact answer the subjec
 close, or the answer that arrives where an absent message was expected). `tf_probe_na` (tlsfuzzer-deal.sh) excuses a
 failed probe only when every run of it ended with that answer. Any other outcome fails the run; it is never skipped.
 
-These features are absent by design. The listener answers the probe's GET (`ApplicationData(len=224)`) where upstream
-expects the message:
+These behaviours are by design. In the first three rows the listener answers the probe's GET
+(`ApplicationData(len=224)`) where upstream expects the message. The last two rows assert the decode_error and
+handshake_failure refusals:
 
 | probe | absent feature | why (RFC) |
 |---|---|---|
 | test-tls13-connection-abort "After NewSessionTicket"; test-tls13-session-resumption "session resumption - PSK_ONLY" | a TLS 1.3 ticket for a client that does not offer psk_dhe_ke | Resumption uses psk_dhe_ke only, the stricter choice: psk_ke has no forward secrecy. A server never selects a mode the client did not list (RFC 8446 4.2.9), and tickets are optional (4.6.1). With psk_dhe_ke the ticket is issued and resumption passes. |
 | test-tls13-keyupdate-from-server "post-handshake KeyUpdate msg from server" | a server-initiated KeyUpdate on GET /keyupdate | Either peer MAY send KeyUpdate (RFC 8446 4.6.3). No endpoint triggers one; client KeyUpdates are answered (test-tls13-keyupdate). |
 | test-renegotiation-disabled-client-cert (profiles 0, 9) "try secure renegotiation", "try insecure (legacy) renegotiation" | a HelloRequest after GET /secure/test | Renegotiation is disabled: there is none in TLS 1.3 (RFC 8446), it is forbidden under HTTP/2 (RFC 9113 9.2.1), and it is optional in TLS 1.2 (RFC 5746). |
+| test-tls13-large-number-of-extensions "empty ... 2 to 4119" and "random payload ... 2 to 1047"; test-tls13-shuffled-extentions "HRR reversed order of unassigned extensions" 52 to 4148 | acceptance of malformed bodies for ids it implements | The "unassigned" id ranges include extensions the listener parses: 11 ec_point_formats (RFC 8422 5.1.2), 23 extended_master_secret (RFC 7627 5.1; empty is valid, random is not), 27 compress_certificate (RFC 8879 3) and 58 ticket_request (RFC 9149 3). A body that breaks the grammar is malformed, so the row asserts Alert(fatal, decode_error) (RFC 8446 6.2). The ECH id ranges (64768, 65037), which a server without ECH MUST ignore (RFC 8446 4.2), are an engine fix and are never excused. |
+| test-tls13-crfg-curves (7 x448 probes); test-tls13-ecdhe-curves (12 x448/secp521r1 probes) | the x448 and secp521r1 groups | The provider (aws-lc-rs) implements neither group. The probe lists only that group, so the server MUST abort with handshake_failure (RFC 8446 4.1.1) before judging the key share. Each row asserts that line. The "empty key share" probes are the engine's and are never excused. |
 
-The table's other `probe` rows are suites, groups and signature schemes the listener does not offer: TLS 1.2 CBC, RSA key exchange and DHE (extended-master-secret and downgrade-protection), CCM, x448,
-secp521r1, FFDHE, brainpool, P-384/P-521 with a P-256 certificate, and TLS 1.1 and below. Each one asserts its
+The table's other `probe` rows are suites, groups and signature schemes the listener does not offer: TLS 1.2 CBC, RSA key exchange and DHE (extended-master-secret and downgrade-protection), CCM, x448,secp521r1, FFDHE, brainpool, P-384/P-521 with a P-256 certificate, and TLS 1.1 and below. Each one asserts its
 handshake_failure or protocol_version alert.
 
 ## License
