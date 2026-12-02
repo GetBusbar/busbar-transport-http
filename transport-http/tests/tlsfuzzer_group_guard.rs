@@ -8,6 +8,11 @@
 
 use std::path::PathBuf;
 
+/// The listener's key exchange groups: rustls aws-lc-rs `DEFAULT_KX_GROUPS` (engine fork MattJackson/rustls fe0faaf0,
+/// rustls/src/crypto/aws_lc_rs/mod.rs:254-262; X25519MLKEM768 first under `prefer-post-quantum`). Kept here AND in the
+/// table's `--groups` row on purpose: changing the supported set takes an edit in both places, never a table edit alone.
+const DEFAULT_KX_GROUPS: &[&str] = &["x25519mlkem768", "x25519", "secp256r1", "secp384r1"];
+
 fn table() -> String {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../testing/conformance")
@@ -40,9 +45,9 @@ fn no_group_row_is_excused_for_a_group_the_listener_supports() {
         .expect("--groups <list>")
         .split(',')
         .collect();
-    assert!(
-        supported.contains(&"x25519") && supported.contains(&"secp256r1"),
-        "{supported:?}"
+    assert_eq!(
+        supported, DEFAULT_KX_GROUPS,
+        "the table's --groups row is the provider's DEFAULT_KX_GROUPS; change both on purpose"
     );
     let mut checked = 0;
     for f in all
