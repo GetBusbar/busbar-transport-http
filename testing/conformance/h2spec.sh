@@ -8,10 +8,14 @@
 # findings against nginx, equal or the control fails); no allow-list applies to the subject, every case must pass (M3).
 # The row grades on the subject's cases only; the controls are ours, reported as control health (busbar-release !1078).
 # The subject also serves cleartext HTTP/2 prior knowledge: a second pristine run omits -t/-k. No HTTP/1 Upgrade claim.
+# Cases NOT APPLICABLE on a leg: testing/conformance/h2spec-applicability.tsv (PM ruling, 1 Dec: 3.5/2 on the dual-protocol
+# cleartext leg). A row applies only when the subject gives the refusal it names to the case's own bytes (refuses, below);
+# it then counts as not-run, never as passed, and is published in upstream/h2spec-not-applicable.tsv.
 set -uo pipefail
 . "$(dirname "$0")/boot.sh"
 H=/opt/busbar-conformance/h2spec/h2spec; V=v2.6.0; echo "$V" > "$CONFORMANCE_OUT/upstream/version"
 BASE=testing/conformance/baselines/h2spec-control-nginx.tsv
+NA=testing/conformance/h2spec-applicability.tsv
 std="HTTP/2 (RFC 7540) and HPACK (RFC 7541) as h2spec reports it"; plan="h2spec all test groups, default options; TLS controls, TLS and cleartext prior-knowledge subjects"
 [ -z "$SERVED" ] || { verdict not-run "$std" "$plan" "h2spec $V" "$SERVED"; exit 1; }
 [ -x "$H" ] || { verdict not-run "$std" "$plan" "h2spec $V" "the h2spec instrument is not staged"; exit 1; }
@@ -35,6 +39,26 @@ cases() {
     END { if (open || bad || n == 0) exit 1 }' "$1" 2>/dev/null
 }
 count() { grep -c "^$1"$'\t' <<< "$2"; }
+# refuses <port> <probe> <expect>: on a fresh connection the subject answers the probe bytes (printf %b) with a first line
+# beginning <expect>.
+refuses() {
+  local line=
+  { exec 3<>"/dev/tcp/127.0.0.1/$1"; } 2>/dev/null || return 1
+  printf '%b' "$2" >&3 && IFS= read -r -t 10 line <&3; exec 3<&- 3>&-
+  [[ "$line" == "$3"* ]]
+}
+# applicable <leg> <port> <cases>: <cases> less each case NOT APPLICABLE on <leg>, which is published with its reason.
+applicable() {
+  local c=$3 rest l pkg cls probe expect why
+  while IFS=$'\t' read -r l pkg cls probe expect why; do
+    [ "$l" = "$1" ] && [ -n "$why" ] || continue
+    rest=$(awk -F'\t' -v p="$pkg" -v k="$cls" '!($2 == p && $3 == k)' <<< "$c")
+    [ "$rest" != "$c" ] && refuses "$2" "$probe" "$expect" || continue
+    c=$rest
+    printf '%s\t%s\t%s\t%s\n' "$1" "$pkg" "$cls" "$why" >> "$CONFORMANCE_OUT/upstream/h2spec-not-applicable.tsv"
+  done < <(grep -v '^#' "$NA")
+  printf '%s\n' "$c"
+}
 
 L="$CONFORMANCE_OUT/legs"
 control=not-run; base_cases=$(grep -vc '^#' "$BASE")
@@ -62,6 +86,7 @@ fi
 # Keep each leg's upstream XML/log and counts separately; report.json sums only their parsed cases.
 sp=0; sf=0; ss=0; subject_red=0
 printf 'leg\texit\tpassed\tfailed\tskipped\tharness_error\n' > "$CONFORMANCE_OUT/upstream/h2spec-legs.tsv"
+printf 'leg\tpackage\tclassname\treason\n' > "$CONFORMANCE_OUT/upstream/h2spec-not-applicable.tsv"
 for leg in tls cleartext; do
   port=$PORT
   if [ "$leg" = cleartext ]; then
@@ -74,18 +99,19 @@ for leg in tls cleartext; do
   fi
   xml="$CONFORMANCE_OUT/upstream/h2spec-$leg.xml"; log="$CONFORMANCE_OUT/upstream/h2spec-$leg.log"
   spec "$xml" "$log" "$port" "$leg"; rc=$?
-  if c=$(cases "$xml"); then
+  if c=$(cases "$xml") && raw=$(count fail "$c" || :) && c=$(applicable "$leg" "$port" "$c"); then
     lp=$(count pass "$c"); lf=$(count fail "$c"); ls=$(count skip "$c")
     sp=$((sp + lp)); sf=$((sf + lf)); ss=$((ss + ls))
     printf '%s\t%s\t%s\t%s\t%s\t-\n' "$leg" "$rc" "$lp" "$lf" "$ls" >> "$CONFORMANCE_OUT/upstream/h2spec-legs.tsv"
-    [ "$rc" -eq 0 ] && [ "$lf" = 0 ] && [ "$ls" = 0 ] && [ "$lp" -gt 0 ] || subject_red=1
+    # h2spec exits non-zero for any failed case; when every failed case was NOT APPLICABLE the leg grades on its cases.
+    { [ "$rc" -eq 0 ] || [ "$raw" -gt "$lf" ]; } && [ "$lf" = 0 ] && [ "$ls" = 0 ] && [ "$lp" -gt 0 ] || subject_red=1
   else
     printf '%s\t%s\t0\t0\t0\tno readable upstream JUnit\n' "$leg" "$rc" >> "$CONFORMANCE_OUT/upstream/h2spec-legs.tsv"
     subject_red=1
   fi
 done
 report h2spec "$V" "$sp" "$sf" "$ss" "$control" "$negative" "$BASE" "$base_cases"
-why="TLS and cleartext prior-knowledge results: upstream/h2spec-legs.tsv; control health (ours, not the verdict): control $control (exact baseline of $base_cases nginx deviations), negative control $negative"
+why="TLS and cleartext prior-knowledge results: upstream/h2spec-legs.tsv (not applicable, counted as not-run: upstream/h2spec-not-applicable.tsv); control health (ours, not the verdict): control $control (exact baseline of $base_cases nginx deviations), negative control $negative"
 if [ "$subject_red" = 0 ] && [ "$sp" -gt 0 ]; then
   verdict pass "$std" "$plan" "h2spec $V" "$why"
 else
