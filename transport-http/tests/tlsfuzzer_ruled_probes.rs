@@ -1,0 +1,89 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! PM rulings (1 Dec, p75413 triage). Three probe families are NOT APPLICABLE by their exact refusal:
+//! - test-fallback-scsv's non-FALLBACK probes (sanity, TLS 1.1, version negotiation, record/hello pairs) offer only TLS
+//!   1.2 CBC or RSA key exchange suites (or TLS 1.1), and the listener is AEAD-only (RFC 9325 4.2): handshake_failure
+//!   (RFC 5246 7.4.1.3). The FALLBACK probes are the engine's (RFC 7507) and are never excused.
+//! - test-tls13-0rtt-garbage's TLS 1.2 downgrade probe offers the same suites: handshake_failure. The other 0-RTT
+//!   probes are the engine's and are never excused.
+//! - test-large-hello's "multiple extensions N" sends empty extensions 52..52+N, including a malformed empty 58
+//!   ticket_request (RFC 9149 3): decode_error (RFC 8446 6.2). Only probes that answer exactly that are excused.
+
+use std::path::PathBuf;
+
+const HF: &str = "AssertionError: Unexpected message from peer: Alert(fatal, handshake_failure)";
+const DE: &str = "AssertionError: Unexpected message from peer: Alert(fatal, decode_error)";
+
+fn table() -> String {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../testing/conformance")
+        .join("tlsfuzzer-applicability.tsv");
+    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+fn probe_rows(t: &str) -> Vec<Vec<&str>> {
+    t.lines()
+        .filter(|l| l.starts_with("probe\t"))
+        .map(|l| l.split('\t').collect())
+        .collect()
+}
+
+#[test]
+fn the_ruled_aead_only_and_decode_error_probes_are_not_applicable_by_their_exact_refusal() {
+    let t = table();
+    let rows = probe_rows(&t);
+    let fb = "test-fallback-scsv.py";
+    let zr = "test-tls13-0rtt-garbage.py";
+    let lh = "test-large-hello.py";
+    for (script, probe, refusal, cite) in [
+        (fb, "sanity", HF, "RFC 9325 4.2"),
+        (fb, "sanity - TLSv1.1", HF, "RFC 9325 4.2"),
+        (
+            fb,
+            "sanity - SSL3.4 version negotiation",
+            HF,
+            "RFC 9325 4.2",
+        ),
+        (fb, "record SSL3.4 hello SSL3.4", HF, "RFC 9325 4.2"),
+        (fb, "record TLSv1.1 hello TLSv1.1", HF, "RFC 9325 4.2"),
+        (fb, "record TLSv1.2 hello TLSv1.2", HF, "RFC 9325 4.2"),
+        (
+            zr,
+            "handshake with invalid 0-RTT and unknown version (downgrade to TLS 1.2)",
+            HF,
+            "RFC 9325 4.2",
+        ),
+        (lh, "multiple extensions *", DE, "RFC 9149 3"),
+    ] {
+        let hit = rows.iter().find(|r| r[1] == script && r[3] == probe);
+        let Some(r) = hit else {
+            panic!("{script} \"{probe}\" has a probe row");
+        };
+        assert!(
+            r.len() == 6
+                && r[2] == "0"
+                && r[4] == refusal
+                && r[5].starts_with("NOT APPLICABLE: ")
+                && r[5].contains(cite),
+            "{script} \"{probe}\" asserts {refusal} and cites {cite}: {r:?}"
+        );
+    }
+    // The engine's probes in the same scripts are never excused.
+    for r in &rows {
+        assert!(
+            !(r[1] == fb && r[3].contains("FALLBACK")),
+            "a FALLBACK probe is the engine's (RFC 7507), never excused: {r:?}"
+        );
+        assert!(
+            !(r[1] == zr
+                && r[3]
+                    != "handshake with invalid 0-RTT and unknown version (downgrade to TLS 1.2)"),
+            "only the 0-RTT downgrade probe is excused: {r:?}"
+        );
+        assert!(
+            !(r[1] == lh && r[3] != "multiple extensions *"),
+            "only the multiple-extensions family of large-hello is excused: {r:?}"
+        );
+    }
+}
