@@ -71,6 +71,8 @@ handshake_failure refusals:
 The table's other `probe` rows are suites, groups and signature schemes the listener does not offer: TLS 1.2 CBC, RSA key exchange and DHE (extended-master-secret and downgrade-protection), CCM, x448,secp521r1, FFDHE, brainpool, P-384/P-521 with a P-256 certificate, and TLS 1.1 and below. Each one asserts its
 handshake_failure or protocol_version alert.
 
+A group row is never excused for a group the listener supports: tests/tlsfuzzer_group_guard.rs checks every group row against the supported list the table hands the suites (the `--groups` row, aws-lc-rs DEFAULT_KX_GROUPS: x25519mlkem768, x25519, secp256r1, secp384r1).
+
 ## License
 
 Apache-2.0. See [LICENSE](LICENSE).
