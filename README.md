@@ -49,6 +49,26 @@ CI builds the release image with the `dropped-in` feature of `busbar-transport-h
 
 The plugin's plain unit tests cover the settings, the target encoder and the head records; `testing/conformance/cases.toml` (the transport and migrate cases) is run in CI by `busbar-plugin-conformance` against the built image.
 
+### Conformance profile: TLSfuzzer probes NOT APPLICABLE by design
+
+Third-party suites run unmodified. `testing/conformance/tlsfuzzer-applicability.tsv` lists every script and probe that
+does not apply, with its reason. A `probe` row names the exact answer the subject must give, verbatim (the alert, the
+close, or the answer that arrives where an absent message was expected). `tf_probe_na` (tlsfuzzer-deal.sh) excuses a
+failed probe only when every run of it ended with that answer. Any other outcome fails the run; it is never skipped.
+
+These features are absent by design. The listener answers the probe's GET (`ApplicationData(len=224)`) where upstream
+expects the message:
+
+| probe | absent feature | why (RFC) |
+|---|---|---|
+| test-tls13-connection-abort "After NewSessionTicket"; test-tls13-session-resumption "session resumption - PSK_ONLY" | a TLS 1.3 ticket for a client that does not offer psk_dhe_ke | Resumption uses psk_dhe_ke only, the stricter choice: psk_ke has no forward secrecy. A server never selects a mode the client did not list (RFC 8446 4.2.9), and tickets are optional (4.6.1). With psk_dhe_ke the ticket is issued and resumption passes. |
+| test-tls13-keyupdate-from-server "post-handshake KeyUpdate msg from server" | a server-initiated KeyUpdate on GET /keyupdate | Either peer MAY send KeyUpdate (RFC 8446 4.6.3). No endpoint triggers one; client KeyUpdates are answered (test-tls13-keyupdate). |
+| test-renegotiation-disabled-client-cert (profiles 0, 9) "try secure renegotiation", "try insecure (legacy) renegotiation" | a HelloRequest after GET /secure/test | Renegotiation is disabled: there is none in TLS 1.3 (RFC 8446), it is forbidden under HTTP/2 (RFC 9113 9.2.1), and it is optional in TLS 1.2 (RFC 5746). |
+
+The table's other `probe` rows are suites, groups and signature schemes the listener does not offer: TLS 1.2 CBC, RSA key exchange and DHE (extended-master-secret and downgrade-protection), CCM, x448,
+secp521r1, FFDHE, brainpool, P-384/P-521 with a P-256 certificate, and TLS 1.1 and below. Each one asserts its
+handshake_failure or protocol_version alert.
+
 ## License
 
 Apache-2.0. See [LICENSE](LICENSE).
