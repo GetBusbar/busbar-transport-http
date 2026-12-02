@@ -367,3 +367,37 @@ fn a_closing_check_is_explained_only_by_exactly_the_excused_runs() {
         .1
     );
 }
+
+/// A `check` row (owner ruling, 2 Dec, C4): a script's closing check (one that adds to its FAIL count but is no entry
+/// of its FAILED list, like test-aes-gcm-nonces' "aes-256-gcm Nonce monotonicity...") is NOT APPLICABLE only when the
+/// log holds the row's header line followed at once by its exact result line; any other result stays a failure, and a
+/// check no row names is never judged.
+#[test]
+fn a_closing_check_is_not_applicable_only_when_a_check_row_names_it_and_its_result_line_follows() {
+    let s = "test-x.py";
+    let table = format!(
+        "check\t{s}\t0\taes-256-gcm Nonce monotonicity...\tNot enough nonces collected, FAIL\tNOT APPLICABLE: emptied upstream\n\
+         check\t{s}\t7\taes-128-gcm Nonce monotonicity...\tNot enough nonces collected, FAIL\tNOT APPLICABLE: another profile\n"
+    );
+    let mut log = String::new();
+    log += "sanity ...\nOK\n\n";
+    log += "aes-128-gcm Nonce monotonicity...\nNot enough nonces collected, FAIL\n";
+    log += "aes-256-gcm Nonce monotonicity...\nNot enough nonces collected, FAIL\n";
+    log += &summary(&[]);
+    assert_eq!(
+        judge(&table, s, &log),
+        vec![(
+            "na".to_owned(),
+            "aes-256-gcm Nonce monotonicity...".to_owned()
+        )]
+    );
+    let other = log.replace(
+        "aes-256-gcm Nonce monotonicity...\nNot enough nonces collected, FAIL",
+        "aes-256-gcm Nonce monotonicity...\nnonce not monotonically increasing, FAIL",
+    );
+    assert_eq!(
+        judge(&table, s, &other),
+        Vec::<(String, String)>::new(),
+        "another result of the check is a failure"
+    );
+}
