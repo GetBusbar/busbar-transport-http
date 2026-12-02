@@ -7,8 +7,9 @@
 //!   subject's run adds the valueless -d (`arg` value `+`).
 //! - test-tls13-version-negotiation.py falls back to TLS 1.2 with RSA or (EC)DHE CBC unless given -C: profile 0 names
 //!   the listener's ECDHE-RSA AES-128-GCM, and its -d entry is NOT APPLICABLE like its siblings'.
-//! - test-extended-master-secret-extension.py and test-downgrade-protection.py hard-wire CBC/RSA/DHE TLS 1.2 suites
-//!   with no -C; test-unsupported-curve-fallback.py expects a DHE_RSA fallback (no FFDHE): NOT APPLICABLE.
+//! - test-unsupported-curve-fallback.py expects a DHE_RSA fallback (no FFDHE): NOT APPLICABLE. (test-extended-master-secret-
+//!   extension.py and test-downgrade-protection.py hard-wire CBC/RSA/DHE TLS 1.2 suites in most probes: their probes are
+//!   NOT APPLICABLE one by one, tlsfuzzer_probe_na.rs.)
 //! - test-chacha20.py's no-argument entry sends ECDHE suites with no supported_groups (rustls refuses, RFC 8422 5.1.1
 //!   leaves the curve to the server); its --extra-exts entry runs.
 
@@ -83,17 +84,12 @@ fn large_hello_and_version_negotiation_run_with_the_listeners_suites() {
 
 #[test]
 fn scripts_hard_wired_to_suites_the_listener_does_not_offer_are_not_applicable() {
-    for script in [
-        "test-extended-master-secret-extension.py",
-        "test-downgrade-protection.py",
-        "test-unsupported-curve-fallback.py",
-    ] {
-        let named = rows("script", script);
-        assert!(
-            named.len() == 1 && named[0][4].starts_with("NOT APPLICABLE"),
-            "{script} is NOT APPLICABLE with its reason: {named:?}"
-        );
-    }
+    let script = "test-unsupported-curve-fallback.py";
+    let named = rows("script", script);
+    assert!(
+        named.len() == 1 && named[0][4].starts_with("NOT APPLICABLE"),
+        "{script} is NOT APPLICABLE with its reason: {named:?}"
+    );
     let chacha = rows("entry", "test-chacha20.py");
     assert!(
         chacha.len() == 1
