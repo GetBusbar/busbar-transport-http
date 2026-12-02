@@ -57,8 +57,8 @@ close, or the answer that arrives where an absent message was expected). `tf_pro
 failed probe only when every run of it ended with that answer. Any other outcome fails the run; it is never skipped.
 
 These behaviours are by design. In the first three rows the listener answers the probe's GET
-(`ApplicationData(len=224)`) where upstream expects the message. The last two rows assert the decode_error and
-handshake_failure refusals:
+(`ApplicationData(len=302)`: its answer carries HSTS and nosniff since engine !3521) where upstream expects
+the message. The last two rows assert the decode_error and handshake_failure refusals:
 
 | probe | absent feature | why (RFC) |
 |---|---|---|
