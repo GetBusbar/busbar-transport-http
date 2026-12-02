@@ -90,7 +90,8 @@ tf_deal() {
 # handshake_failure)") and the reason. A failed probe is NOT APPLICABLE only when a row names it AND every run of it in
 # the log ends with exactly that refusal; anything else (no row, another answer, a ServerHello, a timeout) stays a failure.
 # The log is upstream's, read only. stdout, one line per entry of the script's own FAILED list (in order, repeats kept):
-# "na\t<probe>\t<reason>" or "fail\t<probe>\t-".
+# "na\t<probe>\t<reason>" or "fail\t<probe>\t-"; then "na\t<header>\t<reason>" for each `check` row whose closing check
+# ended with exactly its result line (see below).
 tf_probe_na() {
   local table=$1 p=$2 name=$3 log=$4 probe rows pat refusal w why end
   # Plain bash 3.2 as well (macOS runners run these tests): no arrays, no mapfile, no bash patterns.
@@ -104,6 +105,16 @@ tf_probe_na() {
     done <<< "$rows"
     if [ "$why" = - ]; then printf 'fail\t%s\t-\n' "$probe"; else printf 'na\t%s\t%s\n' "$probe" "$why"; fi
   done < <(awk '/^FAILED:$/ { f = 1; next } f && /^\t'\''.*'\''$/ { print substr($0, 3, length($0) - 3); next } { f = 0 }' "$log")
+  # `check` rows (owner ruling, 2 Dec, C4): a closing check adds to FAIL but is no FAILED entry. It is NOT APPLICABLE
+  # only when its header line is in the log exactly once and the line right after it is exactly the row's result.
+  awk -F'\t' -v p="$p" -v s="$name" 'NF == 6 && $1 == "check" && $2 == s && ($3 == "*" || $3 == p) { print $4 "\t" $5 "\t" $6 }' "$table" \
+    | while IFS=$'\t' read -r pat refusal w; do
+        [ -n "$pat" ] || continue
+        if TF_H="$pat" TF_R="$refusal" awk 'BEGIN { h = ENVIRON["TF_H"]; r = ENVIRON["TF_R"] }
+          prev == h { n++; if ($0 == r) ok++ } { prev = $0 } END { exit !(n == 1 && ok == 1) }' "$log"; then
+          printf 'na\t%s\t%s\n' "$pat" "$w"
+        fi
+      done
 }
 
 # tf_glob <name> <pattern>: whether <name> is <pattern>, where only * is a wildcard (any run of characters); every
