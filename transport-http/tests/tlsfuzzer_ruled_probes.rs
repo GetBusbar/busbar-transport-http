@@ -203,3 +203,27 @@ fn keyupdate_runs_with_coalescing_because_one_answer_covers_every_pending_reques
         "no keyupdate probe is excused"
     );
 }
+
+/// Owner ruling via the architect (2 Dec, p77417 shard 1): test-tls13-obsolete-curves.py "x448 in supported_groups and
+/// key_share" offers only X448, which the provider (aws-lc-rs) does not implement, and the listener serves FIPS curves
+/// only (secp521r1 is served; X448 is not approved for key agreement, SP 800-56A rev3): no group in common,
+/// handshake_failure (RFC 8446 4.2.7, 4.1.1). Only that probe of the script.
+#[test]
+fn the_x448_key_exchange_probe_is_not_applicable_by_handshake_failure() {
+    let t = table();
+    let rows = probe_rows(&t);
+    let oc = "test-tls13-obsolete-curves.py";
+    let mine: Vec<_> = rows.iter().filter(|r| r[1] == oc).collect();
+    assert_eq!(mine.len(), 1, "one probe row for {oc}: {mine:?}");
+    let r = mine[0];
+    assert!(
+        r.len() == 6
+            && r[2] == "0"
+            && r[3] == "x448 in supported_groups and key_share"
+            && r[4] == HF
+            && r[5].starts_with("NOT APPLICABLE: ")
+            && r[5].contains("aws-lc-rs")
+            && r[5].contains("SP 800-56A"),
+        "{r:?}"
+    );
+}
