@@ -189,8 +189,9 @@ fn every_tlsfuzzer_exclusion_has_its_reason() {
     let mut profiles = Vec::new();
     for row in code(&table).into_iter().filter(|l| !l.trim().is_empty()) {
         let f: Vec<&str> = row.split('\t').collect();
-        assert_eq!(f.len(), 5, "five columns: {row}");
-        let reason = f[4].trim();
+        let columns = if f[0] == "probe" { 6 } else { 5 };
+        assert_eq!(f.len(), columns, "{columns} columns: {row}");
+        let reason = f[columns - 1].trim();
         match f[0] {
             "profile" => {
                 profiles.push(f[1].parse::<usize>().expect("profile index"));
@@ -240,6 +241,20 @@ fn every_tlsfuzzer_exclusion_has_its_reason() {
                 assert!(
                     !reason.starts_with("NOT APPLICABLE") && reason.len() > 20,
                     "why this argument describes the subject: {row}"
+                );
+            }
+            "probe" => {
+                assert!(
+                    f[2] == "*" || f[2].parse::<usize>().is_ok(),
+                    "a probe row names a profile or *: {row}"
+                );
+                assert!(
+                    !f[3].trim().is_empty() && !f[4].trim().is_empty(),
+                    "a probe row names its probe and the refusal the subject gives it: {row}"
+                );
+                assert!(
+                    reason.starts_with("NOT APPLICABLE") && reason.len() > 40,
+                    "a reason: {row}"
                 );
             }
             other => panic!("unknown row kind {other}: {row}"),
