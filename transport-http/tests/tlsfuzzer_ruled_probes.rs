@@ -127,3 +127,25 @@ fn tls11_ed448_and_sha1_sha224_ecdsa_probes_are_not_applicable_by_their_exact_re
         }
     }
 }
+
+/// PM ruling B4 (x86 job 314494): test-aes-gcm-nonces.py "aes-256-gcm cipher" sends no cipher suites under any -C, an
+/// upstream defect (test_aes_gcm_nonces.py:115 checks aes256CcmSuites, not aes256GcmSuites); an empty cipher_suites
+/// vector is malformed (RFC 5246 7.4.1.2), so the row asserts decode_error and names the defect. Only that probe.
+#[test]
+fn the_emptied_aes_256_gcm_probe_is_not_applicable_by_decode_error_and_names_the_upstream_defect() {
+    let t = table();
+    let rows = probe_rows(&t);
+    let s = "test-aes-gcm-nonces.py";
+    let mine: Vec<&Vec<&str>> = rows.iter().filter(|r| r[1] == s).collect();
+    assert!(
+        mine.len() == 1
+            && mine[0].len() == 6
+            && mine[0][2] == "0"
+            && mine[0][3] == "aes-256-gcm cipher"
+            && mine[0][4] == DE
+            && mine[0][5].starts_with("NOT APPLICABLE: ")
+            && mine[0][5].contains("test_aes_gcm_nonces.py:115")
+            && mine[0][5].contains("RFC 5246 7.4.1.2"),
+        "{s} excuses only its emptied aes-256-gcm probe, by decode_error, naming the defect: {mine:?}"
+    );
+}
