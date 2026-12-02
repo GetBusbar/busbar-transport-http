@@ -1,0 +1,60 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 Busbar Inc and contributors
+
+//! The loopback ports boot.sh hands its subjects and peers (testing/conformance/ports.sh `free_port`): a port once
+//! handed out is never handed out again in the same run, even before anything listens on it. boot_subject takes the
+//! listener port and the admin port back to back, before the core binds either; when both draws were the same number
+//! the core refused to start (BUSBAR-9007 "native listener binds share the same socket address", transport-http
+//! pipeline 76349 job 318635: the profile 9 ec subject did not serve, so test-conversation and test-tls13-ecdsa-support
+//! ended with no summary). Run under bash with a stand-in `shuf` that repeats its first draw.
+
+use std::path::PathBuf;
+use std::process::Command;
+
+fn conformance(file: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../testing/conformance")
+        .join(file)
+}
+
+#[test]
+fn a_port_drawn_twice_is_handed_out_once() {
+    let dir = std::env::temp_dir().join(format!("busbar-ports-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).expect("scratch");
+    // Draws 29997, 29997, 29998, then 29999 for ever: the second port must skip the repeated draw.
+    let shuf = bin.join("shuf");
+    std::fs::write(
+        &shuf,
+        "#!/bin/sh\nn=$(cat \"$W/draws\" 2>/dev/null || echo 0); echo $((n + 1)) > \"$W/draws\"\n\
+         case $n in 0|1) echo 29997 ;; 2) echo 29998 ;; *) echo 29999 ;; esac\n",
+    )
+    .expect("shuf");
+    let mut perm = std::fs::metadata(&shuf).expect("shuf").permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut perm, 0o755);
+    std::fs::set_permissions(&shuf, perm).expect("shuf mode");
+    let out = Command::new("bash")
+        .arg("-c")
+        .arg(r#". "$0" && a=$(free_port) && b=$(free_port) && echo "$a $b""#)
+        .arg(conformance("ports.sh"))
+        .env("W", &dir)
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .output()
+        .expect("bash runs");
+    let got = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(got, "29997 29998", "the second port repeats the first");
+    std::fs::remove_dir_all(&dir).expect("scratch removed");
+}
