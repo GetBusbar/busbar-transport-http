@@ -150,6 +150,35 @@ fn the_emptied_aes_256_gcm_probe_is_not_applicable_by_decode_error_and_names_the
     );
 }
 
+/// Owner ruling (2 Dec, C4): the same upstream defect leaves the closing "aes-256-gcm Nonce monotonicity..." check
+/// with no nonces to compare ("Not enough nonces collected, FAIL"), so it is NOT APPLICABLE by exactly that result,
+/// tied to the same defect and its upstream issue text, to be re-checked when the tlsfuzzer pin carries the fix. The
+/// aes-128-gcm monotonicity check keeps grading.
+#[test]
+fn the_emptied_aes_256_gcm_nonce_monotonicity_check_is_not_applicable_by_the_same_upstream_defect()
+{
+    let t = table();
+    let s = "test-aes-gcm-nonces.py";
+    let checks: Vec<Vec<&str>> = t
+        .lines()
+        .filter(|l| l.starts_with("check\t"))
+        .map(|l| l.split('\t').collect())
+        .filter(|f: &Vec<&str>| f.get(1) == Some(&s))
+        .collect();
+    assert!(
+        checks.len() == 1
+            && checks[0].len() == 6
+            && checks[0][2] == "0"
+            && checks[0][3] == "aes-256-gcm Nonce monotonicity..."
+            && checks[0][4] == "Not enough nonces collected, FAIL"
+            && checks[0][5].starts_with("NOT APPLICABLE: ")
+            && checks[0][5].contains("test_aes_gcm_nonces.py:115")
+            && checks[0][5].contains("tlsfuzzer-aes-gcm-nonces.md")
+            && checks[0][5].contains("re-check"),
+        "{s} excuses only its aes-256-gcm monotonicity check, by its exact result, naming the defect: {checks:?}"
+    );
+}
+
 /// PM ruling c5a: rustls answers any number of pending KeyUpdate(update_requested) with ONE KeyUpdate before its next
 /// application data record, which is all RFC 8446 4.6.3 requires; test-tls13-keyupdate.py expects one answer per
 /// request unless told `--coalescing` (its own option). The row describes the subject; no probe is excused.
