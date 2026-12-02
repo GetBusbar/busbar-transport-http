@@ -34,7 +34,12 @@ fn no_group_row_is_excused_for_a_group_the_listener_supports() {
     let all = rows(&t);
     let groups_row = all
         .iter()
-        .find(|f| f.len() == 5 && f[0] == "arg" && f[1] == "test-tls13-no-unknown-groups.py")
+        .find(|f| {
+            f.len() == 5
+                && f[0] == "arg"
+                && f[1] == "test-tls13-no-unknown-groups.py"
+                && f[3].starts_with("--groups ")
+        })
         .expect("the listener's supported groups row");
     assert!(
         groups_row[4].contains("DEFAULT_KX_GROUPS"),
