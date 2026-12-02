@@ -235,7 +235,7 @@ fn every_tlsfuzzer_exclusion_has_its_reason() {
                 );
                 let flag = f[3].split(' ').next().unwrap_or_default();
                 assert!(
-                    ["-C", "-s", "-T", "-E", "-d", "--cookie", "--groups", "--kems"].contains(&flag) || (f[1] == "test-tls13-certificate-verify.py" && f[3] == "-n 0"),
+                    ["-C", "-s", "-T", "-E", "-d", "--cookie", "--groups", "--kems", "--tls1.2-cipher"].contains(&flag) || (f[1] == "test-tls13-certificate-verify.py" && f[3] == "-n 0"),
                     "an argument row only describes the subject, it never selects or expects probes: {row}"
                 );
                 assert!(
