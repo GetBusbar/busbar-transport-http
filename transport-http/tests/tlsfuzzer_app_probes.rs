@@ -3,7 +3,9 @@
 
 //! TLSfuzzer probes that need a server behaviour the listener rightly lacks, or that ran with upstream's suites
 //! instead of the listener's (pipeline 74304, shards 1/3/4). Each is a per-probe NOT APPLICABLE row judged by the
-//! refusal the subject gave every run (the subject's HTTP answer to the probe's GET, `ApplicationData(len=224)`):
+//! refusal the subject gave every run (the subject's HTTP answer to the probe's GET, `ApplicationData(len=302)` since engine
+//! !3521 stamps Strict-Transport-Security and X-Content-Type-Options on every TLS answer, 78 bytes over the
+//! 224 of pipeline 74304; pipeline 77417, engine-green 5088c7ac):
 //! - test-tls13-connection-abort.py "After NewSessionTicket" and test-tls13-session-resumption.py
 //!   "session resumption - PSK_ONLY": the listener issues a TLS 1.3 ticket only to a client that offers psk_dhe_ke
 //!   (rustls server/tls13.rs "Client unwilling to resume, PSK_DHE_KE not offered", send_tickets = 0; RFC 8446 4.2.9:
@@ -19,8 +21,6 @@
 //!   listener's ECDHE AES-GCM suite through its own --tls1.2-cipher option, so they run.
 
 use std::path::PathBuf;
-
-const ANSWERED: &str = "AssertionError: Unexpected message from peer: ApplicationData(len=224)";
 
 fn table() -> String {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -40,6 +40,7 @@ fn rows<'a>(table: &'a str, kind: &str, script: &str) -> Vec<Vec<&'a str>> {
 
 #[test]
 fn probes_needing_a_server_behaviour_the_listener_lacks_are_not_applicable_by_its_answer() {
+    let answered = "AssertionError: Unexpected message from peer: ApplicationData(len=302)";
     let t = table();
     for (script, profile, probe) in [
         (
@@ -83,7 +84,7 @@ fn probes_needing_a_server_behaviour_the_listener_lacks_are_not_applicable_by_it
             named.iter().any(|f| f.len() == 6
                 && f[2] == profile
                 && f[3] == probe
-                && f[4] == ANSWERED
+                && f[4] == answered
                 && f[5].starts_with("NOT APPLICABLE: ")
                 && f[5].len() > 60),
             "{script} p{profile} has a probe row for {probe:?} judged by the subject's answer: {named:?}"
