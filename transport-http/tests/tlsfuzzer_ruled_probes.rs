@@ -149,3 +149,28 @@ fn the_emptied_aes_256_gcm_probe_is_not_applicable_by_decode_error_and_names_the
         "{s} excuses only its emptied aes-256-gcm probe, by decode_error, naming the defect: {mine:?}"
     );
 }
+
+/// PM ruling c5a: rustls answers any number of pending KeyUpdate(update_requested) with ONE KeyUpdate before its next
+/// application data record, which is all RFC 8446 4.6.3 requires; test-tls13-keyupdate.py expects one answer per
+/// request unless told `--coalescing` (its own option). The row describes the subject; no probe is excused.
+#[test]
+fn keyupdate_runs_with_coalescing_because_one_answer_covers_every_pending_request() {
+    let t = table();
+    let row: Vec<Vec<&str>> = t
+        .lines()
+        .filter(|l| l.starts_with("arg\ttest-tls13-keyupdate.py\t"))
+        .map(|l| l.split('\t').collect())
+        .collect();
+    assert!(
+        row.iter().any(|f| f.len() == 5
+            && f[2] == "*"
+            && f[3] == "--coalescing +"
+            && f[4].contains("RFC 8446 4.6.3")),
+        "test-tls13-keyupdate.py runs with --coalescing (RFC 8446 4.6.3): {row:?}"
+    );
+    assert!(
+        !t.lines()
+            .any(|l| l.starts_with("probe\ttest-tls13-keyupdate.py\t")),
+        "no keyupdate probe is excused"
+    );
+}
