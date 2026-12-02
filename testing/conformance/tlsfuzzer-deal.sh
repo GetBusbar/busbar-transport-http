@@ -46,16 +46,16 @@ tf_reason() {
 
 # tf_args <map> <overrides JSON [{flag, value}]> <arguments JSON>: the arguments a script runs with, as JSON: upstream's,
 # minus -e/-x/-X/--exc (every probe runs) and -h/-p (the subject's), with each test credential mapped to its lab file and
-# each `arg` override of the table applied (a value of - drops a valueless flag). A credential the map lacks is refused
-# (exit 5, named on stderr): upstream's file is never passed through.
+# each `arg` override of the table applied (a value of - drops a valueless flag; + adds one, once). A credential the
+# map lacks is refused (exit 5, named on stderr): upstream's file is never passed through.
 tf_args() {
   jq -c --argjson m "$1" --argjson o "$2" 'reduce .[] as $a ({out: [], skip: false, prev: null};
       if .skip then .skip = false
       elif ($a | IN("-e", "-x", "-X", "--exc", "-h", "-p")) then .skip = true
-      elif ($o | map(.flag) | index($a)) != null then (if ($o[] | select(.flag == $a) | .value) != "-" then .skip = true else . end)
+      elif ($o | map(.flag) | index($a)) != null then (if ($o[] | select(.flag == $a) | .value) | IN("-", "+") then . else .skip = true end)
       elif (.prev | IN("-k", "-c")) then (if $m[$a] != null then .out += [$m[$a]] else error("unmapped upstream credential \($a) after \(.prev)") end)
       elif (.prev | IN("--srv-key", "--srv-cert")) then (if $m["srv:" + $a] != null then .out += [$m["srv:" + $a]] else error("unmapped upstream credential \($a) after \(.prev)") end)
-      else .out += [$a] end | .prev = $a) | .out + [$o[] | select(.value != "-") | .flag, .value]' <<< "$3"
+      else .out += [$a] end | .prev = $a) | .out + [$o[] | select(.value != "-") | if .value == "+" then .flag else .flag, .value end]' <<< "$3"
 }
 
 # tf_deal <i> <N>: deals TLSfuzzer test entries to shard i of N (tlsfuzzer.sh i/N; 1/1 is the whole list).
