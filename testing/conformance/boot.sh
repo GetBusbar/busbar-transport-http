@@ -27,7 +27,9 @@ lab_cert() {
 }
 lab_cert "$W" "ec -pkeyopt ec_paramgen_curve:P-256" || exit 1
 
-free_port() { local p; while :; do p=$(shuf -i 20000-29999 -n 1); (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null || { echo "$p"; return; }; done; }
+# free_port: a fresh loopback port, never one this run already handed out.
+# shellcheck source=testing/conformance/ports.sh
+. "$(dirname "$0")/ports.sh"
 # wait_port <port> <pid>: true once the port accepts, false if the process died or 90 s passed.
 wait_port() { local _; for _ in $(seq 1 90); do (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null && return 0; kill -0 "$2" 2>/dev/null || return 1; sleep 1; done; return 1; }
 
