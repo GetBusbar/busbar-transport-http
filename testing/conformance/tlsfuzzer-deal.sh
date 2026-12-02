@@ -1,5 +1,6 @@
 # Sourced by tlsfuzzer.sh (and its tests, transport-http/tests/tlsfuzzer_deal.rs and tlsfuzzer_lab.rs): the launcher's
-# selection functions, tf_map, tf_reason, tf_args and tf_deal. Shell and jq only.
+# selection functions, tf_map, tf_reason, tf_args and tf_deal, and its grading: tf_tally, tf_probe_na, tf_checks_explained.
+# Shell and jq only.
 #
 # tf_map <lab dir>: the JSON map from the test credentials upstream's entries name (tlslite-ng's tests/*.pem; `srv:` for
 # --srv-key/--srv-cert) to the lab files minted per run in <lab dir> (never under CONFORMANCE_OUT, never committed).
@@ -80,4 +81,75 @@ tf_deal() {
     [ $(( (seq - 1) % n + 1 )) -eq "$i" ] || continue
     printf '%s\t%03d\t%s\t%s\n' "$place" "$seq" "$rest" "$why"
   done
+}
+
+# tf_probe_na <table> <profile> <script> <log>: the failed probes of one script's run, each judged against the table's
+# per-probe NOT APPLICABLE rows (PM ruling, 1 Dec; the safeguard of the h2spec row). A `probe` row names the probe (its
+# name as the script prints it, or a family of names with *), the refusal the subject must give it (the last line the
+# script logs for that probe, verbatim, e.g. "AssertionError: Unexpected message from peer: Alert(fatal,
+# handshake_failure)") and the reason. A failed probe is NOT APPLICABLE only when a row names it AND every run of it in
+# the log ends with exactly that refusal; anything else (no row, another answer, a ServerHello, a timeout) stays a failure.
+# The log is upstream's, read only. stdout, one line per entry of the script's own FAILED list (in order, repeats kept):
+# "na\t<probe>\t<reason>" or "fail\t<probe>\t-".
+tf_probe_na() {
+  local table=$1 p=$2 name=$3 log=$4 probe rows pat refusal w why end
+  # Plain bash 3.2 as well (macOS runners run these tests): no arrays, no mapfile, no bash patterns.
+  rows=$(awk -F'\t' -v p="$p" -v s="$name" 'NF == 6 && $1 == "probe" && $2 == s && ($3 == "*" || $3 == p) { print $4 "\t" $5 "\t" $6 }' "$table")
+  while IFS= read -r probe; do
+    why=-; end=
+    while IFS=$'\t' read -r pat refusal w; do
+      [ -n "$pat" ] && tf_glob "$probe" "$pat" || continue
+      [ -n "$end" ] || end=$(tf_probe_end "$log" "$probe")
+      if [ -n "$end" ] && [ "$end" = "$refusal" ]; then why=$w; break; fi
+    done <<< "$rows"
+    if [ "$why" = - ]; then printf 'fail\t%s\t-\n' "$probe"; else printf 'na\t%s\t%s\n' "$probe" "$why"; fi
+  done < <(awk '/^FAILED:$/ { f = 1; next } f && /^\t'\''.*'\''$/ { print substr($0, 3, length($0) - 3); next } { f = 0 }' "$log")
+}
+
+# tf_glob <name> <pattern>: whether <name> is <pattern>, where only * is a wildcard (any run of characters); every
+# other character, ? [ \ included, is itself. Both reach awk through the environment.
+tf_glob() {
+  TF_S=$1 TF_P=$2 awk 'BEGIN { s = ENVIRON["TF_S"]; n = split(ENVIRON["TF_P"], a, "*")
+    if (n <= 1) exit !(s == ENVIRON["TF_P"])
+    if (index(s, a[1]) != 1) exit 1
+    s = substr(s, length(a[1]) + 1)
+    for (i = 2; i < n; i++) { k = index(s, a[i]); if (!k) exit 1; s = substr(s, k + length(a[i])) }
+    exit !(length(s) >= length(a[n]) && substr(s, length(s) - length(a[n]) + 1) == a[n]) }'
+}
+
+# tf_probe_end <log> <probe>: the last line every run of <probe> logged (a run's block goes from its header, `<probe> ...`
+# or, in the scripts that repeat probes, `"<probe>" repeat <n>...`, to the next empty line), or nothing when the probe
+# never ran or its runs ended differently. The name reaches awk through the environment, never as awk text.
+tf_probe_end() {
+  TF_H="$2 ..." TF_R="\"$2\" repeat " awk 'BEGIN { h = ENVIRON["TF_H"]; r = ENVIRON["TF_R"] }
+    $0 == h || (index($0, r) == 1 && substr($0, length(r) + 1) ~ /^[0-9]+\.\.\.$/) { b = 1; last = ""; next }
+    b && $0 == "" { b = 0; e[last]++; next }
+    b { last = $0 }
+    END { if (b) e[last]++; k = 0; for (x in e) { k++; out = x } if (k == 1) print out }' "$1"
+}
+
+# tf_tally <log>: "passed failed skipped" from the script's own closing summary, or nothing (a broken or missing
+# summary). PASS and XFAIL pass, FAIL and XPASS fail. The counts must add up: to TOTAL (or TOTAL less SKIP); in the
+# scripts that run each probe <n> times (their runs logged `"<probe>" repeat <i>...`, e.g. test-tls13-serverhello-random.py,
+# whose TOTAL counts probes while PASS and FAIL count runs) to the number of runs the log shows instead.
+tf_tally() {
+  awk -F': ' '/^".*" repeat [0-9]+\.\.\.$/ { runs++ }
+    $1 ~ /^(TOTAL|SKIP|PASS|XFAIL|FAIL|XPASS)$/ && $2 ~ /^[0-9]+$/ { n[$1]++; v[$1] = $2 }
+    END { for (k in n) if (n[k] != 1) exit 1
+          if (!("TOTAL" in v) || !("SKIP" in v) || !("PASS" in v) || !("XFAIL" in v) || !("FAIL" in v) || !("XPASS" in v)) exit 1
+          r = v["PASS"] + v["XFAIL"] + v["FAIL"] + v["XPASS"]; t = runs ? runs : v["TOTAL"]
+          if (r != t && r + v["SKIP"] != t) exit 1
+          print v["PASS"] + v["XFAIL"], v["FAIL"] + v["XPASS"], v["SKIP"] }' "$1" 2>/dev/null
+}
+
+# tf_checks_explained <log> <excused runs>: whether the script's closing checks (tlsfuzzer helpers.uniqueness_check,
+# which also makes it exit 1) failed only because <excused runs> NOT APPLICABLE runs left no value. A failed run records
+# none, so "Unexpected number of values in 'X'. Expected: E, got: G." with E - G = the excused runs is their echo;
+# "Duplicated entries in 'X'." (a value repeated: the check's own finding) or any other shortfall is not.
+tf_checks_explained() {
+  awk -v x="$2" '/^Duplicated entries in / { bad = 1 }
+    /^Unexpected number of values in / {
+      if (match($0, /Expected: [0-9]+, got: [0-9]+\.$/)) { split(substr($0, RSTART), a, /[^0-9]+/); if (a[2] - a[3] != x) bad = 1 }
+      else bad = 1 }
+    END { exit bad }' "$1"
 }

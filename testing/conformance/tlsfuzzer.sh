@@ -135,20 +135,28 @@ export -f run_one; export UP S SRC
 ARRAYS=$(declare -p SPORT SWHY)
 tr '\n' '\0' < "$S/jobs" | xargs -0 -P "$(nproc)" -I{} bash -c "$ARRAYS"'; run_one "$1"' _ {}
 
-# tally <log>: "passed failed skipped" from the script's own closing summary, or nothing.
-tally() {
-  awk -F': ' '$1 ~ /^(TOTAL|SKIP|PASS|XFAIL|FAIL|XPASS)$/ && $2 ~ /^[0-9]+$/ { n[$1]++; v[$1] = $2 }
-    END { for (k in n) if (n[k] != 1) exit 1
-          if (!("TOTAL" in v) || !("SKIP" in v) || !("PASS" in v) || !("XFAIL" in v) || !("FAIL" in v) || !("XPASS" in v)) exit 1
-          r = v["PASS"] + v["XFAIL"] + v["FAIL"] + v["XPASS"]
-          if (r != v["TOTAL"] && r + v["SKIP"] != v["TOTAL"]) exit 1
-          print v["PASS"] + v["XFAIL"], v["FAIL"] + v["XPASS"], v["SKIP"] }' "$1" 2>/dev/null
-}
-sp=0; sf=0; ss=0; broken=(); red=()
+# Per-probe NOT APPLICABLE (PM ruling, 1 Dec; the table's probe rows, judged by tlsfuzzer-deal.sh tf_probe_na): a failed
+# probe a row names leaves the failures only when its log shows the row's refusal (an alert or handshake failure,
+# verbatim); it then counts as not-run, never passed, and is published with its reason in
+# upstream/not-applicable-probes.tsv. A script whose every failure is such a probe ends with upstream's exit 1 (it saw
+# failures): that exit is accepted then, and only then, and only when its closing checks failed for no reason but the
+# excused runs (tf_checks_explained); any other non-zero exit (a timeout, a crash, a duplicated value) stays red.
+printf 'profile\tscript\tseq\tprobe\treason\n' > "$UP/not-applicable-probes.tsv"
+sp=0; sf=0; ss=0; sn=0; broken=(); red=()
 while IFS=$'\t' read -r seq p name _; do
   log="$UP/tlsfuzzer-p$p-$seq-${name%.py}.log"
-  if read -r a b c <<< "$(tally "$log")" && [ -n "${c:-}" ]; then
-    sp=$((sp + a)); sf=$((sf + b)); ss=$((ss + c)); [ "$b" = 0 ] && [ "$(cat "$S/rc/$seq" 2>/dev/null)" = 0 ] || red+=("p$p:$name")
+  if read -r a b c <<< "$(tf_tally "$log")" && [ -n "${c:-}" ]; then
+    pn=0; rc=$(cat "$S/rc/$seq" 2>/dev/null)
+    if [ "$b" -gt 0 ]; then
+      tf_probe_na "$A" "$p" "$name" "$log" > "$S/probes-$seq"
+      pn=$(grep -c '^na' "$S/probes-$seq")
+      # More judged probes than the summary's failures: the log is not what the judge read it as; nothing is excused.
+      if [ "$pn" -le "$b" ]; then
+        awk -F'\t' -v p="$p" -v s="$name" -v q="$seq" '$1 == "na" { print p "\t" s "\t" q "\t" $2 "\t" $3 }' "$S/probes-$seq" >> "$UP/not-applicable-probes.tsv"
+      else pn=0; fi
+    fi
+    b=$((b - pn)); sp=$((sp + a)); sf=$((sf + b)); ss=$((ss + c)); sn=$((sn + pn))
+    { [ "$b" = 0 ] && { [ "$rc" = 0 ] || { [ "$pn" -gt 0 ] && [ "$rc" = 1 ] && tf_checks_explained "$log" "$pn"; }; }; } || red+=("p$p:$name")
   else
     broken+=("p$p:$name"); red+=("p$p:$name")
   fi
@@ -160,13 +168,13 @@ control=not-run; negative=not-run
 if PEER_CERT="$S/s-rsa/cert.pem" PEER_KEY="$S/s-rsa/key.pem" nginx_peer control "    ssl_protocols TLSv1.2 TLSv1.3;
     ssl_client_certificate $S/ca.pem; ssl_verify_client optional;
     location / { return 200 \"tlsfuzzer control\\n\"; }"; then
-  cv "$L/control-cv.log" "$PEER_PORT"; crc=$?; read -r _ cf _ <<< "$(tally "$L/control-cv.log")"
+  cv "$L/control-cv.log" "$PEER_PORT"; crc=$?; read -r _ cf _ <<< "$(tf_tally "$L/control-cv.log")"
   control=fail; [ "$crc" -eq 0 ] && [ "${cf:-x}" = 0 ] && control=pass
 fi
 if PEER_CERT="$S/s-rsa/cert.pem" PEER_KEY="$S/s-rsa/key.pem" nginx_peer negative "    ssl_protocols TLSv1.2 TLSv1.3;
     ssl_verify_client off;
     location / { return 200 \"tlsfuzzer negative control\\n\"; }"; then
-  cv "$L/negative-cv.log" "$PEER_PORT"; nrc=$?; read -r _ nf _ <<< "$(tally "$L/negative-cv.log")"
+  cv "$L/negative-cv.log" "$PEER_PORT"; nrc=$?; read -r _ nf _ <<< "$(tf_tally "$L/negative-cv.log")"
   negative=not-red; [ "$nrc" -ne 0 ] && [ "${nf:-0}" -gt 0 ] && negative=graded-red
 fi
 jq -n --arg c "$control" --arg n "$negative" '{origin: "ours", control: $c, negative_control: $n}' > "$L/controls.json"
@@ -175,7 +183,7 @@ report tlsfuzzer "$V" "$sp" "$sf" "$ss" "$control" "$negative"
 na=$(($(wc -l < "$UP/not-applicable.tsv") - 1))
 lab_gaps=$(($(wc -l < "$UP/lab-gaps.tsv") - 1))
 printf '%s\n' "${broken[@]}" | jq -R -s 'split("\n") | map(select(. != "")) | {origin: "ours", missing_summaries: .}' > "$UP/harness-errors.json"
-why="$n scripts run ($na entries not applicable, upstream/not-applicable.tsv; $lab_gaps required entries blocked by lab gaps, upstream/lab-gaps.tsv): $sp passed, $sf failed, $ss skipped probes; red scripts: ${red[*]:-none}; without summary: ${broken[*]:-none}; control health (ours): control $control, negative control $negative${RQNOTE:-}"
+why="$n scripts run ($na entries not applicable, upstream/not-applicable.tsv; $sn failed probes not applicable by their refusal, upstream/not-applicable-probes.tsv; $lab_gaps required entries blocked by lab gaps, upstream/lab-gaps.tsv): $sp passed, $sf failed, $ss skipped probes; red scripts: ${red[*]:-none}; without summary: ${broken[*]:-none}; control health (ours): control $control, negative control $negative${RQNOTE:-}"
 if [ "$n" -gt 0 ] && [ "$sf" = 0 ] && [ ${#red[@]} = 0 ] && [ "$lab_gaps" = 0 ]; then
   verdict pass "$std" "$plan" "$V" "$why"
 else
