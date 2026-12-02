@@ -189,7 +189,11 @@ fn every_tlsfuzzer_exclusion_has_its_reason() {
     let mut profiles = Vec::new();
     for row in code(&table).into_iter().filter(|l| !l.trim().is_empty()) {
         let f: Vec<&str> = row.split('\t').collect();
-        let columns = if f[0] == "probe" { 6 } else { 5 };
+        let columns = if f[0] == "probe" || f[0] == "check" {
+            6
+        } else {
+            5
+        };
         assert_eq!(f.len(), columns, "{columns} columns: {row}");
         let reason = f[columns - 1].trim();
         match f[0] {
@@ -243,10 +247,10 @@ fn every_tlsfuzzer_exclusion_has_its_reason() {
                     "why this argument describes the subject: {row}"
                 );
             }
-            "probe" => {
+            "probe" | "check" => {
                 assert!(
                     f[2] == "*" || f[2].parse::<usize>().is_ok(),
-                    "a probe row names a profile or *: {row}"
+                    "a probe or check row names a profile or *: {row}"
                 );
                 assert!(
                     !f[3].trim().is_empty() && !f[4].trim().is_empty(),
