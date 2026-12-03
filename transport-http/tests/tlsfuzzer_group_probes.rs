@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! TLSfuzzer x448 and secp521r1 probes (test-tls13-crfg-curves.py, test-tls13-ecdhe-curves.py; pipeline 74304, shards
-//! 2/3). The listener's provider (aws-lc-rs) implements neither x448 (0x001e) nor secp521r1 (0x0019). Each probe's
+//! TLSfuzzer x448 probes (test-tls13-crfg-curves.py, test-tls13-ecdhe-curves.py; pipeline 74304, shards 2/3). The
+//! listener's provider (aws-lc-rs) does not implement x448 (0x001e). The listener serves secp521r1 (0x0019; engine !3662,
+//! owner ruling R5: FIPS curves only), so its probes run (pipeline 78352: every secp521r1 probe passes). Each x448 probe's
 //! supported_groups lists only that group, so no group is in common and the server MUST abort with handshake_failure
 //! (RFC 8446 4.1.1), before it could judge the key share. The scripts' own sanity probes for these groups fail the same
 //! way. Each is a per-probe NOT APPLICABLE row asserting the exact line the script logs for that handshake_failure.
@@ -23,7 +24,7 @@ fn table() -> String {
 }
 
 #[test]
-fn x448_and_secp521r1_probes_are_not_applicable_by_handshake_failure() {
+fn x448_probes_are_not_applicable_by_handshake_failure_and_secp521r1_probes_run() {
     let t = table();
     let rows: Vec<Vec<&str>> = t
         .lines()
@@ -48,14 +49,7 @@ fn x448_and_secp521r1_probes_are_not_applicable_by_handshake_failure() {
         (crfg, "too big x448 key share", IP_HF),
         (crfg, "too small x448 key share", IP_HF),
         (crfg, "x448 key share of \"1\"", IP_HF),
-        (ecdhe, "sanity - secp521r1", HF),
         (ecdhe, "sanity - x448", HF),
-        (ecdhe, "secp521r1 - key share from other curve", IP_HF),
-        (ecdhe, "secp521r1 - point at infinity", IP_HF),
-        (ecdhe, "secp521r1 - point outside curve", IP_HF),
-        (ecdhe, "secp521r1 - right 0-padded key_share", IP_HF),
-        (ecdhe, "secp521r1 - right-truncated key_share", IP_HF),
-        (ecdhe, "secp521r1 - x=0, y=0", IP_HF),
         (ecdhe, "x448 - key share from other curve", IP_HF),
         (ecdhe, "x448 - point at infinity", IP_HF),
         (ecdhe, "x448 - right 0-padded key_share", IP_HF),
@@ -77,5 +71,11 @@ fn x448_and_secp521r1_probes_are_not_applicable_by_handshake_failure() {
             .iter()
             .any(|f| f.len() > 3 && f[3].starts_with("empty x")),
         "the empty key share probes are the engine's, never NOT APPLICABLE"
+    );
+    assert!(
+        !rows
+            .iter()
+            .any(|f| f.len() > 3 && (f[1] == crfg || f[1] == ecdhe) && f[3].contains("secp521r1")),
+        "secp521r1 is a group the listener serves: none of its curve probes is NOT APPLICABLE"
     );
 }
