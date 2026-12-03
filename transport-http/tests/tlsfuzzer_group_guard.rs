@@ -3,15 +3,10 @@
 
 //! PM ruling (1 Dec): a group-related NOT APPLICABLE row is never excused for a group the listener supports. The
 //! supported list is the one the table already hands the suites: the `--groups` argument row of
-//! test-tls13-no-unknown-groups.py (aws-lc-rs DEFAULT_KX_GROUPS). Every `probe` row whose reason is about groups must
+//! test-tls13-no-unknown-groups.py (aws-lc-rs DEFAULT_KX_GROUPS and the backend's P-521). Every `probe` row whose reason is about groups must
 //! name no supported group in its probe name.
 
 use std::path::PathBuf;
-
-/// The listener's key exchange groups: rustls aws-lc-rs `DEFAULT_KX_GROUPS` (engine fork MattJackson/rustls fe0faaf0,
-/// rustls/src/crypto/aws_lc_rs/mod.rs:254-262; X25519MLKEM768 first under `prefer-post-quantum`). Kept here AND in the
-/// table's `--groups` row on purpose: changing the supported set takes an edit in both places, never a table edit alone.
-const DEFAULT_KX_GROUPS: &[&str] = &["x25519mlkem768", "x25519", "secp256r1", "secp384r1"];
 
 fn table() -> String {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -30,6 +25,17 @@ fn rows(table: &str) -> Vec<Vec<&str>> {
 
 #[test]
 fn no_group_row_is_excused_for_a_group_the_listener_supports() {
+    // The listener's key exchange groups: rustls aws-lc-rs `DEFAULT_KX_GROUPS` (engine fork MattJackson/rustls,
+    // rustls/src/crypto/aws_lc_rs/mod.rs; X25519MLKEM768 first under `prefer-post-quantum`), then the backend's ECDH P-521
+    // (engine !3662, busbar-crypto-backend tls.rs SECP521R1; owner ruling R5: FIPS curves only). Kept here AND in the
+    // table's `--groups` row on purpose: changing the supported set takes an edit in both places, never a table edit alone.
+    let supported_groups = [
+        "x25519mlkem768",
+        "x25519",
+        "secp256r1",
+        "secp384r1",
+        "secp521r1",
+    ];
     let t = table();
     let all = rows(&t);
     let groups_row = all
@@ -51,8 +57,8 @@ fn no_group_row_is_excused_for_a_group_the_listener_supports() {
         .split(',')
         .collect();
     assert_eq!(
-        supported, DEFAULT_KX_GROUPS,
-        "the table's --groups row is the provider's DEFAULT_KX_GROUPS; change both on purpose"
+        supported, supported_groups,
+        "the table's --groups row is the provider's DEFAULT_KX_GROUPS and the backend's P-521; change both on purpose"
     );
     let mut checked = 0;
     for f in all
@@ -74,5 +80,7 @@ fn no_group_row_is_excused_for_a_group_the_listener_supports() {
             );
         }
     }
-    assert!(checked >= 25, "the group rows are checked ({checked})");
+    // Exactly the group rows the table holds (26 before the eight secp521r1 NOT APPLICABLE rows dropped, p78352),
+    // so a dropped or added group row is a deliberate edit here too.
+    assert_eq!(checked, 18, "the group rows are checked");
 }

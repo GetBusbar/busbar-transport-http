@@ -9,7 +9,7 @@
 //! else (no row, a ServerHello, another alert, a timeout) stays a failure. The rest of the script keeps running, so
 //! the scripts below no longer lose their passing probes to a whole-script exclusion (pipeline 72744):
 //! - test-tls13-symetric-ciphers.py: the TLS_AES_128_CCM(_8)_SHA256 probes (no CCM suite); 773 GCM/ChaCha probes run.
-//! - test-tls13-serverhello-random.py: x448, secp521r1, ffdhe2048, ffdhe3072 (groups the listener lacks).
+//! - test-tls13-serverhello-random.py: x448, ffdhe2048, ffdhe3072 (groups the listener lacks; it serves secp521r1).
 //! - test-tls13-unrecognised-groups.py: the "+ ffdhe2048" probes (no FFDHE).
 //! - test-tls13-ecdsa-support.py (profile 9): brainpool (not implemented) and P-384/P-521 (one P-256 certificate).
 //!   Its ecdsa_sha1 / ecdsa_sha224 probes get a ServerHello instead of handshake_failure: an engine bug, never excused.
@@ -191,7 +191,6 @@ fn the_ruled_scripts_have_per_probe_rows_with_a_refusal_and_a_reason() {
             "0",
             &[
                 "TLS 1.3 with x448",
-                "TLS 1.3 with secp521r1",
                 "TLS 1.3 with ffdhe2048",
                 "TLS 1.3 with ffdhe3072",
             ][..],
@@ -249,6 +248,12 @@ fn the_ruled_scripts_have_per_probe_rows_with_a_refusal_and_a_reason() {
             );
         }
     }
+    // The listener serves secp521r1 (engine !3662, owner ruling R5: FIPS curves only; transport-http p78352): its probe runs.
+    let random = rows(&t, "probe", "test-tls13-serverhello-random.py");
+    assert!(
+        !random.iter().any(|f| f[3].contains("secp521r1")),
+        "secp521r1 is a group the listener serves, never NOT APPLICABLE: {random:?}"
+    );
 }
 
 #[test]
