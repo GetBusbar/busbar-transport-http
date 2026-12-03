@@ -1,0 +1,37 @@
+# The h2 row's CONTROL baseline: the exact h2spec v2.6.0 result (default options, TLS) of the control peer, the pinned
+# nginx 1.30.6 of the tls bundle (nginx stable-alpine linux/amd64 sha256:84ed8c0dd296c188bfc24ed506f46589e9285fb0b11cf3a04d91d524d3067e11)
+# with `http2 on` and `return 200` (testing/conformance/h2spec.sh). These are the cases h2spec FAILS on that control: they are
+# FINDINGS against nginx, published here, not cases anyone is excused from. h2spec passes the other 118 of its 146.
+# The control holds only when h2spec's failed set on the control equals this list exactly, with no skip and at least one
+# pass: a deviation fixed upstream or a new one breaks the control, so the list can never hide a change. It applies to the
+# control leg only, never to the subject (the subject passes only with every case passed, nothing set aside).
+# Format: <package> TAB <classname>, as h2spec's own JUnit names the case (attribute text verbatim); sorted.
+# Recorded 2026-11-30 from two identical runs of that exact nginx binary and configuration.
+hpack/4.2	Sends a dynamic table size update at the end of header block
+hpack/5.2	Sends a Huffman-encoded string literal representation with padding longer than 7 bits
+http2/4.2	Sends a large size DATA frame that exceeds the SETTINGS_MAX_FRAME_SIZE
+http2/4.2	Sends a large size HEADERS frame that exceeds the SETTINGS_MAX_FRAME_SIZE
+http2/5.1	closed: Sends a DATA frame
+http2/5.1	closed: Sends a DATA frame after sending RST_STREAM frame
+http2/5.1	half closed (remote): Sends a DATA frame
+http2/5.1	idle: Sends a DATA frame
+http2/5.1	idle: Sends a RST_STREAM frame
+http2/5.1	idle: Sends a WINDOW_UPDATE frame
+http2/6.1	Sends a DATA frame on the stream that is not in &#34;open&#34; or &#34;half-closed (local)&#34; state
+http2/6.4	Sends a RST_STREAM frame on a idle stream
+http2/6.9.1	Sends multiple WINDOW_UPDATE frames increasing the flow control window to above 2^31-1 on a stream
+http2/8.1.2	Sends a HEADERS frame that contains the header field name in uppercase letters
+http2/8.1.2.1	Sends a HEADERS frame that contains a pseudo-header field that appears in a header block after a regular header field
+http2/8.1.2.1	Sends a HEADERS frame that contains a unknown pseudo-header field
+http2/8.1.2.1	Sends a HEADERS frame that contains the pseudo-header field defined for response
+http2/8.1.2.2	Sends a HEADERS frame that contains the TE header field with any value other than &#34;trailers&#34;
+http2/8.1.2.2	Sends a HEADERS frame that contains the connection-specific header field
+http2/8.1.2.3	Sends a HEADERS frame that omits &#34;:method&#34; pseudo-header field
+http2/8.1.2.3	Sends a HEADERS frame that omits &#34;:path&#34; pseudo-header field
+http2/8.1.2.3	Sends a HEADERS frame that omits &#34;:scheme&#34; pseudo-header field
+http2/8.1.2.3	Sends a HEADERS frame with duplicated &#34;:method&#34; pseudo-header field
+http2/8.1.2.3	Sends a HEADERS frame with duplicated &#34;:path&#34; pseudo-header field
+http2/8.1.2.3	Sends a HEADERS frame with duplicated &#34;:scheme&#34; pseudo-header field
+http2/8.1.2.3	Sends a HEADERS frame with empty &#34;:path&#34; pseudo-header field
+http2/8.1.2.6	Sends a HEADERS frame with the &#34;content-length&#34; header field which does not equal the DATA frame payload length
+http2/8.1.2.6	Sends a HEADERS frame with the &#34;content-length&#34; header field which does not equal the sum of the multiple DATA frames payload length
