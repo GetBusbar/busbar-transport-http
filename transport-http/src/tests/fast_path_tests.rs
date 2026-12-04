@@ -334,6 +334,41 @@ fn golden_lines_are_grouped_lowered_and_framing_lines_are_hypers() {
 }
 
 #[test]
+fn a_short_final_body_discards_only_the_current_calls_unflushed_bytes() {
+    let head = status(200, &[("content-length", "4")]);
+    for (name, script) in [
+        (
+            "head and final body together",
+            vec![
+                (2, ingest(GET)),
+                (3, emit(1, HEAD | BODY | END, 0, &[&head, b"ok"])),
+            ],
+        ),
+        (
+            "head previously flushed",
+            vec![
+                (2, ingest(GET)),
+                (3, emit(1, HEAD, 0, &[&head])),
+                (4, emit(1, BODY | END, 0, &[b"ok"])),
+            ],
+        ),
+        (
+            "head and earlier body previously flushed",
+            vec![
+                (2, ingest(GET)),
+                (3, emit(1, HEAD | BODY, 0, &[&head, b"a"])),
+                (4, emit(1, BODY | END, 0, &[b"b"])),
+            ],
+        ),
+    ] {
+        let mut script = script;
+        script.push((5, Call::Timer));
+        script.push((6, Call::Timer));
+        golden(name, "", false, &script);
+    }
+}
+
+#[test]
 fn golden_bodies_that_miss_their_stated_length() {
     let two = status(200, &[("content-length", "2")]);
     let four = status(200, &[("content-length", "4")]);

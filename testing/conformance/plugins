@@ -1,4 +1,6 @@
-# Companions the subject boots with (sealed by the conformance gate at the engine's product pins): the operator admin
-# chain (1.6.0 refuses an open admin posture) and the memory store. The core alone links neither.
+# Companions the subject boots with (each loaded at its newest plugin-green commit): the operator admin chain (1.6.0
+# refuses an open admin posture), the memory store, and the file secret module that resolves the subject's TLS
+# certificate and key references (`{file: …}`, BUSBAR-3121). The core alone links none of them.
 busbar-auth-admin-tokens
 busbar-store-memory
+busbar-secret-file
