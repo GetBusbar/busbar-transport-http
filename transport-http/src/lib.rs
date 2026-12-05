@@ -224,6 +224,9 @@ mod fast_path_tests;
 #[path = "tests/output_model_tests.rs"]
 mod output_model_tests;
 #[cfg(test)]
+#[path = "tests/rc1_promises.rs"]
+mod rc1_promises;
+#[cfg(test)]
 #[path = "tests/sdk_timer_tests.rs"]
 mod sdk_timer_tests;
 #[cfg(test)]
