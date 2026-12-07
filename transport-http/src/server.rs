@@ -59,6 +59,9 @@ const CONCURRENT_STREAMS: u32 = 200;
 const RAW_MAX: usize = 64 * 1024;
 /// What an HTTP/2 connection opens with (RFC 9113 §3.4).
 const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+/// The preface's request line, `PRI * HTTP/2.0`: only an HTTP/2 client sends it, so a conn whose first bytes are
+/// this line and then go off the preface sent an invalid HTTP/2 connection preface (RFC 9113 §3.4), not HTTP/1.1.
+const H2_PRI_LINE: usize = b"PRI * HTTP/2.0".len();
 
 fn invalid(text: &'static str) -> Fail {
     Fail::refused_because(refused::R_INVALID, text)
@@ -139,13 +142,17 @@ impl UpgradeCapture {
         })
     }
 
-    /// `false` means this is the cleartext HTTP/2 preface: discard capture immediately.
+    /// `false` means this is the cleartext HTTP/2 preface, or an invalid one after its `PRI * HTTP/2.0` line
+    /// (the conn is closed): discard capture immediately.
     fn put(&mut self, bytes: &[u8]) -> Result<bool, Fail> {
         let mut at = 0;
         while at < bytes.len() && (!self.complete || self.preface.is_some()) {
             let byte = bytes[at];
             if let Some(index) = self.preface {
                 if byte != H2_PREFACE[index] {
+                    if index >= H2_PRI_LINE {
+                        return Ok(false);
+                    }
                     self.preface = None;
                 } else if index + 1 == H2_PREFACE.len() {
                     return Ok(false);
@@ -204,8 +211,9 @@ fn tail_after(tail: u32, bytes: &[u8]) -> u32 {
 /// leave at `begin` and a peer that then speaks anything else is refused by HTTP/2 rather than served as
 /// HTTP/1.1 on a session that stated multiplexing. `http1_only`: the conn already speaks HTTP/1.1 (hyper's
 /// connection made again after the idle notice reads no protocol preface). Otherwise the first bytes say:
-/// the HTTP/2 preface whole is HTTP/2, a byte off it (or the end of the conn) is HTTP/1.1
-/// ([`Replayed::poll_protocol`]).
+/// the HTTP/2 preface whole is HTTP/2, a byte off it (or the end of the conn) is HTTP/1.1, except after the
+/// preface's whole `PRI * HTTP/2.0` line: that is an invalid HTTP/2 preface, and the conn is closed with nothing
+/// written ([`Replayed::poll_protocol`]).
 fn serve(mio: &mut MemIo, hub: &Arc<Hub>, tls: bool, multiplex: bool, http1_only: bool) {
     let (io, exec, timer) = (mio.io(), mio.executor(), mio.timer());
     // The conn's own end of the pipe, to shut it however hyper ended (CLOSE then follows the last byte).
@@ -259,6 +267,9 @@ fn serve(mio: &mut MemIo, hub: &Arc<Hub>, tls: bool, multiplex: bool, http1_only
                     // The CLOSE piece: HTTP/1.1 closes once idle.
                     drive(conn, &task_hub, &mut known, |conn| conn.graceful_shutdown()).await;
                 }
+                // An invalid HTTP/2 connection preface is a connection error (RFC 9113 §3.4); before the
+                // server's own preface the conn is closed without a GOAWAY, which §3.4 allows.
+                Protocol::BadPreface => break 'served,
                 Protocol::Http2 => {
                     let mut builder = hyper::server::conn::http2::Builder::new(exec);
                     builder
@@ -310,6 +321,8 @@ async fn drive<C: Future>(
 enum Protocol {
     Http1,
     Http2,
+    /// `PRI * HTTP/2.0`, then off the preface: an invalid HTTP/2 connection preface.
+    BadPreface,
 }
 
 /// The conn's byte pipe for hyper, with the bytes read to choose its protocol put back in front of it. Those
@@ -336,8 +349,9 @@ impl Replayed {
     }
 
     /// Reads the conn's first bytes until they say its protocol: the HTTP/2 preface whole (RFC 9113 §3.4) is
-    /// HTTP/2; a byte off the preface, or the end of the conn, is HTTP/1.1. Every byte read is given to hyper
-    /// first, as if unread.
+    /// HTTP/2; a byte off the preface, or the end of the conn, is HTTP/1.1, unless the preface's whole
+    /// `PRI * HTTP/2.0` line came first: that is an invalid HTTP/2 preface ([`Protocol::BadPreface`]). Every
+    /// byte read is given to hyper first, as if unread.
     fn poll_protocol(&mut self, cx: &mut Context<'_>) -> Poll<std::io::Result<Protocol>> {
         let first = self
             .first
@@ -350,8 +364,22 @@ impl Replayed {
             };
             let (from, to) = (self.len, self.len + read);
             self.len = to;
-            if read == 0 || first[from..to] != H2_PREFACE[from..to] {
-                return Poll::Ready(Ok(Protocol::Http1));
+            // Where the bytes went off the preface (the end of the conn is off it at `from`).
+            let off = if read == 0 {
+                Some(from)
+            } else {
+                first[from..to]
+                    .iter()
+                    .zip(&H2_PREFACE[from..to])
+                    .position(|(got, want)| got != want)
+                    .map(|at| from + at)
+            };
+            if let Some(off) = off {
+                return Poll::Ready(Ok(if off >= H2_PRI_LINE {
+                    Protocol::BadPreface
+                } else {
+                    Protocol::Http1
+                }));
             }
         }
         Poll::Ready(Ok(Protocol::Http2))

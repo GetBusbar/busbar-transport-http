@@ -508,6 +508,51 @@ fn a_conn_off_the_preface_is_http1_with_its_first_bytes() {
     );
 }
 
+/// A cleartext conn that opens with the h2 preface's request line, `PRI * HTTP/2.0`, has said it speaks HTTP/2
+/// (only an HTTP/2 client sends that line): when the rest of its preface is wrong, that is an invalid connection
+/// preface, an HTTP/2 connection error (RFC 9113 §3.4), never an HTTP/1.1 request answered 400/505. Before the
+/// server's own preface the connection is closed with nothing written (§3.4 lets GOAWAY be omitted). Whole, in
+/// pieces, ended early, on a fresh conn and after the idle notice.
+#[test]
+fn a_cleartext_conn_off_the_preface_after_its_pri_line_is_closed_with_nothing_written() {
+    let cases: [&[&[u8]]; 4] = [
+        &[b"PRI * HTTP/2.0\r\n\r\nXX\r\n\r\n"],
+        &[b"PRI * HTTP/2.0", b"\r\n\r\nSM\r\n\nX"],
+        &[b"PRI * HTTP/2.0\r\nhost: t\r\n\r\n"],
+        &[b"PRI * HTTP/2.0\r\n\r\nSM", b""],
+    ];
+    for idle_first in [false, true] {
+        for pieces in cases {
+            let mut s = accepted(1);
+            if idle_first {
+                idle(&mut s, 2);
+            }
+            let mut answer = Answer::new();
+            for (now, piece) in (3u64..).zip(pieces.iter()) {
+                answer.extend(ingest(&mut s, now, piece));
+            }
+            let mut out = Reply::new();
+            s.timer(9, &mut out).expect("timer");
+            answer.extend(read(&out));
+            let what = format!("idle first {idle_first}: {pieces:?}");
+            assert_eq!(heads(&answer), [], "{what}");
+            assert_eq!(
+                written(&answer),
+                b"",
+                "{what}: a conn that sent PRI * HTTP/2.0 was answered"
+            );
+            assert!(count(&answer, tag::CLOSE) >= 1, "{what}: {answer:?}");
+        }
+    }
+    // Off the PRI line itself (its fourteenth byte, the version's last digit) it is still HTTP/1.1's.
+    let mut s = accepted(1);
+    let answer = ingest(&mut s, 2, b"PRI * HTTP/2.1\r\nhost: t\r\n\r\n");
+    assert!(
+        !written(&answer).is_empty(),
+        "a conn off the PRI line is HTTP/1.1's to answer: {answer:?}"
+    );
+}
+
 /// A conn whose TLS negotiated `h2` is HTTP/2 from its first byte: its SETTINGS leave at `begin`, and HTTP/1.1
 /// on it is refused by HTTP/2, never served on a session that stated multiplexing.
 #[test]
