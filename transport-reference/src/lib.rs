@@ -14,6 +14,7 @@
 //! WIRE_SEALED between the head's bytes and the `|` that ends it.
 
 #![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
 
 use busbar_plugin_sdk::fail::{refused::R_INVALID, Fail};
 use busbar_plugin_sdk::host::Host;

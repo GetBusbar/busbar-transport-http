@@ -41,7 +41,7 @@ use busbar_plugin_sdk::typed::transport::{close, piece::END_STREAM, piece::REFUS
 use bytes::Bytes;
 use http::{HeaderValue, Method, Request, Response, StatusCode};
 use hyper::body::{Body as _, Incoming};
-use hyper::rt::{Read as _, Write as _};
+use hyper::rt::{Read as _, Timer as _, Write as _};
 use zeroize::Zeroize;
 
 use crate::fast::{grow_wiped, Fast};
@@ -143,7 +143,9 @@ impl UpgradeCapture {
     }
 
     /// `false` means this is the cleartext HTTP/2 preface, or an invalid one after its `PRI * HTTP/2.0` line
-    /// (the conn is closed): discard capture immediately.
+    /// (no upgrade can follow either): discard capture immediately. Where the protocol is still to be chosen
+    /// that conn is closed ([`Replayed::poll_protocol`]); on an `http1_only` conn hyper's HTTP/1.1 answers
+    /// the `HTTP/2.0` request line with an error itself.
     fn put(&mut self, bytes: &[u8]) -> Result<bool, Fail> {
         let mut at = 0;
         while at < bytes.len() && (!self.complete || self.preface.is_some()) {
@@ -213,7 +215,8 @@ fn tail_after(tail: u32, bytes: &[u8]) -> u32 {
 /// connection made again after the idle notice reads no protocol preface). Otherwise the first bytes say:
 /// the HTTP/2 preface whole is HTTP/2, a byte off it (or the end of the conn) is HTTP/1.1, except after the
 /// preface's whole `PRI * HTTP/2.0` line: that is an invalid HTTP/2 preface, and the conn is closed with nothing
-/// written ([`Replayed::poll_protocol`]).
+/// written ([`Replayed::poll_protocol`]). First bytes that are still the preface's start when HEADER_READ_TIMEOUT
+/// has passed close the conn the same way.
 fn serve(mio: &mut MemIo, hub: &Arc<Hub>, tls: bool, multiplex: bool, http1_only: bool) {
     let (io, exec, timer) = (mio.io(), mio.executor(), mio.timer());
     // The conn's own end of the pipe, to shut it however hyper ended (CLOSE then follows the last byte).
@@ -236,6 +239,13 @@ fn serve(mio: &mut MemIo, hub: &Arc<Hub>, tls: bool, multiplex: bool, http1_only
             } else if http1_only {
                 Protocol::Http1
             } else {
+                // Until its first bytes say the protocol, neither hyper's header timer nor HTTP/2 bounds the
+                // conn: once it has read a byte that says none yet (a start of the HTTP/2 preface), it has
+                // HEADER_READ_TIMEOUT to say it, then it is closed with nothing written. A conn that has read
+                // nothing has no deadline, as before hyper's connection is made. The bound is this phase's own:
+                // once the bytes say HTTP/1.1, hyper's header timer starts afresh for the head (so a head has
+                // at most twice it).
+                let mut deadline: Option<Pin<Box<dyn hyper::rt::Sleep>>> = None;
                 let read = std::future::poll_fn(|cx| {
                     if !known {
                         known = true;
@@ -245,7 +255,17 @@ fn serve(mio: &mut MemIo, hub: &Arc<Hub>, tls: bool, multiplex: bool, http1_only
                     if task_hub.closing.load(Ordering::Acquire) {
                         return Poll::Ready(None);
                     }
-                    io.poll_protocol(cx).map(Result::ok)
+                    if let Poll::Ready(said) = io.poll_protocol(cx) {
+                        return Poll::Ready(said.ok());
+                    }
+                    if io.len == 0 {
+                        return Poll::Pending;
+                    }
+                    deadline
+                        .get_or_insert_with(|| timer.sleep(HEADER_READ_TIMEOUT))
+                        .as_mut()
+                        .poll(cx)
+                        .map(|()| None)
                 })
                 .await;
                 match read {
@@ -825,6 +845,9 @@ impl ServerSession {
     /// for the next head since the time hyper began to. hyper states that deadline from its timer's now at
     /// its first poll, so that poll is run at that time: the notice moves no deadline.
     fn again(&mut self, retired: Retired) {
+        // Only a conn that speaks HTTP/1.1 was waiting for a head: protocol detection (and its deadline)
+        // never starts at a past `since`.
+        debug_assert!(retired.since.is_none() || retired.http1);
         self.hyper_grows = false;
         serve(
             &mut self.mio,
