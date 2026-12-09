@@ -588,6 +588,62 @@ fn a_conn_whose_head_timed_out_is_closed() {
     assert_eq!(count(&late, tag::CLOSE), 1, "{late:?}");
 }
 
+/// A cleartext conn whose first bytes are still the start of the HTTP/2 preface has chosen no protocol yet, so
+/// neither hyper's HTTP/1.1 header timeout nor HTTP/2 bounds it. A peer that stalls there has thirty seconds
+/// (HEADER_READ_TIMEOUT) from its first byte: the answer asks for a wake, the conn waits until the deadline
+/// to the nanosecond, and at it the conn is closed with nothing written. On a fresh conn and after the idle
+/// notice.
+#[test]
+fn a_conn_stalled_inside_the_preface_is_closed_at_the_head_timeout() {
+    const TIMEOUT: u64 = 30_000_000_000;
+    let cases: [&[u8]; 4] = [
+        b"P",
+        b"PRI * HTTP/2",
+        b"PRI * HTTP/2.0\r\n",
+        b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r",
+    ];
+    for idle_first in [false, true] {
+        for stalled in cases {
+            let what = format!(
+                "idle first {idle_first}: {}",
+                String::from_utf8_lossy(stalled)
+            );
+            let mut s = accepted(1);
+            if idle_first {
+                idle(&mut s, 2);
+            }
+            let first = 3;
+            let begun = ingest(&mut s, first, stalled);
+            assert_eq!(
+                (heads(&begun).len(), count(&begun, tag::CLOSE)),
+                (0, 0),
+                "{what}"
+            );
+            assert!(
+                count(&begun, tag::WAKE_AT) >= 1,
+                "{what}: a conn stalled inside the preface asked for no wake: {begun:?}"
+            );
+            let mut out = Reply::new();
+            s.timer(first + TIMEOUT - 1, &mut out).expect("timer");
+            let early = read(&out);
+            assert_eq!(
+                (count(&early, tag::CLOSE), written(&early)),
+                (0, Vec::new()),
+                "{what}: closed before its deadline: {early:?}"
+            );
+            let mut out = Reply::new();
+            s.timer(first + TIMEOUT, &mut out).expect("timer");
+            let late = read(&out);
+            assert_eq!(count(&late, tag::CLOSE), 1, "{what}: {late:?}");
+            assert_eq!(
+                written(&late),
+                b"",
+                "{what}: a conn stalled inside the preface was answered"
+            );
+        }
+    }
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }

@@ -47,7 +47,7 @@ CI builds the release image with the `dropped-in` feature of `busbar-transport-h
 
 ## Tests
 
-The plugin's plain unit tests cover the settings, the target encoder and the head records; `testing/conformance/cases.toml` (the transport and migrate cases) is run in CI by `busbar-plugin-conformance` against the built image.
+The plugin's plain unit tests cover the settings, the target encoder and the head records; `testing/conformance/cases.toml` (the transport and migrate cases) is run in CI by `busbar-plugin-conformance` (busbar-release's runner, crate `crates/busbar-release-plugin-conformance`) against the built image.
 
 ### Conformance profile: TLSfuzzer probes NOT APPLICABLE by design
 
