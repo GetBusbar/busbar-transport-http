@@ -30,8 +30,9 @@ lab_cert "$W" "ec -pkeyopt ec_paramgen_curve:P-256" || exit 1
 # free_port: a fresh loopback port, never one this run already handed out.
 # shellcheck source=testing/conformance/ports.sh
 . "$(dirname "$0")/ports.sh"
-# wait_port <port> <pid>: true once the port accepts, false if the process died or 90 s passed.
-wait_port() { local _; for _ in $(seq 1 90); do (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null && return 0; kill -0 "$2" 2>/dev/null || return 1; sleep 1; done; return 1; }
+# wait_port <port> <pid>: true once the port accepts while the process lives (a port another process holds is not
+# the subject serving), false if the process died or 90 s passed.
+wait_port() { local _; for _ in $(seq 1 90); do kill -0 "$2" 2>/dev/null || return 1; (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null && kill -0 "$2" 2>/dev/null && return 0; sleep 1; done; return 1; }
 
 # boot_subject <name> <cert-or-empty> <key-or-empty> [client_ca [client_auth]]: boots the subject (one core process) on a fresh loopback port
 # Empty cert/key select the existing cleartext listener. Otherwise it serves that certificate (and verifies client certificates against that CA when given: required, or with client_auth

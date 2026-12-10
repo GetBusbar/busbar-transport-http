@@ -61,6 +61,7 @@ fn pairs(lines: &[(&str, &str)]) -> Vec<u8> {
 }
 
 /// One call as core makes it.
+#[derive(Clone)]
 enum Call {
     Ingest(Vec<u8>),
     Eof,
@@ -1039,6 +1040,7 @@ fn framing_heads() -> Vec<(&'static str, Vec<u8>)> {
             status(200, &[("content-length", "18446744073709551616")]),
         ),
         ("length 0", status(200, &[("content-length", "0")])),
+        ("length 00", status(200, &[("content-length", "00")])),
         ("length 1", status(200, &[("content-length", "1")])),
         ("length 5", status(200, &[("content-length", "5")])),
         (
@@ -1438,7 +1440,7 @@ fn golden_request_content_lengths() {
         ("body on a head", b"HEAD /x HTTP/1.1\r\nhost: t\r\ncontent-length: 5\r\n\r\nhello".to_vec()),
         ("no length, bytes after", b"GET /x HTTP/1.1\r\nhost: t\r\n\r\nhello".to_vec()),
         ("binary body", b"POST /x HTTP/1.1\r\nhost: t\r\ncontent-length: 6\r\n\r\n\x00\r\n\xff\r\n".to_vec()),
-        ("body that looks like a request", b"POST /x HTTP/1.1\r\nhost: t\r\ncontent-length: 36\r\n\r\nGET /y HTTP/1.1\r\nhost: t\r\n\r\nxxxx".to_vec()),
+        ("body that looks like a request", b"POST /x HTTP/1.1\r\nhost: t\r\ncontent-length: 32\r\n\r\nGET /y HTTP/1.1\r\nhost: t\r\n\r\nxxxx".to_vec()),
     ];
     for (name, request) in cases {
         serves(&format!("length {name}"), &request);
@@ -2177,6 +2179,7 @@ fn golden_resets_refusals_and_closes_in_every_position() {
         ),
     ];
     for (name, steps) in positions {
+        let second = on_stream_two(&steps);
         let mut script = vec![(2, ingest(GET))];
         script.extend(steps);
         script.push((30, Call::Timer));
@@ -2188,32 +2191,27 @@ fn golden_resets_refusals_and_closes_in_every_position() {
             (2, emit(1, HEAD | BODY | END, 0, &[&ok, b"ok"])),
             (3, ingest(GET)),
         ];
-        for (at, c) in steps_to_stream_two(name) {
-            script.push((at, c));
-        }
+        script.extend(second);
         script.push((30, Call::Timer));
         golden(&format!("{name} (second)"), "", false, &script);
     }
 }
 
-/// `positions`' steps for stream 2: the same names, rebuilt for the conn's second stream.
-fn steps_to_stream_two(name: &str) -> Vec<(u64, Call)> {
-    let ok = status(200, &[("content-length", "2")]);
-    let chunked = status(200, &[]);
-    match name {
-        n if n.starts_with("refuse") => vec![
-            (4, emit(2, REFUSE, 503, &[b"no"])),
-            (5, emit(2, END, 0, &[])),
-        ],
-        n if n.starts_with("reset") => vec![
-            (4, emit(2, HEAD | BODY, 0, &[&chunked, b"a"])),
-            (5, emit(2, RESET, 0, &[])),
-        ],
-        n if n.starts_with("close") => {
-            vec![(4, emit(2, HEAD, 0, &[&ok])), (5, emit(0, CLOSE, 0, &[]))]
-        }
-        _ => vec![(4, emit(2, HEAD | BODY | END, 0, &[&ok, b"ok"]))],
-    }
+/// `positions`' own steps rebuilt for the conn's second stream: every stream they name moves up by one (stream 0,
+/// the conn, stays), and every call one stated time later, after the first request's call.
+fn on_stream_two(steps: &[(u64, Call)]) -> Vec<(u64, Call)> {
+    steps
+        .iter()
+        .map(|(at, c)| {
+            let c = match c {
+                Call::Emit(stream, pieces, arg, blobs) if *stream != 0 => {
+                    Call::Emit(stream + 1, *pieces, *arg, blobs.clone())
+                }
+                other => other.clone(),
+            };
+            (at + 1, c)
+        })
+        .collect()
 }
 
 #[test]
@@ -2294,4 +2292,64 @@ fn bytes_held_while_a_fast_stream_is_open_stay_within_hypers_read_bound() {
         "bytes the fast path holds while a stream is open: {} (hyper reads at most {HYPER_READ_MAX})",
         s.fast_held()
     );
+}
+
+/// A RESET of a stream that is whole on the wire and waits for its END takes back only that stream's records
+/// (as the hub's abort does): the next stream's STREAM_WRITABLE, owed behind it, still leaves.
+#[test]
+fn golden_a_reset_of_a_finishing_stream_keeps_the_next_streams_records() {
+    let big = vec![b'b'; 300 * 1024];
+    let len = big.len().to_string();
+    golden(
+        "reset of a finishing stream",
+        "",
+        false,
+        &[
+            (2, ingest(GET)),
+            (
+                3,
+                emit(
+                    1,
+                    HEAD | BODY,
+                    0,
+                    &[&status(200, &[("content-length", "2")]), b"ok"],
+                ),
+            ),
+            (4, ingest(GET)),
+            (
+                5,
+                emit(
+                    2,
+                    HEAD | BODY,
+                    0,
+                    &[&status(200, &[("content-length", len.as_str())]), &big],
+                ),
+            ),
+            (6, emit(1, RESET, 0, &[])),
+            (7, Call::Timer),
+            (8, emit(2, END, 0, &[])),
+            (9, Call::Timer),
+        ],
+    );
+}
+
+/// A goodbye whose answer cannot carry every byte still in the conn's pipe fails with F_LIMIT, as
+/// `hub::finish` fails it, instead of a CLOSE that drops those bytes and their end marks.
+#[test]
+fn a_goodbye_that_cannot_carry_the_pending_bytes_fails() {
+    let mut out = Reply::new();
+    let mut s = ServerSession::begin("", false, 1, &mut out).expect("begin");
+    let big = vec![b'b'; 40 << 20];
+    let len = big.len().to_string();
+    let head = status(200, &[("content-length", len.as_str())]);
+    let mut out = Reply::new();
+    s.ingest(2, GET, &mut out).expect("ingest");
+    let mut out = Reply::new();
+    s.emit(3, 1, HEAD | BODY, (0, 0), &[&head, &big], &mut out)
+        .expect("emit");
+    let mut out = Reply::new();
+    let fail = s
+        .emit(4, 0, CLOSE, (0, 0), &[], &mut out)
+        .expect_err("the goodbye answer cannot carry the pending bytes");
+    assert_eq!(fail.code(), busbar_plugin_sdk::fail::failed::F_LIMIT);
 }
