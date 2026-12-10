@@ -218,7 +218,7 @@ fn sealed_head_records_become_fillers_marked_sensitive_in_slot_order() {
     assert_eq!(value.len(), 7);
 
     let mut target = b"/x/submitted".to_vec();
-    let spans = crate::wire::seal_target(&mut target, &read.sealed_queries);
+    let spans = crate::wire::seal_target(&mut target, read.sealed_queries.iter().copied());
     assert_eq!(target, b"/x/submitted?key=xxxxx");
     assert_eq!(spans, [(17, 5)]);
 }

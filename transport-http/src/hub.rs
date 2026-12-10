@@ -1477,7 +1477,7 @@ impl Body for OutBody {
                 q.full = false;
                 events.push_back(Event::Writable(id));
             }
-            q.waker = Some(cx.waker().clone());
+            register_waker(&mut q.waker, cx.waker());
             return Poll::Pending;
         }
         if let Some(chunk) = q.pop() {

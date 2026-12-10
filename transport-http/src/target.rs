@@ -5,6 +5,8 @@
 //! never refused. Core hands the framer `H_PATH` (path and query as core stated them);
 //! this is the one place it becomes the bytes of a request line.
 
+use std::borrow::Cow;
+
 /// Why a target cannot be written.
 pub const REFUSED: &str = "a request target holds CR, LF or NUL";
 
@@ -32,6 +34,15 @@ fn is_dot_dot(seg: &[u8]) -> bool {
             .any(|d| seg.eq_ignore_ascii_case(d))
 }
 
+/// Whether the target is origin form and contains only bytes literal in both path and query, with no dots.
+fn literal_origin_form(target: &[u8]) -> bool {
+    target.starts_with(b"/")
+        && target.iter().all(|&b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b'/' | b'?' | b'&' | b'=' | b'-' | b'_' | b'~' | b':')
+        })
+}
+
 /// `target` as written on the request line, built in one pass into the one buffer it returns: no copy of the
 /// stated target (a query can carry a credential) is made on the way.
 ///
@@ -39,15 +50,13 @@ fn is_dot_dot(seg: &[u8]) -> bool {
 ///
 /// [`REFUSED`]: the target holds CR, LF or NUL.
 pub fn encode_target(target: &[u8]) -> Result<Vec<u8>, &'static str> {
-    // These bytes are literal in both path and query and cannot form a dot segment.
-    // Copy an already encoded origin-form target directly into its final allocation.
-    if target.starts_with(b"/")
-        && target.iter().all(|&b| {
-            b.is_ascii_alphanumeric()
-                || matches!(b, b'/' | b'?' | b'&' | b'=' | b'-' | b'_' | b'~' | b':')
-        })
-    {
-        return Ok(target.to_vec());
+    encode_target_borrowed(target).map(Cow::into_owned)
+}
+
+/// Like [`encode_target`], borrowing an already encoded literal origin-form target.
+pub(crate) fn encode_target_borrowed(target: &[u8]) -> Result<Cow<'_, [u8]>, &'static str> {
+    if literal_origin_form(target) {
+        return Ok(Cow::Borrowed(target));
     }
     if target.iter().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
         return Err(REFUSED);
@@ -117,5 +126,5 @@ pub fn encode_target(target: &[u8]) -> Result<Vec<u8>, &'static str> {
             }
         }
     }
-    Ok(out)
+    Ok(Cow::Owned(out))
 }

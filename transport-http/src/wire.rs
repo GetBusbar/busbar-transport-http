@@ -337,8 +337,11 @@ pub(crate) fn read_request_head(bytes: &[u8], drop_host: bool) -> Result<Request
 
 /// Appends the sealed query pairs to an encoded target, each as `name=` and a filler of the value's
 /// length, and returns where each filler sits (offset and length in the target), in slot order.
-pub(crate) fn seal_target(target: &mut Vec<u8>, queries: &[(&[u8], u32)]) -> Vec<(u32, u32)> {
-    if queries.is_empty() {
+pub(crate) fn seal_target<'a>(
+    target: &mut Vec<u8>,
+    queries: impl ExactSizeIterator<Item = (&'a [u8], u32)>,
+) -> Vec<(u32, u32)> {
+    if queries.len() == 0 {
         return Vec::new();
     }
     let mut spans = Vec::with_capacity(queries.len());
@@ -349,8 +352,8 @@ pub(crate) fn seal_target(target: &mut Vec<u8>, queries: &[(&[u8], u32)]) -> Vec
         target.extend_from_slice(name);
         target.push(b'=');
         let at = u32::try_from(target.len()).unwrap_or(u32::MAX);
-        target.resize(target.len() + *len as usize, FILLER);
-        spans.push((at, *len));
+        target.resize(target.len() + len as usize, FILLER);
+        spans.push((at, len));
     }
     spans
 }
