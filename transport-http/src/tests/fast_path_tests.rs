@@ -1039,6 +1039,7 @@ fn framing_heads() -> Vec<(&'static str, Vec<u8>)> {
             status(200, &[("content-length", "18446744073709551616")]),
         ),
         ("length 0", status(200, &[("content-length", "0")])),
+        ("length 00", status(200, &[("content-length", "00")])),
         ("length 1", status(200, &[("content-length", "1")])),
         ("length 5", status(200, &[("content-length", "5")])),
         (
@@ -2294,4 +2295,64 @@ fn bytes_held_while_a_fast_stream_is_open_stay_within_hypers_read_bound() {
         "bytes the fast path holds while a stream is open: {} (hyper reads at most {HYPER_READ_MAX})",
         s.fast_held()
     );
+}
+
+/// A RESET of a stream that is whole on the wire and waits for its END takes back only that stream's records
+/// (as the hub's abort does): the next stream's STREAM_WRITABLE, owed behind it, still leaves.
+#[test]
+fn golden_a_reset_of_a_finishing_stream_keeps_the_next_streams_records() {
+    let big = vec![b'b'; 300 * 1024];
+    let len = big.len().to_string();
+    golden(
+        "reset of a finishing stream",
+        "",
+        false,
+        &[
+            (2, ingest(GET)),
+            (
+                3,
+                emit(
+                    1,
+                    HEAD | BODY,
+                    0,
+                    &[&status(200, &[("content-length", "2")]), b"ok"],
+                ),
+            ),
+            (4, ingest(GET)),
+            (
+                5,
+                emit(
+                    2,
+                    HEAD | BODY,
+                    0,
+                    &[&status(200, &[("content-length", len.as_str())]), &big],
+                ),
+            ),
+            (6, emit(1, RESET, 0, &[])),
+            (7, Call::Timer),
+            (8, emit(2, END, 0, &[])),
+            (9, Call::Timer),
+        ],
+    );
+}
+
+/// A goodbye whose answer cannot carry every byte still in the conn's pipe fails with F_LIMIT, as
+/// `hub::finish` fails it, instead of a CLOSE that drops those bytes and their end marks.
+#[test]
+fn a_goodbye_that_cannot_carry_the_pending_bytes_fails() {
+    let mut out = Reply::new();
+    let mut s = ServerSession::begin("", false, 1, &mut out).expect("begin");
+    let big = vec![b'b'; 40 << 20];
+    let len = big.len().to_string();
+    let head = status(200, &[("content-length", len.as_str())]);
+    let mut out = Reply::new();
+    s.ingest(2, GET, &mut out).expect("ingest");
+    let mut out = Reply::new();
+    s.emit(3, 1, HEAD | BODY, (0, 0), &[&head, &big], &mut out)
+        .expect("emit");
+    let mut out = Reply::new();
+    let fail = s
+        .emit(4, 0, CLOSE, (0, 0), &[], &mut out)
+        .expect_err("the goodbye answer cannot carry the pending bytes");
+    assert_eq!(fail.code(), busbar_plugin_sdk::fail::failed::F_LIMIT);
 }

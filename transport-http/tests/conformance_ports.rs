@@ -58,3 +58,29 @@ fn a_port_drawn_twice_is_handed_out_once() {
     assert_eq!(got, "29997 29998", "the second port repeats the first");
     std::fs::remove_dir_all(&dir).expect("scratch removed");
 }
+
+/// wait_port (boot.sh) reports a subject served only while the subject lives: a port that accepts for another
+/// process after the subject died (a draw another process bound first) is not the subject serving.
+#[test]
+fn a_port_another_process_holds_is_not_the_subject_serving() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+    let port = listener.local_addr().expect("listener address").port();
+    let mut gone = Command::new("true").spawn().expect("true runs");
+    let pid = gone.id();
+    gone.wait().expect("true exits");
+    let out = Command::new("bash")
+        .arg("-c")
+        .arg(r#"eval "$(grep '^wait_port()' "$0")" && { wait_port "$1" "$2"; echo $?; }"#)
+        .arg(conformance("boot.sh"))
+        .arg(port.to_string())
+        .arg(pid.to_string())
+        .output()
+        .expect("bash runs");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "1",
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    drop(listener);
+}

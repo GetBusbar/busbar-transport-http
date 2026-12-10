@@ -270,6 +270,7 @@ fn a_minting_failure_exits_with_its_reason_never_a_panic() {
     for (key, date) in [
         (bogus.as_path(), "2026-12-01"),
         (ca_key.as_path(), "2026-13-01"),
+        (ca_key.as_path(), "2026-02-30"),
     ] {
         let out = mint(&dir, key, date);
         assert_eq!(
