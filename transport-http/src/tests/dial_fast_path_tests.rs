@@ -771,6 +771,7 @@ fn golden_request_heads_and_bodies() {
         P::Authority("peer.test"),
         P::Scheme("https"),
         P::SealedQuery("key", 5),
+        P::SealedQuery("token", 3),
         P::Line("accept", "*/*"),
         P::SealedPair("authorization", 12),
         P::Line("x-b", "2"),
@@ -788,6 +789,20 @@ fn golden_request_heads_and_bodies() {
     let odd_target = req("GET", "/a b/c%2F?q=1 2&r=é");
     let cases: Vec<(&str, Call)> = vec![
         ("sealed values", whole(&sealed_auth)),
+        (
+            "literal target with a query",
+            whole(&req("GET", "/s?a=1&b=2")),
+        ),
+        (
+            "sealed query with no plain query",
+            whole(&head(&[
+                P::Method("GET"),
+                P::Authority("peer.test"),
+                P::Path("/s"),
+                P::SealedQuery("key", 5),
+                P::SealedQuery("token", 3),
+            ])),
+        ),
         ("lines grouped, host kept", whole(&hosts)),
         ("no authority", whole(&no_authority)),
         ("a target encoded", whole(&odd_target)),

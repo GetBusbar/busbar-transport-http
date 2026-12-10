@@ -4,7 +4,30 @@
 //! The request target encoder, held against the URL parser 1.5.5's client serialised every upstream path with
 //! (ported from the old door tests, assertions unchanged).
 
-use crate::target::{encode_target, REFUSED};
+use std::borrow::Cow;
+
+use crate::target::{encode_target, encode_target_borrowed, REFUSED};
+
+#[test]
+fn the_encoder_borrows_only_its_literal_origin_form_fast_path() {
+    for literal in ["/", "//double//slash", "/AZaz09-_~:x?q=one&z=two"] {
+        let raw = literal.as_bytes();
+        let Cow::Borrowed(encoded) = encode_target_borrowed(raw).unwrap() else {
+            panic!("literal target did not borrow: {literal}");
+        };
+        assert!(std::ptr::eq(encoded, raw));
+    }
+    for (raw, expected) in [
+        ("/a/%2e%2e/é?q=1 2#fragment", "/%C3%A9?q=1%202"),
+        ("/already%20escaped", "/already%20escaped"),
+        ("relative", "/relative"),
+    ] {
+        let Cow::Owned(encoded) = encode_target_borrowed(raw.as_bytes()).unwrap() else {
+            panic!("target did not take the normalization path: {raw}");
+        };
+        assert_eq!(encoded, expected.as_bytes());
+    }
+}
 
 /// The request target uses the same percent encoding as the 1.5.5 client.
 #[test]

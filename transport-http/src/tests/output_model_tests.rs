@@ -1132,3 +1132,67 @@ fn a_failed_exchange_errors_its_request_body_out() {
         "the request body errors, it does not end"
     );
 }
+
+#[test]
+fn held_h2_final_data_keeps_one_waker_and_wakes_the_latest_task_on_end() {
+    use crate::hub::{Hub, OutBody, OutQueue};
+    use std::pin::Pin;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use std::task::{Context, Poll, Wake, Waker};
+
+    #[derive(Default)]
+    struct Task(AtomicUsize);
+
+    impl Wake for Task {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let mio = busbar_plugin_sdk::memio::MemIo::new();
+    let hub = Hub::new(mio.executor(), mio.labels());
+    let payload = b"last";
+    let len = payload.len() as u64;
+    let id = {
+        let mut st = hub.lock();
+        st.h2 = true;
+        st.open(Some(OutQueue::new(Some(len))), None, 1)
+    };
+    hub.queue(id, payload, len).unwrap();
+    let mut body = OutBody::new(hub.clone(), id, false);
+    let first = Arc::new(Task::default());
+    let first_waker = Waker::from(first.clone());
+    let same_task = Waker::from(first.clone());
+    let latest = Arc::new(Task::default());
+    let latest_waker = Waker::from(latest.clone());
+    assert!(first_waker.will_wake(&same_task));
+
+    for waker in [&first_waker, &same_task, &first_waker] {
+        let mut cx = Context::from_waker(waker);
+        assert!(http_body::Body::poll_frame(Pin::new(&mut body), &mut cx).is_pending());
+        assert_eq!(Arc::strong_count(&first), 4, "only one registration");
+    }
+    let mut cx = Context::from_waker(&latest_waker);
+    assert!(http_body::Body::poll_frame(Pin::new(&mut body), &mut cx).is_pending());
+    assert_eq!(
+        Arc::strong_count(&first),
+        3,
+        "previous registration dropped"
+    );
+    hub.end(id).unwrap();
+    assert_eq!(first.0.load(Ordering::Relaxed), 0);
+    assert_eq!(latest.0.load(Ordering::Relaxed), 1);
+
+    let Poll::Ready(Some(Ok(frame))) = http_body::Body::poll_frame(Pin::new(&mut body), &mut cx)
+    else {
+        panic!("END must release the final DATA");
+    };
+    assert_eq!(&frame.into_data().unwrap()[..], payload);
+    assert!(matches!(
+        http_body::Body::poll_frame(Pin::new(&mut body), &mut cx),
+        Poll::Ready(None)
+    ));
+}
