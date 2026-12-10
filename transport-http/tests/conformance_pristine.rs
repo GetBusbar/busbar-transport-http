@@ -140,7 +140,7 @@ fn h2spec_runs_every_group_at_its_default_timeout() {
         + 1..];
     assert!(
         tail.first().is_some_and(|w| w.starts_with('>')),
-        "h2spec is given a test group selection: {call}"
+        "h2spec must be given no test group selection (M3): {call}"
     );
     assert!(
         !text.contains("CONTROL_KNOWN"),

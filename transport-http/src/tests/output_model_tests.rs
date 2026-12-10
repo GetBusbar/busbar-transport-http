@@ -1090,6 +1090,23 @@ fn an_h2_204_writes_no_body() {
     assert_h2_answer_carries_no_content(h2_get(1), 204);
 }
 
+/// An HTTP/2 refusal of a HEAD request writes no DATA: a HEAD answer carries no content, the refusal's text
+/// included (as `head` answers it, RFC 9113 §8.1.1).
+#[test]
+fn an_h2_refusal_of_head_writes_no_body() {
+    let mut s = Served::begin("h2");
+    let mut opening = H2_OPENING.to_vec();
+    opening.extend(h2_head(1));
+    s.ingest(&opening);
+    s.emit(1, piece::REFUSE, 403, &[b"denied"]);
+    assert!(
+        frame_payloads(s.host.wire(), 0, 1)
+            .iter()
+            .all(|data| data.is_empty()),
+        "no DATA frame carries a byte"
+    );
+}
+
 /// A dialled exchange that fails with a reset errors its request body out: a body found gone would read as a
 /// clean end, and the pipe would close a cut request with END_STREAM.
 #[test]

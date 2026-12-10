@@ -18,7 +18,10 @@
 use std::pin::Pin;
 use std::task::{Context, Waker};
 
-use busbar_plugin_sdk::fail::{failed::F_PROTOCOL, refused, Fail};
+use busbar_plugin_sdk::fail::{
+    failed::{F_LIMIT, F_PROTOCOL},
+    refused, Fail,
+};
 use busbar_plugin_sdk::memio::records::{WireEnd, END_FAILED, WIRE_CONTROL, WIRE_PAYLOAD};
 use busbar_plugin_sdk::memio::{Ended, MemIo, MemLabels, MemStream, Shape};
 use busbar_plugin_sdk::typed::transport::{close, piece, Backlog, Sink};
@@ -97,6 +100,9 @@ pub(crate) struct Fast {
     events: Backlog,
     /// The stream whose STREAM_HEAD waits in `events`: the engine knows it once they are written.
     told_later: Option<u64>,
+    /// The streams whose records wait in `events`, each once: a RESET takes them back only when they are all
+    /// the reset stream's.
+    events_of: Vec<u64>,
     /// End marks this session states itself, written after the parts.
     ends: Vec<WireEnd>,
     /// Bytes that arrived while a stream was open: read once it is over. Wiped when read.
@@ -117,8 +123,17 @@ pub(crate) struct Fast {
     lines: Lines,
     /// A held head's records.
     held: Vec<u8>,
+    /// `lines` were read over since the held head was read (a later HEAD piece): END reads them again.
+    lines_stale: bool,
     /// The host's wall clock (Unix seconds) at this call: the `date` of a fast-path head that states none.
     pub(crate) wall: u64,
+}
+
+/// Notes that a record of `id` waits in the events.
+fn owe(events_of: &mut Vec<u64>, id: u64) {
+    if !events_of.contains(&id) {
+        events_of.push(id);
+    }
 }
 
 /// `id`'s stream among the one being answered and the finishing ones.
@@ -240,6 +255,7 @@ impl Fast {
             closing: false,
             events: Backlog::new(),
             told_later: None,
+            events_of: Vec::new(),
             ends: Vec::new(),
             pending: Vec::new(),
             piped: false,
@@ -250,6 +266,7 @@ impl Fast {
             buf: Vec::new(),
             lines: Lines::default(),
             held: Vec::new(),
+            lines_stale: false,
             wall: 0,
         }
     }
@@ -383,6 +400,7 @@ impl Fast {
         self.lines.shrink();
         if self.events.is_empty() {
             self.events = Backlog::new();
+            self.events_of.clear();
         }
     }
 
@@ -462,15 +480,18 @@ impl Fast {
             self.events
                 .head_with(id, whole, |n| req.write(bytes, tls, n))?;
             self.told_later = Some(id);
+            owe(&mut self.events_of, id);
             later = true;
         }
         if !body.is_empty() {
             if later || out.body(id, 0, body).is_err() {
                 self.events.body(id, 0, body)?;
+                owe(&mut self.events_of, id);
                 later = true;
             }
             if later || out.stream_end(id).is_err() {
                 self.events.stream_end(id)?;
+                owe(&mut self.events_of, id);
             }
         }
         Ok(())
@@ -479,6 +500,8 @@ impl Fast {
     /// The HEAD piece (`ServerSession::head`'s checks, in its order): the answer is given, or held.
     pub(crate) fn head(&mut self, stream: u64, whole: bool, bytes: &[u8]) -> Result<bool, Fail> {
         self.known(stream)?;
+        // The lines read here replace those of a head held until END.
+        self.lines_stale = true;
         let status = self.lines.read(bytes)?;
         #[cfg(test)]
         crate::hub::cost::walked_out(1);
@@ -501,13 +524,17 @@ impl Fast {
                     "a response head's status is outside 200..=599 (101 only answers an upgrade)",
                 )
             })?;
-        // The first `content-length` line, as a header map gives it.
+        // The first `content-length` line, as a header map gives it: empty when its digits are all zeros, as
+        // `ServerSession::head` reads it.
         let empty = {
             let (spans, _) = self.lines.split();
             let lines = HeadLines { head: bytes, spans };
             (0..lines.count())
                 .find(|&i| lines.name(i).eq_ignore_ascii_case(b"content-length"))
-                .is_some_and(|i| lines.value(i) == b"0")
+                .is_some_and(|i| {
+                    let value = lines.value(i);
+                    !value.is_empty() && value.iter().all(|byte| *byte == b'0')
+                })
         };
         let Some(s) = pick(&mut self.stream, &mut self.finishing, stream) else {
             return Ok(false);
@@ -535,6 +562,7 @@ impl Fast {
             self.held.zeroize();
             grow_wiped(&mut self.held, bytes.len());
             self.held.extend_from_slice(bytes);
+            self.lines_stale = false;
         } else {
             s.phase = Phase::Given {
                 status,
@@ -586,8 +614,11 @@ impl Fast {
         if let Phase::Held(status) = s.phase {
             s.phase = Phase::Given { status, held: true };
             s.wire.handed = true;
-            // Its lines again: a later HEAD piece refused as a conflict was read over them.
-            let _ = self.lines.read(&self.held);
+            // Its lines again when a later HEAD piece refused as a conflict was read over them.
+            if self.lines_stale {
+                let _ = self.lines.read(&self.held);
+                self.lines_stale = false;
+            }
         }
         if let Some(how) = s.wire.serializer.take() {
             if !s.wire.ended {
@@ -605,15 +636,15 @@ impl Fast {
     /// fails), a message already whole on the wire only ends failed.
     pub(crate) fn abort(&mut self, stream: u64) -> Result<(), Fail> {
         self.known(stream)?;
-        // What was told for it and not yet written is taken back (the records waiting behind a later
-        // stream's STREAM_HEAD are that stream's).
-        let current = self.stream.as_ref().is_some_and(|s| s.id == stream);
-        let mine = current || self.told_later.is_none_or(|t| t == stream);
+        // What was told for it and not yet written is taken back, when every record waiting is its own (the
+        // backlog cannot be split: records of another stream, such as the next stream's, are kept).
+        let mine = self.events_of.iter().all(|id| *id == stream);
         let Some(s) = pick(&mut self.stream, &mut self.finishing, stream) else {
             return Ok(());
         };
         if mine {
             self.events = Backlog::new();
+            self.events_of.clear();
             self.told_later = None;
         }
         match s.phase {
@@ -786,6 +817,7 @@ impl Fast {
                     self.labels.end(id, Ended::Failed(0));
                     if len != BodyLen::None {
                         let _ = self.events.reset(id, RESET_CANCEL, 0);
+                        owe(&mut self.events_of, id);
                     }
                     s.phase = Phase::Done;
                     s.queue = false;
@@ -801,6 +833,7 @@ impl Fast {
             if s.full {
                 s.full = false;
                 let _ = self.events.writable(id);
+                owe(&mut self.events_of, id);
             }
             if s.ended
                 && s.trailers.is_none()
@@ -953,6 +986,7 @@ impl Fast {
                 return Ok(false);
             }
             self.events = Backlog::new();
+            self.events_of.clear();
             if let Some(id) = self.told_later.take() {
                 if let Some(s) = self.this(id) {
                     s.wire.told = true;
@@ -997,6 +1031,7 @@ impl Fast {
                 (s.id, s.wire)
             })
             .collect();
+        self.events_of.clear();
         (std::mem::take(&mut self.events), wires)
     }
 
@@ -1047,6 +1082,7 @@ impl Fast {
     ) -> Result<(), Fail> {
         if call == Call::Ingest && !self.events.is_empty() && out.append(&self.events).is_ok() {
             self.events = Backlog::new();
+            self.events_of.clear();
             if let Some(id) = self.told_later.take() {
                 if let Some(s) = self.this(id) {
                     s.wire.told = true;
@@ -1068,6 +1104,13 @@ impl Fast {
             ));
         }
         if call == Call::Goodbye {
+            // `hub::finish`'s rule: a goodbye answer carries all pending output, or the call fails.
+            if left.full {
+                return Err(Fail::failed_because(
+                    F_LIMIT,
+                    "the goodbye answer cannot fit all pending output",
+                ));
+            }
             self.goodbye(revoked);
         }
         let mut ends_left = false;
@@ -1085,6 +1128,13 @@ impl Fast {
         let closed = self.over && !unfinished && left.held == 0;
         match call {
             Call::Goodbye => {
+                if ends_left {
+                    return Err(Fail::failed_because(
+                        F_LIMIT,
+                        "the goodbye answer cannot fit all stream end marks",
+                    ));
+                }
+                // Nothing is called on the session after its goodbye: the answer ends the conn.
                 out.close(close::GRACEFUL)?;
             }
             _ => {

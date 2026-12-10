@@ -67,8 +67,11 @@ fn summary(failed: &[&str]) -> String {
 
 /// Runs `tf_probe_na` over `table` and `log` (written to a temporary directory) for profile 0 of `script`.
 fn judge(table: &str, script: &str, log: &str) -> Vec<(String, String)> {
+    // One directory per call: the tests run on parallel threads of one process and share script names.
+    static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
-        "tf-probe-na-{}-{}",
+        "tf-probe-na-{}-{}-{call}",
         std::process::id(),
         script.replace('.', "-")
     ));
