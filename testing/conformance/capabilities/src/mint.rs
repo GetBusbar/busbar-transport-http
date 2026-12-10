@@ -58,6 +58,17 @@ pub fn date(text: &str) -> Result<(i32, u8, u8), String> {
     if !(1..=12).contains(&m) || !(1..=31).contains(&d) || !(1970..=9999).contains(&y) {
         return Err(bad());
     }
+    // A day the month does not have is refused here: rcgen's date_time_ymd panics on it.
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let days = match m {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    if d > days {
+        return Err(bad());
+    }
     Ok((y, m, d))
 }
 

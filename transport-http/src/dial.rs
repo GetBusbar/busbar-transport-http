@@ -1410,7 +1410,10 @@ impl Dial {
                 },
             );
         }
-        acc.zeroize();
+        // Only the bytes held are wiped (every byte ever held was wiped so), not the whole capacity, which
+        // stays at the largest read the conn has seen.
+        acc.as_mut_slice().zeroize();
+        acc.clear();
         self.acc = acc;
         match r {
             Err(()) => Outcome::Fail,

@@ -1,5 +1,6 @@
 # Sourced by tlsfuzzer.sh (and its tests, transport-http/tests/tlsfuzzer_deal.rs and tlsfuzzer_lab.rs): the launcher's
-# selection functions, tf_map, tf_reason, tf_args and tf_deal, and its grading: tf_tally, tf_probe_na, tf_checks_explained.
+# selection functions, tf_map, tf_entries, tf_glob, tf_reason, tf_args and tf_deal, and its grading: tf_tally, tf_probe_na,
+# tf_probe_end, tf_checks_explained.
 # Shell and jq only.
 #
 # tf_map <lab dir>: the JSON map from the test credentials upstream's entries name (tlslite-ng's tests/*.pem; `srv:` for
