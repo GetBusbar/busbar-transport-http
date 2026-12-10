@@ -757,13 +757,13 @@ impl Fast {
                 let src = if held { &self.held[..] } else { head };
                 let more = (src.len() + HEAD_ROOM).saturating_sub(self.buf.len());
                 grow_wiped(&mut self.buf, more);
-                let (spans, seen) = self.lines.split();
+                let (spans, groups) = self.lines.split();
                 Some((
                     h1::encode_head(
                         &mut self.buf,
                         status,
                         &HeadLines { head: src, spans },
-                        seen,
+                        groups,
                         len,
                         s.head_method,
                         self.wall,
@@ -780,13 +780,13 @@ impl Fast {
                 body = (!text.is_empty()).then_some(text);
                 let more = HEAD_ROOM.saturating_sub(self.buf.len());
                 grow_wiped(&mut self.buf, more);
-                let (_, seen) = self.lines.split();
+                let (_, groups) = self.lines.split();
                 Some((
                     h1::encode_head(
                         &mut self.buf,
                         status,
                         &RefusalLines,
-                        seen,
+                        groups,
                         len,
                         s.head_method,
                         self.wall,

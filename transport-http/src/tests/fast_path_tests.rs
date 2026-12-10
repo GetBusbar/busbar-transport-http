@@ -2353,3 +2353,79 @@ fn a_goodbye_that_cannot_carry_the_pending_bytes_fails() {
         .expect_err("the goodbye answer cannot carry the pending bytes");
     assert_eq!(fail.code(), busbar_plugin_sdk::fail::failed::F_LIMIT);
 }
+
+/// Many distinct and interleaved repeated response fields preserve first-seen name order and
+/// per-name value order identically to hyper, while grouping in O(N) name lookups.
+#[test]
+fn many_distinct_and_repeated_response_headers_group_linearly_and_match_hyper() {
+    let mut owned: Vec<(String, String)> = Vec::new();
+    for i in 0..100 {
+        owned.push((format!("x-hdr-{i}"), format!("v-{i}")));
+        if i % 25 == 0 {
+            owned.push(("set-cookie".to_string(), format!("c={i}")));
+        }
+        if i == 10 {
+            owned.push(("x-hdr-0".to_string(), "v-0-second".to_string()));
+            owned.push(("connection".to_string(), "keep-alive".to_string()));
+        }
+        if i == 50 {
+            owned.push(("connection".to_string(), "x-custom".to_string()));
+            owned.push(("x-hdr-0".to_string(), "v-0-third".to_string()));
+        }
+    }
+    owned.push(("content-length".to_string(), "2".to_string()));
+    let pairs_ref: Vec<(&str, &str)> = owned
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let head = status(200, &pairs_ref);
+    golden(
+        "many-distinct-and-repeated-headers",
+        "",
+        false,
+        &[
+            (2, ingest(GET)),
+            (3, emit(1, HEAD | BODY | END, 0, &[&head, b"ok"])),
+        ],
+    );
+
+    // Direct O(N) lookup bound check on `h1::encode_head`.
+    struct CountingLines<'a> {
+        rows: &'a [(String, String)],
+        name_calls: std::cell::Cell<usize>,
+    }
+    impl crate::h1::LineSet for CountingLines<'_> {
+        fn count(&self) -> usize {
+            self.rows.len()
+        }
+        fn name(&self, i: usize) -> &[u8] {
+            self.name_calls.set(self.name_calls.get() + 1);
+            self.rows[i].0.as_bytes()
+        }
+        fn value(&self, i: usize) -> &[u8] {
+            self.rows[i].1.as_bytes()
+        }
+    }
+    let counting = CountingLines {
+        rows: &owned,
+        name_calls: std::cell::Cell::new(0),
+    };
+    let mut dst = Vec::new();
+    let mut groups = crate::h1::NameGroups::default();
+    crate::h1::encode_head(
+        &mut dst,
+        http::StatusCode::OK,
+        &counting,
+        &mut groups,
+        crate::h1::BodyLen::Known(2),
+        false,
+        1_700_000_000,
+    )
+    .expect("encoded");
+    let visits = counting.name_calls.get();
+    assert!(
+        visits <= owned.len() * 4,
+        "expected linear field grouping visits, got {visits} for {} fields",
+        owned.len()
+    );
+}
