@@ -189,8 +189,18 @@ fn date_value(value: &[u8]) -> &[u8] {
     if value == SUPPLIED_DATE {
         value
     } else {
+        made_date(value);
         DATE_MASK
     }
+}
+
+/// A date the plugin or hyper made reads a clock: never the epoch an unset (zero) wall clock gives, which is the
+/// placeholder's own value, so masking alone could not tell the two apart.
+fn made_date(value: &[u8]) {
+    assert_ne!(
+        value, DATE_MASK,
+        "a date the plugin made is the epoch: the host's wall clock was not read"
+    );
 }
 
 /// The HTTP/2 client connection preface.
@@ -483,6 +493,7 @@ fn heads(bytes: &mut Vec<u8>) -> bool {
                 .filter(|from| bytes.get(*from..eol) != Some(SUPPLIED_DATE));
             line = match value {
                 Some(from) => {
+                    made_date(bytes.get(from..eol).unwrap_or_default());
                     bytes.splice(from..eol, DATE_MASK.iter().copied());
                     masked = true;
                     from + DATE_MASK.len() + 2
