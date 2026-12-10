@@ -676,7 +676,7 @@ impl ClientSession {
         // Sealed query values: `name=` and a filler in the target, their places stated to the serializer.
         let mut target = target::encode_target(head.path)
             .map_err(|e| Fail::refused_because(refused::R_INVALID, e))?;
-        let sealed = wire::seal_target(&mut target, &head.sealed_queries);
+        let sealed = wire::seal_target(&mut target, head.sealed_queries.iter().copied());
         let uri = self.uri(&head, target)?;
         // HTTP/2 states the authority itself: a `host` line was kept aside when the head was read.
         if !self.h2 {
