@@ -61,6 +61,7 @@ fn pairs(lines: &[(&str, &str)]) -> Vec<u8> {
 }
 
 /// One call as core makes it.
+#[derive(Clone)]
 enum Call {
     Ingest(Vec<u8>),
     Eof,
@@ -1439,7 +1440,7 @@ fn golden_request_content_lengths() {
         ("body on a head", b"HEAD /x HTTP/1.1\r\nhost: t\r\ncontent-length: 5\r\n\r\nhello".to_vec()),
         ("no length, bytes after", b"GET /x HTTP/1.1\r\nhost: t\r\n\r\nhello".to_vec()),
         ("binary body", b"POST /x HTTP/1.1\r\nhost: t\r\ncontent-length: 6\r\n\r\n\x00\r\n\xff\r\n".to_vec()),
-        ("body that looks like a request", b"POST /x HTTP/1.1\r\nhost: t\r\ncontent-length: 36\r\n\r\nGET /y HTTP/1.1\r\nhost: t\r\n\r\nxxxx".to_vec()),
+        ("body that looks like a request", b"POST /x HTTP/1.1\r\nhost: t\r\ncontent-length: 32\r\n\r\nGET /y HTTP/1.1\r\nhost: t\r\n\r\nxxxx".to_vec()),
     ];
     for (name, request) in cases {
         serves(&format!("length {name}"), &request);
@@ -2178,6 +2179,7 @@ fn golden_resets_refusals_and_closes_in_every_position() {
         ),
     ];
     for (name, steps) in positions {
+        let second = on_stream_two(&steps);
         let mut script = vec![(2, ingest(GET))];
         script.extend(steps);
         script.push((30, Call::Timer));
@@ -2189,32 +2191,27 @@ fn golden_resets_refusals_and_closes_in_every_position() {
             (2, emit(1, HEAD | BODY | END, 0, &[&ok, b"ok"])),
             (3, ingest(GET)),
         ];
-        for (at, c) in steps_to_stream_two(name) {
-            script.push((at, c));
-        }
+        script.extend(second);
         script.push((30, Call::Timer));
         golden(&format!("{name} (second)"), "", false, &script);
     }
 }
 
-/// `positions`' steps for stream 2: the same names, rebuilt for the conn's second stream.
-fn steps_to_stream_two(name: &str) -> Vec<(u64, Call)> {
-    let ok = status(200, &[("content-length", "2")]);
-    let chunked = status(200, &[]);
-    match name {
-        n if n.starts_with("refuse") => vec![
-            (4, emit(2, REFUSE, 503, &[b"no"])),
-            (5, emit(2, END, 0, &[])),
-        ],
-        n if n.starts_with("reset") => vec![
-            (4, emit(2, HEAD | BODY, 0, &[&chunked, b"a"])),
-            (5, emit(2, RESET, 0, &[])),
-        ],
-        n if n.starts_with("close") => {
-            vec![(4, emit(2, HEAD, 0, &[&ok])), (5, emit(0, CLOSE, 0, &[]))]
-        }
-        _ => vec![(4, emit(2, HEAD | BODY | END, 0, &[&ok, b"ok"]))],
-    }
+/// `positions`' own steps rebuilt for the conn's second stream: every stream they name moves up by one (stream 0,
+/// the conn, stays), and every call one stated time later, after the first request's call.
+fn on_stream_two(steps: &[(u64, Call)]) -> Vec<(u64, Call)> {
+    steps
+        .iter()
+        .map(|(at, c)| {
+            let c = match c {
+                Call::Emit(stream, pieces, arg, blobs) if *stream != 0 => {
+                    Call::Emit(stream + 1, *pieces, *arg, blobs.clone())
+                }
+                other => other.clone(),
+            };
+            (at + 1, c)
+        })
+        .collect()
 }
 
 #[test]
