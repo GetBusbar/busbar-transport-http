@@ -25,6 +25,8 @@
 //! connection does after the answer (a byte past the answer on an idle conn, the end of the conn). A failure
 //! is hyper's: STREAM_RESET with RESET_PROTOCOL, and the conn is over.
 
+use std::borrow::Cow;
+
 use busbar_plugin_sdk::fail::{
     failed::{F_LIMIT, F_PROTOCOL},
     refused, Fail,
@@ -35,7 +37,7 @@ use busbar_plugin_sdk::memio::records::{
 use busbar_plugin_sdk::memio::{Ended, MemIo, MemLabels, MemStream, Shape};
 use busbar_plugin_sdk::typed::transport::{close, piece as pc, Backlog, Head, HeadWrite, Name};
 use busbar_plugin_sdk::typed::Full;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::fast::{grow_wiped, put, wipe_free, HOLD_MAX};
 use crate::hub::{Call, Wire, HIGH_WATER, RESET_PROTOCOL, RESET_TIMEOUT};
@@ -941,19 +943,20 @@ impl Dial {
             }
         }
         let method = at(head, req.method);
-        let mut target = target::encode_target(at(head, req.path)).ok()?;
-        let spans = if self.queries.is_empty() {
-            Vec::new()
-        } else {
-            let qs: Vec<(&[u8], u32)> = self
-                .queries
-                .iter()
-                .map(|(name, len)| (at(head, *name), *len))
-                .collect();
-            wire::seal_target(&mut target, &qs)
+        let mut owned_target = None;
+        let (target, spans) = match target::encode_target_borrowed(at(head, req.path)).ok()? {
+            Cow::Borrowed(path) if self.queries.is_empty() => (path, Vec::new()),
+            encoded => {
+                let target = owned_target.insert(Zeroizing::new(encoded.into_owned()));
+                let queries = self
+                    .queries
+                    .iter()
+                    .map(|(name, len)| (at(head, *name), *len));
+                let spans = wire::seal_target(target, queries);
+                (target.as_slice(), spans)
+            }
         };
-        if !h1::plain_target(&target) {
-            target.zeroize();
+        if !h1::plain_target(target) {
             return None;
         }
         #[cfg(test)]
@@ -1034,7 +1037,7 @@ impl Dial {
             buf.extend_from_slice(b"connection: keep-alive\r\n");
         }
         buf.extend_from_slice(b"\r\n");
-        target.zeroize();
+        drop(owned_target);
 
         let id = self.highest + 1;
         self.highest = id;
