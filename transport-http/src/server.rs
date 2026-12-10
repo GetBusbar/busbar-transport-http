@@ -1254,11 +1254,18 @@ impl ServerSession {
         let unanswered = (arg & REFUSE_HEAD_SENT == 0)
             .then(|| st.served(stream).and_then(Option::take))
             .flatten();
-        if unanswered.is_none() {
+        let Some(served) = unanswered else {
             drop(st);
             return self.hub.abort_refused(stream, arg);
-        }
-        st.body(stream, OutQueue::whole(Bytes::copy_from_slice(text)));
+        };
+        // HTTP/2 writes no DATA for an answer to HEAD (RFC 9113 §8.1.1): the refusal leaves as HEADERS with
+        // END_STREAM. HTTP/1.1's serializer drops the body of an answer to HEAD itself.
+        let body = if st.h2_server && served.head_method {
+            OutQueue::empty()
+        } else {
+            OutQueue::whole(Bytes::copy_from_slice(text))
+        };
+        st.body(stream, body);
         let mut resp = Response::new(OutBody::new(self.hub.clone(), stream, true));
         *resp.status_mut() = status;
         resp.headers_mut().insert(
