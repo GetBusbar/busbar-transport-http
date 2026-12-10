@@ -256,12 +256,80 @@ pub(crate) fn parse_request(bytes: &[u8]) -> Option<Request> {
     (whole == u64::try_from(bytes.len()).ok()?).then_some(taken)
 }
 
+const GROUP_NONE: u32 = u32::MAX;
+
+/// Reusable O(N) field-name grouping index for HTTP/1.1 response encoding: preserves first-seen
+/// name order and per-name value order without heap allocations once warmed.
+#[derive(Default)]
+pub(crate) struct NameGroups {
+    buckets: Vec<u32>,
+    heads: Vec<(u32, u32)>,
+    next: Vec<u32>,
+}
+
+impl NameGroups {
+    fn shrink(&mut self) {
+        self.buckets = Vec::new();
+        self.heads = Vec::new();
+        self.next = Vec::new();
+    }
+
+    fn build(&mut self, lines: &impl LineSet) {
+        let n = lines.count();
+        self.heads.clear();
+        self.next.clear();
+        if n == 0 {
+            return;
+        }
+        if n == 1 {
+            self.heads.push((0, 0));
+            self.next.push(GROUP_NONE);
+            return;
+        }
+        self.next.resize(n, GROUP_NONE);
+        let cap = n.saturating_mul(2).max(16).next_power_of_two();
+        self.buckets.clear();
+        self.buckets.resize(cap, GROUP_NONE);
+        let mask = cap - 1;
+        for i in 0..n {
+            let name = lines.name(i);
+            let mut slot = (name_hash(name) as usize) & mask;
+            loop {
+                let entry = self.buckets[slot];
+                if entry == GROUP_NONE {
+                    let group_idx = self.heads.len() as u32;
+                    self.buckets[slot] = group_idx;
+                    self.heads.push((i as u32, i as u32));
+                    break;
+                }
+                let (first, last) = &mut self.heads[entry as usize];
+                if lines.name(*first as usize).eq_ignore_ascii_case(name) {
+                    self.next[*last as usize] = i as u32;
+                    *last = i as u32;
+                    break;
+                }
+                slot = (slot + 1) & mask;
+            }
+        }
+    }
+}
+
+/// FNV-1a 64-bit hash over an ASCII-lowercased header field name.
+fn name_hash(name: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in name {
+        h ^= u64::from(b.to_ascii_lowercase());
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
 /// The lines of an engine's response head, read in one walk: (name, value) offsets into its records.
 #[derive(Default)]
 pub(crate) struct Lines {
     spans: Vec<[u32; 4]>,
-    /// The grouping walk's marks, kept with the lines so neither is made per response.
-    seen: Vec<bool>,
+    /// The reusable grouping index, kept with the lines so neither is made per response.
+    groups: NameGroups,
 }
 
 /// The lines a head is encoded with.
@@ -363,12 +431,12 @@ impl Lines {
     /// Gives back what the tables grew to (the idle notice).
     pub(crate) fn shrink(&mut self) {
         self.spans = Vec::new();
-        self.seen = Vec::new();
+        self.groups.shrink();
     }
 
-    /// The lines and the marks, apart.
-    pub(crate) fn split(&mut self) -> (&[[u32; 4]], &mut Vec<bool>) {
-        (&self.spans, &mut self.seen)
+    /// The lines and the grouping index, apart.
+    pub(crate) fn split(&mut self) -> (&[[u32; 4]], &mut NameGroups) {
+        (&self.spans, &mut self.groups)
     }
 }
 
@@ -399,6 +467,7 @@ pub(crate) struct Head {
 }
 
 /// hyper refused to encode the head (its `new_user_header`): nothing is written for it.
+#[derive(Debug)]
 pub(crate) struct Refused;
 
 /// The last second `httpdate` renders (`9999-12-31T23:59:59Z`): a later host reading states that.
@@ -436,7 +505,7 @@ pub(crate) fn encode_head(
     dst: &mut Vec<u8>,
     status: StatusCode,
     lines: &impl LineSet,
-    seen: &mut Vec<bool>,
+    groups: &mut NameGroups,
     body: BodyLen,
     head_method: bool,
     date_second: u64,
@@ -465,13 +534,8 @@ pub(crate) fn encode_head(
     let mut must_write_chunked = false;
     let mut prev_len: Option<u64> = None;
 
-    let n = lines.count();
-    seen.clear();
-    seen.resize(n, false);
-    for i in 0..n {
-        if seen.get(i).copied().unwrap_or(true) {
-            continue;
-        }
+    groups.build(lines);
+    for &(first, _) in &groups.heads {
         // A new name: the line of the one before it ends.
         if is_name_written {
             dst.extend_from_slice(if must_write_chunked {
@@ -481,7 +545,7 @@ pub(crate) fn encode_head(
             });
         }
         is_name_written = false;
-        let name = lines.name(i);
+        let name = lines.name(first as usize);
         let is = |want: &str| name.eq_ignore_ascii_case(want.as_bytes());
         let (cl, te, conn, dt, tr) = (
             is("content-length"),
@@ -490,14 +554,10 @@ pub(crate) fn encode_head(
             is("date"),
             is("trailer"),
         );
-        for k in i..n {
-            let Some(mark) = seen.get_mut(k) else {
-                continue;
-            };
-            if *mark || !lines.name(k).eq_ignore_ascii_case(name) {
-                continue;
-            }
-            *mark = true;
+        let mut cur = first;
+        while cur != GROUP_NONE {
+            let k = cur as usize;
+            cur = groups.next[k];
             let value = lines.value(k);
             if cl {
                 if wrote_len && !is_name_written {
