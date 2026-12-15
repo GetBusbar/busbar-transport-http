@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use busbar_plugin_sdk::fail::{refused::R_CONFIG, Fail};
 use serde::Deserialize;
+use sonic_rs::error::Category;
 use sonic_rs::{JsonValueTrait, Value};
 
 /// `advanced.upstream_h2_prior_knowledge`.
@@ -107,6 +108,56 @@ fn count(key: &str, raw: Option<Value>, default: u64) -> Result<u64, Fail> {
     }
 }
 
+/// Maximum JSON container nesting depth accepted in settings documents (matches `busbar_plugin_sdk::json::MAX_JSON_DEPTH`).
+const MAX_JSON_DEPTH: usize = 128;
+
+/// Returns `true` when `bytes` nests `{` or `[` deeper than `max` outside quoted strings.
+fn exceeds_max_depth(bytes: &[u8], max: usize) -> bool {
+    let mut depth: usize = 0;
+    let mut i = 0;
+    while let Some(&b) = bytes.get(i) {
+        match b {
+            b'"' => {
+                i += 1;
+                while let Some(&c) = bytes.get(i) {
+                    if c == b'"' {
+                        i += 1;
+                        break;
+                    }
+                    if c == b'\\' {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+            b'{' | b'[' => {
+                depth += 1;
+                if depth > max {
+                    return true;
+                }
+            }
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Input-free reason for a `sonic_rs` failure so raw parser excerpts never leak settings text.
+fn json_error_reason(e: &sonic_rs::Error) -> &'static str {
+    match e.classify() {
+        Category::Io => "io error while deserializing JSON",
+        Category::Eof => "EOF while parsing JSON",
+        Category::NotFound => "JSON member not found",
+        Category::TypeUnmatched => "JSON value does not match the expected settings schema",
+        Category::Syntax => "invalid JSON syntax",
+        _ => "invalid JSON settings",
+    }
+}
+
 /// Reads `bytes` (empty or blank = `{}`) and validates it.
 ///
 /// # Errors
@@ -123,9 +174,15 @@ pub fn load(bytes: &[u8]) -> Result<Settings, Fail> {
             "settings: the document must be an object".to_owned(),
         ));
     }
+    if exceeds_max_depth(bytes, MAX_JSON_DEPTH) {
+        return Err(refuse(format!(
+            "settings: JSON nesting exceeds {MAX_JSON_DEPTH} (keys: {H2_PRIOR_KNOWLEDGE}, {HTTP1_ONLY}, {REQUEST_TIMEOUT_SECS}, {BODY_MAX_BYTES}; flags are true or false)"
+        )));
+    }
     let bag: Bag = sonic_rs::from_slice(bytes).map_err(|e| {
         refuse(format!(
-            "settings: {e} (keys: {H2_PRIOR_KNOWLEDGE}, {HTTP1_ONLY}, {REQUEST_TIMEOUT_SECS}, {BODY_MAX_BYTES}; flags are true or false)"
+            "settings: {} (keys: {H2_PRIOR_KNOWLEDGE}, {HTTP1_ONLY}, {REQUEST_TIMEOUT_SECS}, {BODY_MAX_BYTES}; flags are true or false)",
+            json_error_reason(&e)
         ))
     })?;
     let secs = count(
