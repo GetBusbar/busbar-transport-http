@@ -863,6 +863,53 @@ fn golden_request_heads_and_bodies() {
             "a post with an empty body",
             emit(0, HEAD | BODY | END, 0, &[&post("/p", 0), b""]),
         ),
+        (
+            "a whole request with content-length 0",
+            whole(&head(&[
+                P::Method("GET"),
+                P::Path("/cl0"),
+                P::Authority("peer.test"),
+                P::Line("content-length", "0"),
+            ])),
+        ),
+        (
+            "a whole request with a non-zero content-length",
+            whole(&head(&[
+                P::Method("GET"),
+                P::Path("/cl5"),
+                P::Authority("peer.test"),
+                P::Line("content-length", "5"),
+            ])),
+        ),
+        (
+            "a whole request with duplicate content-length",
+            whole(&head(&[
+                P::Method("GET"),
+                P::Path("/cldup"),
+                P::Authority("peer.test"),
+                P::Line("content-length", "0"),
+                P::Line("content-length", "0"),
+            ])),
+        ),
+        (
+            "a whole request with conflicting content-length",
+            whole(&head(&[
+                P::Method("GET"),
+                P::Path("/clconflict"),
+                P::Authority("peer.test"),
+                P::Line("content-length", "0"),
+                P::Line("content-length", "5"),
+            ])),
+        ),
+        (
+            "a whole request with malformed content-length",
+            whole(&head(&[
+                P::Method("GET"),
+                P::Path("/clbad"),
+                P::Authority("peer.test"),
+                P::Line("content-length", "abc"),
+            ])),
+        ),
         ("a whole post stating a length", whole(&post("/p", 3))),
         (
             "a post with no length",
@@ -1235,6 +1282,84 @@ fn golden_bytes_that_arrive_after_the_request_ceiling() {
                 (SECOND + 2, Call::Eof),
                 (SECOND + 3, Call::Timer),
             ],
+        );
+    }
+}
+
+/// Head-only (`whole`) requests still validate `content-length` in `dial::take`:
+/// a single `content-length: 0` stays on the fast path, while duplicate, non-zero,
+/// or malformed `content-length` lines fall back to hyper instead of being emitted
+/// verbatim onto a keep-alive wire.
+#[test]
+fn whole_request_content_length_fast_path_rejects_duplicate_mismatched_and_malformed() {
+    let mut out = Reply::new();
+    let mut s = ClientSession::begin("", false, Settings::default(), 1, &mut out).expect("begin");
+    let valid_zero = head(&[
+        P::Method("GET"),
+        P::Path("/ok"),
+        P::Authority("peer.test"),
+        P::Line("content-length", "0"),
+    ]);
+    let _ = cost::take();
+    let ans = call(&mut s, 2, &whole(&valid_zero));
+    assert!(!ans.starts_with("FAIL"), "{ans}");
+    let c = cost::take();
+    assert_eq!(
+        (c.hub_locks, c.outbound_head_walks),
+        (0, 1),
+        "single content-length: 0 on a whole request must take the fast path: {c:?}"
+    );
+    let _ = call(&mut s, 3, &ingest(OK));
+
+    for (label, bad_head) in [
+        (
+            "duplicate content-length",
+            head(&[
+                P::Method("GET"),
+                P::Path("/dup"),
+                P::Authority("peer.test"),
+                P::Line("content-length", "0"),
+                P::Line("content-length", "0"),
+            ]),
+        ),
+        (
+            "conflicting content-length",
+            head(&[
+                P::Method("GET"),
+                P::Path("/conflict"),
+                P::Authority("peer.test"),
+                P::Line("content-length", "0"),
+                P::Line("content-length", "5"),
+            ]),
+        ),
+        (
+            "non-zero content-length on bodyless whole request",
+            head(&[
+                P::Method("GET"),
+                P::Path("/nonzero"),
+                P::Authority("peer.test"),
+                P::Line("content-length", "5"),
+            ]),
+        ),
+        (
+            "malformed content-length",
+            head(&[
+                P::Method("GET"),
+                P::Path("/bad"),
+                P::Authority("peer.test"),
+                P::Line("content-length", "abc"),
+            ]),
+        ),
+    ] {
+        let mut out = Reply::new();
+        let mut s =
+            ClientSession::begin("", false, Settings::default(), 1, &mut out).expect("begin");
+        let _ = cost::take();
+        let _ = call(&mut s, 2, &whole(&bad_head));
+        let c = cost::take();
+        assert!(
+            c.hub_locks > 0 && c.outbound_head_walks == 2,
+            "{label}: fast path must bail out to hyper instead of emitting raw header lines: {c:?}"
         );
     }
 }
