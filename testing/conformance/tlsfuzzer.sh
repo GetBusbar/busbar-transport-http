@@ -55,7 +55,7 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 90 -subj /CN=tlsfuzzer-lab-clien
 # A minting failure is recorded, never fatal: the entries that need these credentials become a LAB GAP (tf_reason) on
 # the one shard tf_deal gives them, and every other entry runs.
 SGAPS='{}'
-if ! mint_err=$("${BUSBAR_CARGO:-cargo}" run --quiet --locked -p busbar-conformance-capabilities --bin busbar-conformance-mint -- \
+if ! mint_err=$("${BUSBAR_CARGO:-cargo}" run --quiet --locked --manifest-path "$(dirname "$0")/capabilities/Cargo.toml" --bin busbar-conformance-mint -- \
     "$S/ca.pem" "$S/ca.key" "$S/c-mldsa65" "$S/s-mldsa65" "$NAME" "$(date -u +%Y-%m-%d)" "$(date -u -d '+90 days' +%Y-%m-%d)" 2>&1 >/dev/null); then
   rm -rf "$S/c-mldsa65.pem" "$S/c-mldsa65.key" "$S/s-mldsa65"
   SGAPS=$(jq -cn --arg r "LAB GAP: the ML-DSA-65 lab credentials could not be minted: $(tail -c 600 <<< "$mint_err" | tr '\n\t' '  ')" '{mldsa65: $r}')

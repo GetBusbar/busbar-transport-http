@@ -6,6 +6,8 @@
 //! and `<server dir>/cert.pem` and `key.pem` (profile 14's server certificate). Any failure exits 1 with the reason on
 //! stderr; the launcher then removes any partial output and records the entries that need them as a LAB GAP.
 
+#![forbid(unsafe_code)]
+
 use std::path::Path;
 use std::process::ExitCode;
 

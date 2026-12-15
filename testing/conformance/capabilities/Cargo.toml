@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
+[workspace]
+
 [package]
 name = "busbar-conformance-capabilities"
 version = "0.1.0"
 publish = false            # conformance tooling run by testing/conformance/, never shipped
 edition = "2021"
-rust-version.workspace = true
+rust-version = "1.98"
 description = "Conformance tooling: refuses suites whose isolated runtime was not provisioned, and mints the lab's ML-DSA-65 credentials."
 license = "Apache-2.0"
 
@@ -18,11 +20,11 @@ name = "busbar-conformance-mint"
 path = "src/mint_main.rs"
 
 [dependencies]
-serde_json = { workspace = true }
-base64 = { workspace = true }
+serde_json = { version = "1", features = ["arbitrary_precision"] }
+base64 = "0.22"
 # The engine's minter: busbar-crypto-backend mints with rcgen 0.14 over aws-lc-rs (features crypto, aws_lc_rs, pem).
-# ML-DSA exists in rcgen only over aws-lc-rs (PKCS_ML_DSA_65, PqdsaKeyPair).
-rcgen = { workspace = true, features = ["aws_lc_rs", "pem"] }
+# ML-DSA exists in rcgen only over aws-lc-rs (PKCS_ML_DSA_65, PqdsaKeyPair). No ring feature.
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "aws_lc_rs", "pem"] }
 
-[lints]
-workspace = true
+[lints.rust]
+unsafe_code = "forbid"
