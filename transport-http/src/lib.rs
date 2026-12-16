@@ -120,7 +120,7 @@ impl Transport for Http {
     fn begin(&self, cx: Ctx<'_>, conn: &Conn<'_>, out: &mut Wire<'_, '_>) -> Result<Session, Fail> {
         let now = cx.services().mono_ns();
         let alpn = conn.alpn();
-        let tls = !alpn.is_empty() || !conn.sni().is_empty();
+        let tls = carried_by_tls(alpn, conn.sni(), conn.tls_peer_cert());
         match conn.role() {
             Role::Server => ServerSession::begin(alpn, tls, now, out).map(Session::Server),
             Role::Client => {
@@ -213,6 +213,14 @@ impl Transport for Http {
 }
 
 busbar_plugin_sdk::typed_plugin!(Transport, Http, former_names: "http");
+
+/// Whether core's TLS carried the conn (its requests' scheme is https). The SDK's `Conn` states no TLS bit, so
+/// this reads what only a TLS handshake fills: a negotiated ALPN id, the client's SNI or a peer certificate.
+/// A TLS conn with none of the three (a client by IP literal, offering no ALPN and no certificate) still reads
+/// as cleartext until the SDK passes core's own TLS bit.
+fn carried_by_tls(alpn: &str, sni: &str, peer_cert: &[u8]) -> bool {
+    !alpn.is_empty() || !sni.is_empty() || !peer_cert.is_empty()
+}
 
 #[cfg(test)]
 #[path = "tests/dial_fast_path_tests.rs"]
