@@ -519,10 +519,16 @@ impl hyper::service::Service<Request<Incoming>> for Accept {
     fn call(&self, req: Request<Incoming>) -> Answered {
         let (parts, body) = req.into_parts();
         let end = body.is_end_stream();
-        let upgrade = parts
-            .headers
-            .get(http::header::UPGRADE)
-            .and_then(upgrade_protocol);
+        // A request with a body asks no upgrade: the bytes kept after its head start with that body, which
+        // hyper decodes for the engine, so a 101 would hand the same bytes on again as LEFTOVER.
+        let upgrade = if end {
+            parts
+                .headers
+                .get(http::header::UPGRADE)
+                .and_then(upgrade_protocol)
+        } else {
+            None
+        };
         let served = Served {
             upgrade,
             head_method: parts.method == Method::HEAD,

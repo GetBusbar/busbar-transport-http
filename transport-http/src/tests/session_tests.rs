@@ -392,6 +392,43 @@ fn a_101_on_the_first_request_hands_over_what_followed_its_head() {
     assert_eq!(written(&answer), b"");
 }
 
+/// A first request that asks to upgrade but carries a body asks no upgrade: hyper reads its body for the engine,
+/// and a 101 would hand those same bytes on as LEFTOVER, read by the next owner as its first frames.
+#[test]
+fn a_101_on_a_first_request_with_a_body_is_refused() {
+    let mut s = accepted(1);
+    // ASKS_WS less its empty line, then a stated body of 4 bytes and what follows the message.
+    let mut first = ASKS_WS[..ASKS_WS.len() - 2].to_vec();
+    first.extend_from_slice(b"content-length: 4\r\n\r\nbodyframe");
+    assert_eq!(heads(&ingest(&mut s, 2, &first)), [(1, false)]);
+    let mut out = Reply::new();
+    let answer = s.emit(
+        3,
+        1,
+        E_HEAD,
+        (0, 0),
+        &[status(101, &[]).as_bytes()],
+        &mut out,
+    );
+    let answered = read(&out);
+    assert!(
+        answer.is_err(),
+        "a 101 on a request with a body was taken: {:?}",
+        upgrade(&answered)
+    );
+    assert_eq!(upgrade(&answered), (Vec::new(), Vec::new()));
+}
+
+/// Without core's TLS bit, a conn is TLS when its handshake filled ALPN, SNI or a peer certificate: a client by
+/// IP literal that offers no ALPN but presents a certificate is still https.
+#[test]
+fn a_conn_is_tls_by_alpn_sni_or_peer_certificate() {
+    assert!(!crate::carried_by_tls("", "", b""));
+    assert!(crate::carried_by_tls("h2", "", b""));
+    assert!(crate::carried_by_tls("", "peer.test", b""));
+    assert!(crate::carried_by_tls("", "", b"\x30\x82"));
+}
+
 /// The first request asked to upgrade (`upgrade: h2c`, as curl sends) and was answered normally. A 101 on the
 /// second request is refused: handing over there would give the next owner the second request itself as LEFTOVER.
 #[test]
