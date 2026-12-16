@@ -231,6 +231,9 @@ fn carried_by_tls(alpn: &str, sni: &str, peer_cert: &[u8]) -> bool {
 }
 
 #[cfg(test)]
+#[path = "tests/common.rs"]
+mod common;
+#[cfg(test)]
 #[path = "tests/dial_fast_path_tests.rs"]
 mod dial_fast_path_tests;
 #[cfg(test)]
