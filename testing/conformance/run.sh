@@ -470,7 +470,7 @@ while IFS=$'\t' read -r id cmd || [ -n "$id" ]; do
   dir="$OUT/$id"; mkdir -p "$dir"
   say "=== $id: $cmd"
   start=$(date +%s); rc=0
-  if [ -n "${CONFORMANCE_CAPABILITIES+x}" ] && ! cargo run --quiet --locked -p busbar-conformance-capabilities -- "$id" "$dir/verdict.json"; then
+  if [ -n "${CONFORMANCE_CAPABILITIES+x}" ] && ! cargo run --quiet --locked --manifest-path testing/conformance/capabilities/Cargo.toml --bin busbar-conformance-capabilities -- "$id" "$dir/verdict.json"; then
     # The checker writes the failing verdict itself; if it could not run at all, publish one here.
     [ -s "$dir/verdict.json" ] || printf '{"suite":"%s","status":"fail","armed":true,"reason":"required external evaluation could not run safely: the capability checker could not run"}\n' "$id" > "$dir/verdict.json"
     # Missing isolated fixtures are required failures, never skips or permission

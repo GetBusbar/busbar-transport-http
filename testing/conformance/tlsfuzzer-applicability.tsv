@@ -195,8 +195,8 @@ arg	test-tls13-no-unknown-groups.py	0	--cookie -	dropped: --cookie expects a coo
 arg	test-tls13-obsolete-curves.py	0	--cookie -	dropped: --cookie expects a cookie in HelloRetryRequest, which tlslite-ng sends and the listener (rustls) does not
 arg	test-tls13-shuffled-extentions.py	0	--cookie -	dropped: --cookie expects a cookie in HelloRetryRequest, which tlslite-ng sends and the listener (rustls) does not
 arg	test-tls13-unrecognised-groups.py	0	--cookie -	dropped: --cookie expects a cookie in HelloRetryRequest, which tlslite-ng sends and the listener (rustls) does not
-arg	test-tls13-no-unknown-groups.py	0	--groups x25519mlkem768,x25519,secp256r1,secp384r1,secp521r1	the listener's key exchange groups (aws-lc-rs DEFAULT_KX_GROUPS, then the backend's P-521, engine !3662); upstream's list is tlslite-ng's
-arg	test-tls13-mlkem.py	0	--kems x25519mlkem768	the hybrid KEM groups the listener offers (aws-lc-rs DEFAULT_KX_GROUPS: X25519MLKEM768); upstream's default is tlslite-ng's three
+arg	test-tls13-no-unknown-groups.py	0	--groups x25519mlkem768,secp256r1mlkem768,secp384r1mlkem1024,x25519,secp256r1,secp384r1,secp521r1	the listener's key exchange groups (aws-lc-rs DEFAULT_KX_GROUPS, then the backend's P-521, engine !3662); upstream's list is tlslite-ng's
+arg	test-tls13-mlkem.py	0	--kems x25519mlkem768,secp256r1mlkem768,secp384r1mlkem1024	the hybrid KEM groups the listener offers (aws-lc-rs DEFAULT_KX_GROUPS: X25519MLKEM768); upstream's default is tlslite-ng's three
 
 arg	test-tls13-certificate-verify.py	1	-n 0	upstream documents -n 0 as all long fuzzing probes; the default samples only ten, so subject and control both request the full set
 arg	test-tls13-session-resumption.py	0	--tls1.2-cipher TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256	the listener's ECDHE AEAD suite for this subject's certificate through the script's own option (upstream's TLS 1.2 default suites are CBC or RSA key exchange)

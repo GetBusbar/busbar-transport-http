@@ -36,6 +36,7 @@ subject_config() {
   jq -n --arg listen "127.0.0.1:$2" --arg admin "127.0.0.1:$3" --arg plugins "$4" --arg sha "$5" --arg key "$d/signing.key" --argjson tls "$tls" --argjson fetch "$fetch" \
     '{config_version: 1, listen: $listen, admin_listen: $admin, store: {module: "memory"}, providers: {},
       plugins: {enabled: true, dir: $plugins, fetch: $fetch},
+      secrets: {file: {module: "file"}},
       "identity-providers": {"admin-tokens": {module: "admin-tokens", settings: {sha256: $sha}}},
       auth: {chain: ["keys"], admin_auth: ["admin-tokens"], signing_key: {file: $key}}} + $tls' > "$d/config.yaml"
 }

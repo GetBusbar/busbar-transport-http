@@ -91,3 +91,24 @@ fn the_schema_names_the_parsers_keys() {
     );
     assert_eq!(schema["additionalProperties"], false);
 }
+
+#[test]
+fn deeply_nested_settings_are_refused() {
+    let deep = format!("{{\"x\":{}{}}}", "[".repeat(129), "]".repeat(129));
+    let fail = load(deep.as_bytes()).expect_err("deep nesting must be refused");
+    assert_eq!(fail.code(), R_CONFIG);
+    assert!(fail.text().contains("JSON nesting exceeds 128"));
+}
+
+#[test]
+fn malformed_settings_do_not_leak_raw_input() {
+    let sentinel = "secret-token-value-9f3a";
+    let bad = format!(r#"{{"advanced.upstream_http1_only": "{sentinel}" broken}}"#);
+    let fail = load(bad.as_bytes()).expect_err("malformed settings must be refused");
+    assert_eq!(fail.code(), R_CONFIG);
+    assert!(
+        !fail.text().contains(sentinel),
+        "raw parser error leaked input: {}",
+        fail.text()
+    );
+}
