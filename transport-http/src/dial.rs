@@ -937,7 +937,7 @@ impl Dial {
                     return None;
                 }
                 cl_lines += 1;
-                if !whole && (cl_lines > 1 || h1::from_digits(at(head, l.value)) != Some(m)) {
+                if cl_lines > 1 || h1::from_digits(at(head, l.value)) != Some(m) {
                     return None;
                 }
             }
