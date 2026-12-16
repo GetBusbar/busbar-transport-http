@@ -18,6 +18,7 @@ use busbar_plugin_sdk::kinds::transport::transport::{
 use busbar_plugin_sdk::memio::records::piece;
 use busbar_plugin_sdk::records::{tag as generic, Records, Reply, U32Rec, Writer};
 
+use crate::common::pairs;
 use crate::hub::cost;
 use crate::server::ServerSession;
 
@@ -34,30 +35,7 @@ const GET: &[u8] = b"GET /x/entries HTTP/1.1\r\nhost: peer.test\r\nauthorization
 
 /// A response head stating `status` and the given lines.
 fn status(status: u32, lines: &[(&str, &str)]) -> Vec<u8> {
-    let mut w = Reply::new();
-    w.put_pod(
-        generic::H_STATUS,
-        &U32Rec {
-            value: status,
-            _r: 0,
-        },
-    )
-    .expect("status");
-    for (name, value) in lines {
-        w.put_pair(generic::PAIR, name, value.as_bytes())
-            .expect("line");
-    }
-    w.as_bytes().to_vec()
-}
-
-/// Trailers: PAIR records.
-fn pairs(lines: &[(&str, &str)]) -> Vec<u8> {
-    let mut w = Reply::new();
-    for (name, value) in lines {
-        w.put_pair(generic::PAIR, name, value.as_bytes())
-            .expect("pair");
-    }
-    w.as_bytes().to_vec()
+    crate::common::status(status, lines).as_bytes().to_vec()
 }
 
 /// One call as core makes it.
