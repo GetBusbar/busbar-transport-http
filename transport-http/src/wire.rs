@@ -5,14 +5,12 @@
 //! (H_METHOD, H_PATH, H_AUTHORITY, H_SCHEME or H_STATUS, then PAIR*, plus the core-written H_BUDGET_NS and
 //! H_BODY_LEN on a dial) and PAIR trailers.
 
-use busbar_plugin_sdk::fail::{refused::R_INVALID, Fail};
+use busbar_plugin_sdk::fail::Fail;
 use busbar_plugin_sdk::typed::transport::{Head, HeadBuf, HeadWrite, Name, Value};
 use busbar_plugin_sdk::typed::Full;
 use http::{HeaderMap, HeaderName, HeaderValue};
 
-fn invalid(text: &'static str) -> Fail {
-    Fail::refused_because(R_INVALID, text)
-}
+use crate::invalid;
 
 /// Room for one record of `len` body bytes: its head, a pair's prefix and the padding to the next record.
 const fn room(len: usize) -> usize {

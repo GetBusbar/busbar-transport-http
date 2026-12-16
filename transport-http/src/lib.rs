@@ -45,7 +45,10 @@ pub mod settings;
 mod target;
 mod wire;
 
-use busbar_plugin_sdk::fail::{refused::R_UNSUPPORTED, Fail};
+use busbar_plugin_sdk::fail::{
+    refused::{R_INVALID, R_UNSUPPORTED},
+    Fail,
+};
 use busbar_plugin_sdk::host::HostExt;
 use busbar_plugin_sdk::memio::records::RecordPut;
 use busbar_plugin_sdk::typed::transport::{
@@ -64,6 +67,11 @@ pub use target::{encode_target, REFUSED as TARGET_REFUSED};
 /// (the labelled parts and end marks hyper's bytes leave as). `Wire`, `Backlog` and a plain record buffer all are.
 pub(crate) trait Put: Sink + RecordPut<Full = Full> {}
 impl<T: Sink + RecordPut<Full = Full>> Put for T {}
+
+/// The refusal of input this plugin cannot read or carry (R_INVALID), with `text` as its reason.
+pub(crate) fn invalid(text: &'static str) -> Fail {
+    Fail::refused_because(R_INVALID, text)
+}
 
 /// The settings schema (D_SCHEMA): every shape `check` accepts.
 const SETTINGS_SCHEMA: &str = include_str!("../settings.schema.json");
@@ -222,6 +230,9 @@ fn carried_by_tls(alpn: &str, sni: &str, peer_cert: &[u8]) -> bool {
     !alpn.is_empty() || !sni.is_empty() || !peer_cert.is_empty()
 }
 
+#[cfg(test)]
+#[path = "tests/common.rs"]
+mod common;
 #[cfg(test)]
 #[path = "tests/dial_fast_path_tests.rs"]
 mod dial_fast_path_tests;

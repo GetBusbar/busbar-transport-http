@@ -49,7 +49,7 @@ use crate::hub::{
     finish, Aborted, Call, Event, Hub, OutBody, OutQueue, Served, Sink, FIRST_STREAM, H2_SESSION,
     RESET_PROTOCOL, RUN_BUDGET,
 };
-use crate::{h1, wire, Put};
+use crate::{h1, invalid, wire, Put};
 
 /// v1.5.5's HTTP/1 header-read bound (`hardened_conn_builder`).
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
@@ -62,10 +62,6 @@ const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 /// The preface's request line, `PRI * HTTP/2.0`: only an HTTP/2 client sends it, so a conn whose first bytes are
 /// this line and then go off the preface sent an invalid HTTP/2 connection preface (RFC 9113 §3.4), not HTTP/1.1.
 const H2_PRI_LINE: usize = b"PRI * HTTP/2.0".len();
-
-fn invalid(text: &'static str) -> Fail {
-    Fail::refused_because(refused::R_INVALID, text)
-}
 
 /// One accepted connection.
 pub struct ServerSession {

@@ -29,21 +29,20 @@ use std::borrow::Cow;
 
 use busbar_plugin_sdk::fail::{
     failed::{F_LIMIT, F_PROTOCOL},
-    refused, Fail,
+    Fail,
 };
-use busbar_plugin_sdk::memio::records::{
-    self, piece, WireEnd, END_FAILED, WIRE_CONTROL, WIRE_PAYLOAD,
-};
+use busbar_plugin_sdk::memio::records::{self, piece, WireEnd, END_FAILED, WIRE_CONTROL};
 use busbar_plugin_sdk::memio::{Ended, MemIo, MemLabels, MemStream, Shape};
 use busbar_plugin_sdk::typed::transport::{close, piece as pc, Backlog, Head, HeadWrite, Name};
 use busbar_plugin_sdk::typed::Full;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::fast::{grow_wiped, put, wipe_free, HOLD_MAX};
+use crate::fast::{grow_wiped, known, put, wipe_free, HOLD_MAX};
+use crate::h1::{at, span};
 use crate::hub::{Call, Wire, HIGH_WATER, RESET_PROTOCOL, RESET_TIMEOUT};
 use crate::settings::Settings;
 use crate::Put;
-use crate::{h1, target, wire};
+use crate::{h1, invalid, target, wire};
 
 /// hyper's first read of a head (its read buffer's first size).
 const READ_FIRST: usize = h1::FIRST_READ;
@@ -63,26 +62,6 @@ const LEN_MAX: u64 = u64::MAX - 2;
 const LINES_MAX: usize = 64;
 /// The longest method the fast path takes.
 const METHOD_MAX: usize = 20;
-
-fn refuse(text: &'static str) -> Fail {
-    Fail::refused_because(refused::R_INVALID, text)
-}
-
-/// The bytes of `part`, a view into `whole`, as (offset, length).
-fn span(whole: &[u8], part: &[u8]) -> (u32, u32) {
-    let at = (part.as_ptr() as usize).saturating_sub(whole.as_ptr() as usize);
-    (
-        u32::try_from(at).unwrap_or(u32::MAX),
-        u32::try_from(part.len()).unwrap_or(u32::MAX),
-    )
-}
-
-fn at(bytes: &[u8], (from, len): (u32, u32)) -> &[u8] {
-    let from = from as usize;
-    bytes
-        .get(from..from.saturating_add(len as usize))
-        .unwrap_or_default()
-}
 
 /// One line of an engine's request head: offsets into its records. `sealed`: the sealed value's length (0:
 /// a plain line, whose value is `value`).
@@ -621,30 +600,27 @@ impl Leaving<'_> {
     fn open(&self, stream: u64) -> Option<&Wire> {
         self.reqs
             .iter()
-            .find(|(id, w)| *id == stream && w.told && !w.ended)
+            .find(|(id, w)| *id == stream && w.open())
+            .map(|(_, w)| w)
+    }
+
+    fn get(&mut self, stream: u64) -> Option<&mut Wire> {
+        self.reqs
+            .iter_mut()
+            .find(|(id, _)| *id == stream)
             .map(|(_, w)| w)
     }
 }
 
 impl Shape for Leaving<'_> {
     fn label(&self, stream: u64, class: u32) -> (u64, u32) {
-        match self.open(stream) {
-            Some(w) if class == WIRE_PAYLOAD && !w.refusal => (stream, WIRE_PAYLOAD),
-            Some(_) => (stream, WIRE_CONTROL),
-            None => (0, WIRE_CONTROL),
-        }
+        self.open(stream)
+            .map_or((0, WIRE_CONTROL), |w| w.label(stream, class))
     }
 
     fn wrote(&mut self, stream: u64, class: u32, len: usize) {
-        if class != WIRE_PAYLOAD {
-            return;
-        }
-        if let Some((_, w)) = self
-            .reqs
-            .iter_mut()
-            .find(|(id, w)| *id == stream && w.told && !w.ended && !w.refusal)
-        {
-            w.payload_out = w.payload_out.saturating_add(len as u64);
+        if let Some(w) = self.get(stream) {
+            w.wrote(class, len);
         }
     }
 
@@ -653,17 +629,7 @@ impl Shape for Leaving<'_> {
     }
 
     fn end(&mut self, stream: u64, how: Ended) -> Option<(u64, u32, u32)> {
-        let (_, w) = self
-            .reqs
-            .iter_mut()
-            .find(|(id, w)| *id == stream && !w.ended)?;
-        // A successful end is stated only after the engine's END piece (rule L5): until then it waits.
-        if !w.told || (!matches!(how, Ended::Failed(_)) && !w.engine_ended) {
-            w.serializer = Some(how);
-            return None;
-        }
-        let (how, arg) = w.verdict(how);
-        w.ended = true;
+        let (how, arg) = self.get(stream)?.end(how)?;
         Some((stream, how, arg))
     }
 }
@@ -753,17 +719,6 @@ impl Dial {
         )
     }
 
-    fn known(&self, stream: u64) -> Result<(), Fail> {
-        if stream != 0 && stream <= self.highest {
-            Ok(())
-        } else {
-            Err(Fail::refused_because(
-                refused::R_NOT_FOUND,
-                "no such stream on this conn",
-            ))
-        }
-    }
-
     /// Tells `t`: into the answer, unless older records wait or it has no room (then it waits too).
     fn tell(&mut self, out: &mut impl Put, t: &Told<'_>) {
         if self.events.is_empty() && put_told(out, t).is_ok() {
@@ -805,7 +760,7 @@ impl Dial {
         } = set;
         if pieces & piece::TOGETHER != 0 {
             if pieces & !piece::TOGETHER != 0 {
-                return Err(refuse("RESET, REFUSE, CONSUMED and CLOSE each come alone"));
+                return Err(invalid("RESET, REFUSE, CONSUMED and CLOSE each come alone"));
             }
             if pieces & (piece::HEAD | piece::BODY) == piece::HEAD | piece::BODY
                 && blobs
@@ -820,13 +775,13 @@ impl Dial {
             let mut it = blobs.iter().copied();
             let mut next = || {
                 it.next()
-                    .ok_or_else(|| refuse("a piece that carries bytes has no entry"))
+                    .ok_or_else(|| invalid("a piece that carries bytes has no entry"))
             };
             let whole = pieces == (piece::HEAD | piece::END)
                 || (pieces == piece::HEAD && arg & pc::END_STREAM != 0);
             if pieces & piece::HEAD != 0 {
                 if stream != 0 {
-                    return Err(refuse(
+                    return Err(invalid(
                         "a request head opens a stream: it comes on stream 0",
                     ));
                 }
@@ -856,15 +811,15 @@ impl Dial {
             // Pieces for a stream whose request is whole on the wire: hyper's queue takes none of them.
             if pieces & piece::BODY != 0 {
                 next()?;
-                self.known(stream)?;
+                known(self.highest, stream)?;
             }
             if pieces & piece::TRAILERS != 0 {
                 let pairs = next()?;
-                self.known(stream)?;
+                known(self.highest, stream)?;
                 wire::read_pairs(pairs)?;
             }
             if pieces & piece::END != 0 {
-                self.known(stream)?;
+                known(self.highest, stream)?;
             }
             self.finish(mio, out, now, Call::Emit)?;
             return Ok(true);
@@ -884,19 +839,19 @@ impl Dial {
                 return Ok(true);
             }
             piece::RESET | piece::REFUSE => {
-                self.known(stream)?;
+                known(self.highest, stream)?;
                 if self.ex.as_ref().is_some_and(|e| e.id == stream) {
                     // The exchange gives its request up, and hyper's connection with it.
                     self.close_conn();
                 }
             }
             piece::CONSUMED => {
-                return Err(refuse(
+                return Err(invalid(
                     "this session stated no S_MULTIPLEX: it takes no CONSUMED",
                 ))
             }
             p if p & piece::IDLE != 0 => {
-                return Err(refuse("a dialled conn takes no idle notice"));
+                return Err(invalid("a dialled conn takes no idle notice"));
             }
             _ => return Err(Fail::unsupported()),
         }

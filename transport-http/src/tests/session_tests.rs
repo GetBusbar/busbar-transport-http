@@ -5,7 +5,7 @@
 //! a `Reply` and read back record by record. The time every call states is the test's own.
 
 use busbar_plugin_sdk::memio::records::piece;
-use busbar_plugin_sdk::records::{tag as generic, Records, Reply, U32Rec, Writer};
+use busbar_plugin_sdk::records::{tag as generic, Records, Reply, Writer};
 use busbar_plugin_sdk::transport::{tag, SH_END_STREAM};
 
 // The pieces, under the names these tests were written with: each is now one member of `emit`'s set.
@@ -25,29 +25,9 @@ fn blobs_of(piece: u32, bytes: &[u8]) -> Vec<&[u8]> {
 }
 
 use crate::client::ClientSession;
+use crate::common::{count, dateless, h2_get, read, status, stream, written, Answer, H2_OPENING};
 use crate::server::ServerSession;
 use crate::settings::Settings;
-
-/// One answer: `(tag, body)` per record, in order.
-type Answer = Vec<(u16, Vec<u8>)>;
-
-fn read(reply: &Reply) -> Answer {
-    Records::new(reply.as_bytes())
-        .map(|rec| match rec {
-            Ok(rec) => (rec.tag, rec.body.to_vec()),
-            Err(_) => panic!("an answer is not well-formed records"),
-        })
-        .collect()
-}
-
-/// The stream a STREAM_* record names (its body's first eight bytes).
-fn stream(body: &[u8]) -> u64 {
-    u64::from_le_bytes(
-        body[..8]
-            .try_into()
-            .expect("a stream record names its stream"),
-    )
-}
 
 /// The streams whose head an answer carries, with each head's END flag.
 fn heads(answer: &Answer) -> Vec<(u64, bool)> {
@@ -59,23 +39,6 @@ fn heads(answer: &Answer) -> Vec<(u64, bool)> {
             (stream(body), flags & SH_END_STREAM != 0)
         })
         .collect()
-}
-
-/// Every byte an answer writes to the conn, in order: the tail of each WIRE_PART (its body is the 16-byte
-/// label, then the bytes).
-fn written(answer: &Answer) -> Vec<u8> {
-    answer
-        .iter()
-        .flat_map(|(t, body)| match *t {
-            tag::WIRE_PART => &body[16..],
-            _ => &[][..],
-        })
-        .copied()
-        .collect()
-}
-
-fn count(answer: &Answer, t: u16) -> usize {
-    answer.iter().filter(|(got, _)| *got == t).count()
 }
 
 /// An accepted cleartext conn at `now`.
@@ -109,24 +72,6 @@ fn emit(
     )
     .expect("emit");
     read(&out)
-}
-
-/// A response head stating `status` and the given lines.
-fn status(status: u32, lines: &[(&str, &str)]) -> Reply {
-    let mut w = Reply::new();
-    w.put_pod(
-        generic::H_STATUS,
-        &U32Rec {
-            value: status,
-            _r: 0,
-        },
-    )
-    .expect("status");
-    for (name, value) in lines {
-        w.put_pair(generic::PAIR, name, value.as_bytes())
-            .expect("line");
-    }
-    w
 }
 
 const GET: &[u8] = b"GET /x/entries HTTP/1.1\r\nhost: peer.test\r\nauthorization: Bearer k\r\n\r\n";
@@ -226,14 +171,6 @@ fn a_response_is_written_as_handed() {
         "{text:?}"
     );
     assert!(text.ends_with("\r\n\r\nok"), "{text:?}");
-}
-
-/// The wire with hyper's `date:` line taken out (its value is the wall clock).
-fn dateless(wire: &[u8]) -> String {
-    String::from_utf8_lossy(wire)
-        .split_inclusive("\r\n")
-        .filter(|line| !line.starts_with("date: "))
-        .collect()
 }
 
 /// What the conn's tasks wrote after the last answer was cut: the next `timer` call carries it. Nothing is
@@ -798,18 +735,9 @@ fn a_body_larger_than_an_answer_arrives_once() {
     assert!(got == body, "the body core was handed is not the body sent");
 }
 
-/// An HTTP/2 HEADERS frame opening `stream` with a body-less GET (END_HEADERS | END_STREAM).
-fn h2_get(stream: u32) -> Vec<u8> {
-    let mut frame = b"\x00\x00\x09\x01\x05".to_vec();
-    frame.extend_from_slice(&stream.to_be_bytes());
-    frame.extend_from_slice(b"\x82\x86\x84\x41\x04test");
-    frame
-}
-
 /// A complete, body-less HTTP/2 request, including the connection preface and SETTINGS.
 fn h2_opening() -> Vec<u8> {
-    let mut opening =
-        b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00".to_vec();
+    let mut opening = H2_OPENING.to_vec();
     opening.extend(h2_get(1));
     opening
 }
@@ -880,8 +808,7 @@ fn an_h2_server_rejects_even_ids_below_its_request_watermark() {
     use busbar_plugin_sdk::fail::refused::R_NOT_FOUND;
 
     let mut s = accepted(1);
-    let mut opening =
-        b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00".to_vec();
+    let mut opening = H2_OPENING.to_vec();
     opening.extend(h2_get(3));
     assert_eq!(heads(&ingest(&mut s, 2, &opening)), [(3, true)]);
     let mut out = Reply::new();
@@ -897,8 +824,7 @@ fn an_h2_server_rejects_even_ids_below_its_request_watermark() {
 #[test]
 fn a_stream_core_reset_is_forgotten() {
     let mut s = accepted(1);
-    let mut opening =
-        b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00".to_vec();
+    let mut opening = H2_OPENING.to_vec();
     opening.extend(h2_get(1));
     assert_eq!(heads(&ingest(&mut s, 2, &opening)), [(1, true)]);
     emit(&mut s, 3, 1, E_RESET, 0, b"");
@@ -1021,8 +947,7 @@ fn an_idle_conn_with_no_byte_lets_go_and_still_reads_either_protocol() {
 
     let mut s = accepted(1);
     assert_eq!(idle(&mut s, 2), Answer::new());
-    let mut opening =
-        b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00".to_vec();
+    let mut opening = H2_OPENING.to_vec();
     opening.extend(h2_get(1));
     assert_eq!(heads(&ingest(&mut s, 3, &opening)), [(1, true)]);
 }
@@ -1048,8 +973,7 @@ fn an_accepted_plain_conn_holds_no_hyper_connection_until_its_first_byte() {
 
     let mut s = accepted(1);
     assert_eq!(s.holders(), 1);
-    let mut opening =
-        b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00".to_vec();
+    let mut opening = H2_OPENING.to_vec();
     opening.extend(h2_get(1));
     assert_eq!(heads(&ingest(&mut s, 2, &opening)), [(1, true)]);
 }
@@ -1058,8 +982,7 @@ fn an_accepted_plain_conn_holds_no_hyper_connection_until_its_first_byte() {
 #[test]
 fn an_idle_h2_conn_keeps_its_connection() {
     let mut s = accepted(1);
-    let mut opening =
-        b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00".to_vec();
+    let mut opening = H2_OPENING.to_vec();
     opening.extend(h2_get(1));
     assert_eq!(heads(&ingest(&mut s, 2, &opening)), [(1, true)]);
     emit(&mut s, 3, 1, E_RESET, 0, b"");
@@ -1578,8 +1501,7 @@ fn h2_internal_fault_after_the_response_head_sends_internal_error() {
 
 fn h2_conn() -> (ServerSession, Vec<u8>) {
     let mut s = accepted(1);
-    let mut opening =
-        b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00".to_vec();
+    let mut opening = H2_OPENING.to_vec();
     opening.extend(h2_get(1));
     let first = ingest(&mut s, 2, &opening);
     assert_eq!(heads(&first), [(1, true)]);

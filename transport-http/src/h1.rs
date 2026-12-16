@@ -17,12 +17,15 @@
 
 use std::cell::RefCell;
 use std::io::Write as _;
+use std::ops::Not;
 use std::time::{Duration, UNIX_EPOCH};
 
-use busbar_plugin_sdk::fail::{refused::R_INVALID, Fail};
+use busbar_plugin_sdk::fail::Fail;
 use busbar_plugin_sdk::typed::transport::{Head as WireHead, HeadWrite, Name};
 use busbar_plugin_sdk::typed::Full;
 use http::{HeaderMap, HeaderName, StatusCode};
+
+use crate::invalid;
 
 /// The most bytes hyper's first read of a conn takes (its read buffer's first size). A request shorter
 /// than this is read whole by hyper's first read, so its body is ONE inbound piece there too, and that read
@@ -40,22 +43,27 @@ const MAP_MAX: usize = 1 << 15;
 /// `http`'s longest header name.
 const NAME_LEN_MAX: usize = (1 << 16) - 1;
 
-fn invalid(text: &'static str) -> Fail {
-    Fail::refused_because(R_INVALID, text)
-}
-
-/// The bytes of `part`, a view into `whole`, as (offset, length).
-fn span(whole: &[u8], part: &[u8]) -> (u16, u16) {
+/// The bytes of `part`, a view into `whole`, as (offset, length), each `T`'s largest (every bit set) when it
+/// does not fit.
+pub(crate) fn span<T>(whole: &[u8], part: &[u8]) -> (T, T)
+where
+    T: TryFrom<usize> + Default + Not<Output = T>,
+{
     let at = (part.as_ptr() as usize).saturating_sub(whole.as_ptr() as usize);
-    (
-        u16::try_from(at).unwrap_or(u16::MAX),
-        u16::try_from(part.len()).unwrap_or(u16::MAX),
-    )
+    let fit = |n: usize| T::try_from(n).unwrap_or_else(|_| !T::default());
+    (fit(at), fit(part.len()))
 }
 
-fn at(bytes: &[u8], (from, len): (u16, u16)) -> &[u8] {
-    let from = usize::from(from);
-    bytes.get(from..from + usize::from(len)).unwrap_or_default()
+/// The bytes a [`span`] names in `bytes` (none when they are not all there).
+pub(crate) fn at<T>(bytes: &[u8], (from, len): (T, T)) -> &[u8]
+where
+    usize: TryFrom<T>,
+{
+    let wide = |n: T| usize::try_from(n).unwrap_or(usize::MAX);
+    let from = wide(from);
+    bytes
+        .get(from..from.saturating_add(wide(len)))
+        .unwrap_or_default()
 }
 
 /// ASCII, as `str` (every caller has checked the bytes are ASCII).

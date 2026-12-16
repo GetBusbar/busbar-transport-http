@@ -22,6 +22,7 @@ use busbar_plugin_sdk::records::{tag as generic, Fixed, Records, Reply, U64Rec, 
 use busbar_plugin_sdk::transport::tag;
 
 use crate::client::ClientSession;
+use crate::common::pairs;
 use crate::hub::cost;
 use crate::settings::Settings;
 
@@ -751,16 +752,6 @@ fn golden_resets_refusals_and_closes_in_every_position() {
             golden(&format!("{what} {at}"), &script);
         }
     }
-}
-
-/// Trailers: PAIR records.
-fn pairs(lines: &[(&str, &str)]) -> Vec<u8> {
-    let mut w = Reply::new();
-    for (name, value) in lines {
-        w.put_pair(generic::PAIR, name, value.as_bytes())
-            .expect("pair");
-    }
-    w.as_bytes().to_vec()
 }
 
 #[test]
