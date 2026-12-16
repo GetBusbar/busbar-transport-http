@@ -56,7 +56,7 @@ use crate::hub::{
 use crate::server::{drain_credit, pump};
 use crate::settings::Settings;
 use crate::Put;
-use crate::{target, wire};
+use crate::{invalid, target, wire};
 
 /// HTTP/2 keep-alive ping interval and how long a ping may go unanswered.
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(30);
@@ -146,10 +146,6 @@ fn spawn_h1(mio: &mut MemIo, hub: &Arc<Hub>) {
         }
         handshaken(&task_hub, None);
     });
-}
-
-fn refuse(text: &'static str) -> Fail {
-    Fail::refused_because(refused::R_INVALID, text)
 }
 
 /// The handshake is over: `sender` (or, with none, the news that the conn ended or never came up) reaches the
@@ -387,7 +383,7 @@ impl ClientSession {
             "http/1.1" => false,
             "" => settings.prior_knowledge && !settings.http1_only,
             _ => {
-                return Err(refuse(
+                return Err(invalid(
                     "the dial negotiated an ALPN protocol this transport does not speak",
                 ))
             }
@@ -509,7 +505,7 @@ impl ClientSession {
         out: &mut impl Put,
     ) -> Result<(), Fail> {
         if pieces == 0 {
-            return Err(refuse("an emit names no piece"));
+            return Err(invalid("an emit names no piece"));
         }
         if !self.hyper {
             let settings = self.settings;
@@ -527,7 +523,7 @@ impl ClientSession {
         }
         if pieces & piece::TOGETHER != 0 {
             if pieces & !piece::TOGETHER != 0 {
-                return Err(refuse("RESET, REFUSE, CONSUMED and CLOSE each come alone"));
+                return Err(invalid("RESET, REFUSE, CONSUMED and CLOSE each come alone"));
             }
             // A body piece that travels with the head and is over the ceiling is refused before the
             // exchange opens: once it is open, a failed answer would never name it to the engine.
@@ -545,7 +541,7 @@ impl ClientSession {
             let mut next = || {
                 blobs
                     .next()
-                    .ok_or_else(|| refuse("a piece that carries bytes has no entry"))
+                    .ok_or_else(|| invalid("a piece that carries bytes has no entry"))
             };
             let mut stream = stream;
             // A head that travels with END and nothing between, or alone under END_STREAM, is the whole
@@ -554,7 +550,7 @@ impl ClientSession {
                 || (pieces == piece::HEAD && arg & END_STREAM != 0);
             if pieces & piece::HEAD != 0 {
                 if stream != 0 {
-                    return Err(refuse(
+                    return Err(invalid(
                         "a request head opens a stream: it comes on stream 0",
                     ));
                 }
@@ -597,7 +593,7 @@ impl ClientSession {
             piece::REFUSE => self.hub.abort_refused(stream, arg)?,
             piece::CONSUMED => {
                 if !self.h2 {
-                    return Err(refuse(
+                    return Err(invalid(
                         "this session stated no S_MULTIPLEX: it takes no CONSUMED",
                     ));
                 }
@@ -605,7 +601,7 @@ impl ClientSession {
             }
             // The idle notice is for server sessions only: a dial is never sent it.
             p if p & piece::IDLE != 0 => {
-                return Err(refuse("a dialled conn takes no idle notice"));
+                return Err(invalid("a dialled conn takes no idle notice"));
             }
             _ => return Err(Fail::unsupported()),
         }
@@ -616,7 +612,7 @@ impl ClientSession {
     /// authority on HTTP/2. No part is copied through a string and parsed back. `target` is the encoded
     /// path and query, the fillers of its sealed query values included.
     fn uri(&self, head: &wire::RequestHead<'_>, target: Vec<u8>) -> Result<Uri, Fail> {
-        let not_a_uri = |_| refuse("the request target is not a URI");
+        let not_a_uri = |_| invalid("the request target is not a URI");
         let mut parts = Parts::default();
         parts.path_and_query =
             Some(PathAndQuery::from_maybe_shared(Bytes::from(target)).map_err(not_a_uri)?);
@@ -624,7 +620,7 @@ impl ClientSession {
             let authority = head
                 .authority
                 .or_else(|| head.host.as_ref()?.to_str().ok())
-                .ok_or_else(|| refuse("an HTTP/2 request needs an authority"))?;
+                .ok_or_else(|| invalid("an HTTP/2 request needs an authority"))?;
             parts.authority = Some(Authority::try_from(authority).map_err(not_a_uri)?);
             parts.scheme = Some(match head.scheme {
                 None if self.tls => Scheme::HTTPS,
@@ -634,7 +630,7 @@ impl ClientSession {
                 Some(s) => Scheme::try_from(s.to_ascii_lowercase().as_str()).map_err(not_a_uri)?,
             });
         }
-        Uri::from_parts(parts).map_err(|_| refuse("the request target is not a URI"))
+        Uri::from_parts(parts).map_err(|_| invalid("the request target is not a URI"))
     }
 
     /// Opens an exchange from the engine's request head. `Ok(None)`: the session cannot carry it now
@@ -684,14 +680,14 @@ impl ClientSession {
                 if let Some(host) = head.authority.and_then(|a| HeaderValue::from_str(a).ok()) {
                     head.headers
                         .try_insert(http::header::HOST, host)
-                        .map_err(|_| refuse("too many HTTP header fields"))?;
+                        .map_err(|_| invalid("too many HTTP header fields"))?;
                 }
             }
             if let Some(n) = head.body_len {
                 if !head.headers.contains_key(http::header::CONTENT_LENGTH) {
                     head.headers
                         .try_insert(http::header::CONTENT_LENGTH, HeaderValue::from(n))
-                        .map_err(|_| refuse("too many HTTP header fields"))?;
+                        .map_err(|_| invalid("too many HTTP header fields"))?;
                 }
             } else if whole
                 && matches!(head.method, Method::POST | Method::PUT | Method::PATCH)
@@ -701,7 +697,7 @@ impl ClientSession {
                 // PATCH: state the empty one, as 1.5.5 did.
                 head.headers
                     .try_insert(http::header::CONTENT_LENGTH, HeaderValue::from(0u64))
-                    .map_err(|_| refuse("too many HTTP header fields"))?;
+                    .map_err(|_| invalid("too many HTTP header fields"))?;
             }
         }
 
