@@ -332,6 +332,43 @@ pub(crate) struct Wire {
 }
 
 impl Wire {
+    /// A record may name the stream: the engine knows it and its output has not ended (rule L2).
+    pub(crate) fn open(&self) -> bool {
+        self.told && !self.ended
+    }
+
+    /// The label a record of `class` leaves under on this open stream, numbered `id`: a refusal's text is
+    /// control, not a body the engine gave (rule L6).
+    pub(crate) fn label(&self, id: u64, class: u32) -> (u64, u32) {
+        if class == WIRE_PAYLOAD && !self.refusal {
+            (id, WIRE_PAYLOAD)
+        } else {
+            (id, WIRE_CONTROL)
+        }
+    }
+
+    /// `len` bytes of `class` left for the stream: PAYLOAD of an open stream that is no refusal counts.
+    pub(crate) fn wrote(&mut self, class: u32, len: usize) {
+        if class == WIRE_PAYLOAD && self.open() && !self.refusal {
+            self.payload_out = self.payload_out.saturating_add(len as u64);
+        }
+    }
+
+    /// The serializer ended the message as `how`: its end mark, or none when the output already ended or
+    /// the mark waits. A successful end is stated only after the engine's END piece (rule L5).
+    pub(crate) fn end(&mut self, how: Ended) -> Option<(u32, u32)> {
+        if self.ended {
+            return None;
+        }
+        if !self.told || (!matches!(how, Ended::Failed(_)) && !self.engine_ended) {
+            self.serializer = Some(how);
+            return None;
+        }
+        let mark = self.verdict(how);
+        self.ended = true;
+        Some(mark)
+    }
+
     /// The end mark of a stream the serializer finished as `how`, by rules L5 and L6.
     pub(crate) fn verdict(&self, how: Ended) -> (u32, u32) {
         let ok = match how {
@@ -1015,19 +1052,11 @@ impl Shape for Leaving<'_> {
     fn label(&self, stream: u64, class: u32) -> (u64, u32) {
         let id = self.st.named(stream, self.translate);
         // A stream that is not open (never announced to the engine, or already ended) is the connection's.
-        let Some(s) = self
-            .st
+        self.st
             .streams
             .get(&id)
-            .filter(|s| s.wire.told && !s.wire.ended)
-        else {
-            return (0, WIRE_CONTROL);
-        };
-        if class == WIRE_PAYLOAD && !s.wire.refusal {
-            (id, WIRE_PAYLOAD)
-        } else {
-            (id, WIRE_CONTROL)
-        }
+            .filter(|s| s.wire.open())
+            .map_or((0, WIRE_CONTROL), |s| s.wire.label(id, class))
     }
 
     fn wrote(&mut self, stream: u64, class: u32, len: usize) {
@@ -1035,13 +1064,8 @@ impl Shape for Leaving<'_> {
             return;
         }
         let id = self.st.named(stream, self.translate);
-        if let Some(s) = self
-            .st
-            .streams
-            .get_mut(&id)
-            .filter(|s| s.wire.told && !s.wire.ended && !s.wire.refusal)
-        {
-            s.wire.payload_out = s.wire.payload_out.saturating_add(len as u64);
+        if let Some(s) = self.st.streams.get_mut(&id) {
+            s.wire.wrote(class, len);
         }
     }
 
@@ -1050,20 +1074,13 @@ impl Shape for Leaving<'_> {
         self.st
             .streams
             .get(&id)
-            .is_some_and(|s| s.wire.told && !s.wire.ended)
+            .is_some_and(|s| s.wire.open())
             .then_some(id)
     }
 
     fn end(&mut self, stream: u64, how: Ended) -> Option<(u64, u32, u32)> {
         let id = self.st.named(stream, self.translate);
-        let s = self.st.streams.get_mut(&id).filter(|s| !s.wire.ended)?;
-        // A successful end is stated only after the engine's END piece (rule L5): until then it waits.
-        if !s.wire.told || (!matches!(how, Ended::Failed(_)) && !s.wire.engine_ended) {
-            s.wire.serializer = Some(how);
-            return None;
-        }
-        let (how, arg) = s.wire.verdict(how);
-        s.wire.ended = true;
+        let (how, arg) = self.st.streams.get_mut(&id)?.wire.end(how)?;
         self.st.settle(id);
         Some((id, how, arg))
     }
