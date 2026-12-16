@@ -10,58 +10,19 @@
 #![allow(non_snake_case)]
 
 use busbar_plugin_sdk::memio::records::piece;
-use busbar_plugin_sdk::records::{tag as generic, Rec, Records, Reply, U32Rec, Writer};
+use busbar_plugin_sdk::records::{tag as generic, Rec, Records, Reply, Writer};
 use busbar_plugin_sdk::transport::{tag, SCH_TLS, SH_END_STREAM};
 
 use crate::client::ClientSession;
+use crate::common::{count, dateless, read, status, stream, written, Answer, H2_OPENING};
 use crate::server::ServerSession;
 use crate::settings::{offer_for, Settings};
 
-/// One answer: `(tag, body)` per record, in order.
-type Answer = Vec<(u16, Vec<u8>)>;
-
 const GET: &[u8] = b"GET /x/entries HTTP/1.1\r\nhost: peer.test\r\n\r\n";
-
-/// What an HTTP/2 client opens with: the preface and an empty SETTINGS frame.
-const H2_OPENING: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00";
 
 const H2_DATA: u8 = 0x0;
 const H2_HEADERS: u8 = 0x1;
 const H2_END_STREAM: u8 = 0x1;
-
-fn read(reply: &Reply) -> Answer {
-    Records::new(reply.as_bytes())
-        .map(|rec| match rec {
-            Ok(rec) => (rec.tag, rec.body.to_vec()),
-            Err(_) => panic!("an answer is not well-formed records"),
-        })
-        .collect()
-}
-
-/// The stream a STREAM_* record names (its body's first eight bytes).
-fn stream(body: &[u8]) -> u64 {
-    u64::from_le_bytes(
-        body[..8]
-            .try_into()
-            .expect("a stream record names its stream"),
-    )
-}
-
-/// Every byte an answer writes to the conn, in order (each WIRE_PART's bytes after its 16-byte label).
-fn written(answer: &Answer) -> Vec<u8> {
-    answer
-        .iter()
-        .flat_map(|(t, body)| match *t {
-            tag::WIRE_PART => &body[16..],
-            _ => &[][..],
-        })
-        .copied()
-        .collect()
-}
-
-fn count(answer: &Answer, t: u16) -> usize {
-    answer.iter().filter(|(got, _)| *got == t).count()
-}
 
 /// The nested head records of the STREAM_HEAD for `id` (after its 16-byte stream and flags).
 fn head_records(answer: &Answer, id: u64) -> Answer {
@@ -108,38 +69,12 @@ fn body_told(answer: &Answer, id: u64) -> Vec<u8> {
         .collect()
 }
 
-/// A response head stating `status` and the given lines.
-fn status(status: u32, lines: &[(&str, &str)]) -> Reply {
-    let mut w = Reply::new();
-    w.put_pod(
-        generic::H_STATUS,
-        &U32Rec {
-            value: status,
-            _r: 0,
-        },
-    )
-    .expect("status");
-    for (name, value) in lines {
-        w.put_pair(generic::PAIR, name, value.as_bytes())
-            .expect("line");
-    }
-    w
-}
-
 /// An accepted conn: `alpn` as core's TLS agreed it ("" for cleartext), `tls` whether it came in over TLS;
 /// with the bytes its `begin` wrote (an HTTP/2 conn's SETTINGS).
 fn accepted(alpn: &str, tls: bool) -> (ServerSession, Vec<u8>) {
     let mut out = Reply::new();
     let s = ServerSession::begin(alpn, tls, 1, &mut out).expect("an accepted conn begins");
     (s, written(&read(&out)))
-}
-
-/// The wire with hyper's `date:` line taken out (its value is the wall clock).
-fn dateless(wire: &[u8]) -> String {
-    String::from_utf8_lossy(wire)
-        .split_inclusive("\r\n")
-        .filter(|line| !line.starts_with("date: "))
-        .collect()
 }
 
 /// One `ingest`, then the `timer` call that carries what the conn's tasks wrote after the answer was cut.

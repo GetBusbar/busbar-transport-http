@@ -14,10 +14,11 @@ use busbar_plugin_sdk::memio::records::{
     WIRE_CONTROL, WIRE_PAYLOAD,
 };
 use busbar_plugin_sdk::memio::reference::{Breach, Checker};
-use busbar_plugin_sdk::records::{tag as generic, Reply, U32Rec, U64Rec, Writer};
+use busbar_plugin_sdk::records::{tag as generic, Reply, U64Rec, Writer};
 use busbar_plugin_sdk::transport::SH_END_STREAM;
 
 use crate::client::ClientSession;
+use crate::common::{h2_get, status, H2_OPENING};
 use crate::server::ServerSession;
 use crate::settings::Settings;
 
@@ -94,24 +95,6 @@ impl Served {
         all.extend_from_slice(more.as_bytes());
         all
     }
-}
-
-/// A response head stating `status` and the given lines.
-fn status(status: u32, lines: &[(&str, &str)]) -> Reply {
-    let mut w = Reply::new();
-    w.put_pod(
-        generic::H_STATUS,
-        &U32Rec {
-            value: status,
-            _r: 0,
-        },
-    )
-    .expect("status");
-    for (name, value) in lines {
-        w.put_pair(generic::PAIR, name, value.as_bytes())
-            .expect("line");
-    }
-    w
 }
 
 /// The parts of an answer that name `stream`, as (class, bytes).
@@ -505,17 +488,6 @@ fn an_h2_dial_states_multiplexing() {
     let session = d.host.session().expect("a SESSION record");
     assert_eq!(session.flags, S_MULTIPLEX);
     assert!(session.stream_window > 0 && session.stream_window <= session.conn_window);
-}
-
-/// What an HTTP/2 client opens with: the preface and an empty SETTINGS frame.
-const H2_OPENING: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00";
-
-/// A HEADERS frame (END_STREAM, END_HEADERS) for `GET https://test/` on wire stream `stream`.
-fn h2_get(stream: u32) -> Vec<u8> {
-    let mut frame = b"\x00\x00\x09\x01\x05".to_vec();
-    frame.extend_from_slice(&stream.to_be_bytes());
-    frame.extend_from_slice(b"\x82\x86\x84\x41\x04test");
-    frame
 }
 
 /// A complete HTTP/2 frame, using the same uncompressed fixtures as `h2_get`.
