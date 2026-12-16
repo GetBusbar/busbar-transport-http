@@ -22,7 +22,7 @@ use busbar_plugin_sdk::fail::{
     failed::{F_LIMIT, F_PROTOCOL},
     refused, Fail,
 };
-use busbar_plugin_sdk::memio::records::{WireEnd, END_FAILED, WIRE_CONTROL, WIRE_PAYLOAD};
+use busbar_plugin_sdk::memio::records::{WireEnd, END_FAILED, WIRE_CONTROL};
 use busbar_plugin_sdk::memio::{Ended, MemIo, MemLabels, MemStream, Shape};
 use busbar_plugin_sdk::typed::transport::{close, piece, Backlog, Sink};
 use http::{HeaderMap, StatusCode};
@@ -32,7 +32,7 @@ use zeroize::Zeroize;
 use crate::h1::{self, BodyLen, Enc, HeadLines, LineSet, Lines, RefusalLines};
 use crate::hub::{Call, Wire, FIRST_STREAM, HIGH_WATER, RESET_CANCEL};
 use crate::wire;
-use crate::Put;
+use crate::{invalid, Put};
 
 /// hyper's bound on the next head's arrival (`server::HEADER_READ_TIMEOUT`), in nanoseconds.
 const HEAD_TIMEOUT_NS: u64 = 30_000_000_000;
@@ -40,10 +40,6 @@ const HEAD_TIMEOUT_NS: u64 = 30_000_000_000;
 /// hyper's read buffer bound (`DEFAULT_MAX_BUFFER_SIZE`): the most bytes the fast path holds while a stream
 /// is open. hyper's connection never reads more than this of a head it is waiting for.
 pub(crate) const HOLD_MAX: usize = 8192 + 4096 * 100;
-
-fn invalid(text: &'static str) -> Fail {
-    Fail::refused_because(refused::R_INVALID, text)
-}
 
 /// Where a stream's answer stands, as hyper's dispatcher would hold it.
 enum Phase {
@@ -148,6 +144,18 @@ fn pick<'a>(
     finishing.iter_mut().find(|s| s.id == id)
 }
 
+/// `stream` is one the conn has numbered, `highest` being the last (R_NOT_FOUND otherwise).
+pub(crate) fn known(highest: u64, stream: u64) -> Result<(), Fail> {
+    if stream != 0 && stream <= highest {
+        Ok(())
+    } else {
+        Err(Fail::refused_because(
+            refused::R_NOT_FOUND,
+            "no such stream on this conn",
+        ))
+    }
+}
+
 /// The image's say on each labelled record as it leaves: the hub's `Leaving`, for the fast streams.
 struct Leaving<'a> {
     stream: &'a mut Option<Stream>,
@@ -160,7 +168,7 @@ impl Leaving<'_> {
             .iter()
             .chain(self.finishing.iter())
             .find(|s| s.id == id)
-            .filter(|s| s.wire.told && !s.wire.ended)
+            .filter(|s| s.wire.open())
     }
 
     fn get(&mut self, id: u64) -> Option<&mut Stream> {
@@ -170,22 +178,13 @@ impl Leaving<'_> {
 
 impl Shape for Leaving<'_> {
     fn label(&self, stream: u64, class: u32) -> (u64, u32) {
-        match self.open(stream) {
-            Some(s) if class == WIRE_PAYLOAD && !s.wire.refusal => (stream, WIRE_PAYLOAD),
-            Some(_) => (stream, WIRE_CONTROL),
-            None => (0, WIRE_CONTROL),
-        }
+        self.open(stream)
+            .map_or((0, WIRE_CONTROL), |s| s.wire.label(stream, class))
     }
 
     fn wrote(&mut self, stream: u64, class: u32, len: usize) {
-        if class != WIRE_PAYLOAD {
-            return;
-        }
-        if let Some(s) = self
-            .get(stream)
-            .filter(|s| s.wire.told && !s.wire.ended && !s.wire.refusal)
-        {
-            s.wire.payload_out = s.wire.payload_out.saturating_add(len as u64);
+        if let Some(s) = self.get(stream) {
+            s.wire.wrote(class, len);
         }
     }
 
@@ -194,14 +193,7 @@ impl Shape for Leaving<'_> {
     }
 
     fn end(&mut self, stream: u64, how: Ended) -> Option<(u64, u32, u32)> {
-        let s = self.get(stream).filter(|s| !s.wire.ended)?;
-        // A successful end is stated only after the engine's END piece (rule L5): until then it waits.
-        if !s.wire.told || (!matches!(how, Ended::Failed(_)) && !s.wire.engine_ended) {
-            s.wire.serializer = Some(how);
-            return None;
-        }
-        let (how, arg) = s.wire.verdict(how);
-        s.wire.ended = true;
+        let (how, arg) = self.get(stream)?.wire.end(how)?;
         Some((stream, how, arg))
     }
 }
@@ -418,17 +410,6 @@ impl Fast {
         self.armed = false;
     }
 
-    fn known(&self, stream: u64) -> Result<(), Fail> {
-        if stream != 0 && stream <= self.highest {
-            Ok(())
-        } else {
-            Err(Fail::refused_because(
-                refused::R_NOT_FOUND,
-                "no such stream on this conn",
-            ))
-        }
-    }
-
     fn this(&mut self, stream: u64) -> Option<&mut Stream> {
         pick(&mut self.stream, &mut self.finishing, stream)
     }
@@ -499,7 +480,7 @@ impl Fast {
 
     /// The HEAD piece (`ServerSession::head`'s checks, in its order): the answer is given, or held.
     pub(crate) fn head(&mut self, stream: u64, whole: bool, bytes: &[u8]) -> Result<bool, Fail> {
-        self.known(stream)?;
+        known(self.highest, stream)?;
         // The lines read here replace those of a head held until END.
         self.lines_stale = true;
         let status = self.lines.read(bytes)?;
@@ -576,7 +557,7 @@ impl Fast {
     /// The BODY piece (`Hub::queue`): `(full, taken)`. A body taken is framed by [`Fast::drive`] in this
     /// same call.
     pub(crate) fn queue(&mut self, stream: u64, bytes: &[u8]) -> Result<(bool, bool), Fail> {
-        self.known(stream)?;
+        known(self.highest, stream)?;
         let Some(s) = self.this(stream) else {
             return Ok((false, false));
         };
@@ -592,7 +573,7 @@ impl Fast {
 
     /// The TRAILERS piece (`Hub::trailers`).
     pub(crate) fn trailers(&mut self, stream: u64, pairs: &[u8]) -> Result<(), Fail> {
-        self.known(stream)?;
+        known(self.highest, stream)?;
         let trailers = wire::read_pairs(pairs)?;
         if let Some(s) = self.this(stream).filter(|s| s.queue) {
             s.trailers = Some(trailers);
@@ -603,7 +584,7 @@ impl Fast {
     /// The END piece (`Hub::end`): the body queue ends, a held head is given, and an end mark the
     /// serializer reached first is stated.
     pub(crate) fn end(&mut self, stream: u64) -> Result<(), Fail> {
-        self.known(stream)?;
+        known(self.highest, stream)?;
         let Some(s) = pick(&mut self.stream, &mut self.finishing, stream) else {
             return Ok(());
         };
@@ -635,7 +616,7 @@ impl Fast {
     /// conn (hyper's service future errs), a body being written is given up where it stands (the conn
     /// fails), a message already whole on the wire only ends failed.
     pub(crate) fn abort(&mut self, stream: u64) -> Result<(), Fail> {
-        self.known(stream)?;
+        known(self.highest, stream)?;
         // What was told for it and not yet written is taken back, when every record waiting is its own (the
         // backlog cannot be split: records of another stream, such as the next stream's, are kept).
         let mine = self.events_of.iter().all(|id| *id == stream);
@@ -684,7 +665,7 @@ impl Fast {
 
     /// REFUSE (`ServerSession::refuse`): a status response with the text, when no head has gone out.
     pub(crate) fn refuse(&mut self, stream: u64, arg: u32, status: StatusCode) -> Result<(), Fail> {
-        self.known(stream)?;
+        known(self.highest, stream)?;
         let unanswered = arg & piece::REFUSE_HEAD_SENT == 0
             && self
                 .stream
