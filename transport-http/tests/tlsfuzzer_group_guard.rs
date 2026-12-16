@@ -31,6 +31,8 @@ fn no_group_row_is_excused_for_a_group_the_listener_supports() {
     // table's `--groups` row on purpose: changing the supported set takes an edit in both places, never a table edit alone.
     let supported_groups = [
         "x25519mlkem768",
+        "secp256r1mlkem768",
+        "secp384r1mlkem1024",
         "x25519",
         "secp256r1",
         "secp384r1",
