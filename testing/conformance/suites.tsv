@@ -2,16 +2,9 @@
 # exactly as its authors ship it (pristine: default invocation, nothing excluded) against the subject the conformance gate
 # names (BUSBAR_CONFORMANCE_SUBJECT + its sha256: engine-green's core with this repository's candidate pack, never a debug
 # build), and keeps the tool's own raw output under $CONFORMANCE_OUT/upstream/, from which the gate takes the counts.
-# tls and tlsfuzzer test the engine's TLS through transport-http (core owns listeners, TLS and ALPN); tls-assert is OURS; h2 tests this
-# repository's HTTP/2 framing.
+# tls tests TLS posture via testssl.sh through transport-http; tls-assert is OURS; h2 tests this repository's HTTP/2 framing.
+# TLSfuzzer protocol conformance runs directly in GetBusbar/busbar against busbar-host's production TLS listener and carrier.
 tls	bash testing/conformance/testssl.sh
 # OURS (origin ours, labelled ours): Busbar's TLS posture threshold over the tls row's testssl output (K-AUDIT-tls F1).
 tls-assert	bash testing/conformance/tls-assert.sh
-# TLSfuzzer in 4 shard rows, one per parallel gate node (busbar-ci conformance-nodes.yml; busbar-conformance gate --node
-# deals tlsfuzzer-k to node k and the whole rows above and below to node 1; each shard takes the tlsfuzzer instrument).
-# Shard k runs the runnable upstream entries whose sequence number is k modulo 4, with its own time budget.
-tlsfuzzer-1	bash testing/conformance/tlsfuzzer.sh 1/4
-tlsfuzzer-2	bash testing/conformance/tlsfuzzer.sh 2/4
-tlsfuzzer-3	bash testing/conformance/tlsfuzzer.sh 3/4
-tlsfuzzer-4	bash testing/conformance/tlsfuzzer.sh 4/4
 h2	bash testing/conformance/h2spec.sh
