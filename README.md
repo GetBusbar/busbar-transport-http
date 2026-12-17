@@ -120,45 +120,10 @@ The workspace has two more members:
 
 The transport and migrate conformance cases are in `testing/conformance/cases.toml`. They run against the built release cdylib named by `BUSBAR_PLUGIN_CDYLIB`.
 
-### Conformance profile: TLSfuzzer probes not applicable by design
+### Conformance
 
-Third-party suites run unmodified. `testing/conformance/tlsfuzzer-applicability.tsv` lists every script and probe that does not apply, with its reason.
-
-- A `probe` row gives the exact answer the subject must give, verbatim: the alert, the close, or the answer that arrives where an absent message was expected.
-- A failed probe is excused only when every run of it ended with that answer.
-- Any other outcome fails the run. A probe is never skipped.
-
-These behaviors are by design:
-
-- **First three rows:** the listener answers the probe's GET (`ApplicationData(len=302)`, an answer that carries HSTS and nosniff) where upstream expects the message.
-- **Malformed-extension and x448 rows:** these assert the `decode_error` and `handshake_failure` refusals.
-
-| probe | absent feature | why (RFC) |
-|---|---|---|
-| test-tls13-connection-abort "After NewSessionTicket"; test-tls13-session-resumption "session resumption - PSK_ONLY" | a TLS 1.3 ticket for a client that does not offer psk_dhe_ke | Resumption uses psk_dhe_ke only, the stricter choice: psk_ke has no forward secrecy. A server never selects a mode the client did not list (RFC 8446 4.2.9), and tickets are optional (4.6.1). With psk_dhe_ke the ticket is issued and resumption passes. |
-| test-tls13-keyupdate-from-server "post-handshake KeyUpdate msg from server" | a server-initiated KeyUpdate on GET /keyupdate | Either peer MAY send KeyUpdate (RFC 8446 4.6.3). No endpoint triggers one; client KeyUpdates are answered (test-tls13-keyupdate). |
-| test-renegotiation-disabled-client-cert (profiles 0, 9) "try secure renegotiation", "try insecure (legacy) renegotiation" | a HelloRequest after GET /secure/test | Renegotiation is disabled: TLS 1.3 has none (RFC 8446), HTTP/2 forbids it (RFC 9113 9.2.1), and it is optional in TLS 1.2 (RFC 5746). |
-| test-tls13-large-number-of-extensions "empty ... 2 to 4119" and "random payload ... 2 to 1047"; test-tls13-shuffled-extentions "HRR reversed order of unassigned extensions" 52 to 4148 | acceptance of malformed bodies for ids it implements | The "unassigned" id ranges include extensions the listener parses: 11 ec_point_formats (RFC 8422 5.1.2), 23 extended_master_secret (RFC 7627 5.1; empty is valid, random is not), 27 compress_certificate (RFC 8879 3) and 58 ticket_request (RFC 9149 3). A body that breaks the grammar is malformed, so the row asserts Alert(fatal, decode_error) (RFC 8446 6.2). The ECH id ranges (64768, 65037), which a server without ECH MUST ignore (RFC 8446 4.2), are never excused. |
-| test-tls13-crfg-curves (7 x448 probes); test-tls13-ecdhe-curves (5 x448 probes) | the x448 group | The provider (aws-lc-rs) does not implement it. The listener serves secp521r1, so those probes run. The probe lists only that group, so the server MUST abort with handshake_failure (RFC 8446 4.1.1) before judging the key share; each row asserts that line. The "empty key share" probes are never excused. |
-| test-fallback-scsv (profile 0, both entries) "sanity", "sanity - TLSv1.1", "sanity - SSL3.4 version negotiation" and the three "record X hello X" probes; test-tls13-0rtt-garbage "handshake with invalid 0-RTT and unknown version (downgrade to TLS 1.2)"; test-large-hello "multiple extensions N" | TLS 1.2 CBC and RSA key exchange suites, TLS 1.1; acceptance of a malformed empty ticket_request | The scripts hard-wire CBC or RSA key exchange suites (or TLS 1.1) with no option to choose another, and the listener is AEAD-only (RFC 9325 4.2). With no suite in common the answer is Alert(fatal, handshake_failure) (RFC 5246 7.4.1.3). The FALLBACK probes (RFC 7507) and the other 0-RTT probes are never excused. "multiple extensions N" sends empty ids 52 to 52+N, including 58 ticket_request (RFC 9149 3), so the row asserts Alert(fatal, decode_error) (RFC 8446 6.2). A probe that closes without an alert stays a failure. |
-| test-tls13-version-negotiation "fallback from TLS 1.8 to 1.1"; test-tls13-eddsa (profile 13) "ed448 only"; test-ecdsa-sig-flexibility (profile 9) "connect with sha1+ecdsa only" and "connect with sha224+ecdsa only" | TLS 1.1; the ed448 scheme; SHA-1 and SHA-224 ECDSA | TLS 1.1 is not spoken (RFC 8996): Alert(fatal, protocol_version). aws-lc-rs has no ed448, so no scheme is in common: Alert(fatal, handshake_failure) (RFC 8446 4.2.3). SHA-1 and SHA-224 ECDSA signatures are refused (RFC 9155): Alert(fatal, handshake_failure). The other probes of these scripts are never excused. |
-| test-aes-gcm-nonces "aes-256-gcm cipher" | none (an instrument defect) | Upstream test_aes_gcm_nonces.py:115 checks the -C suite against aes256CcmSuites instead of aes256GcmSuites. Under any -C the probe therefore offers no cipher suites (and without -C the sanity offers only CBC). An empty cipher_suites vector is malformed (RFC 5246 7.4.1.2), so the row asserts Alert(fatal, decode_error) (RFC 8446 6.2). An upstream fix is prepared. |
-| test-aes-gcm-nonces closing check "aes-256-gcm Nonce monotonicity..." | none (the same instrument defect) | With the "aes-256-gcm cipher" probe emptied by the defect above, the script collects no AES-256-GCM nonces and the check ends "Not enough nonces collected, FAIL". A `check` row excuses exactly that result. The aes-128-gcm check still grades. Both rows are removed once the pinned tlsfuzzer carries the upstream fix. |
-| test-tls13-keyupdate (all probes) | none: the script runs with its own `--coalescing` option | rustls answers any number of pending KeyUpdate(update_requested) with one KeyUpdate before its next application data record, which is all RFC 8446 4.6.3 requires. No probe is excused. |
-
-The table's other `probe` rows cover suites, groups and signature schemes the listener does not offer:
-
-- TLS 1.2 CBC, RSA key exchange and DHE (extended-master-secret and downgrade-protection)
-- CCM
-- x448
-- FFDHE
-- brainpool
-- P-384/P-521 with a P-256 certificate
-- TLS 1.1 and below
-
-Each of these rows asserts its handshake_failure or protocol_version alert.
-
-A group row is never excused for a group the listener supports. A guard test (`tests/tlsfuzzer_group_guard.rs`) checks every group row against the supported list given to the suites in the `--groups` row: aws-lc-rs `DEFAULT_KX_GROUPS`, which is x25519mlkem768, x25519, secp256r1 and secp384r1.
+`testing/conformance/suites.tsv` runs `tls` (`testssl.sh`), `tls-assert` (OURS), and `h2` (`h2spec`).
+TLSfuzzer protocol conformance runs directly in `GetBusbar/busbar`, which owns `busbar-host`'s production TLS listener and carrier.
 
 ## Contributing
 
