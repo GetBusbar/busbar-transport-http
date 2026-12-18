@@ -1134,7 +1134,7 @@ impl ServerSession {
                 out.full(stream)?;
             }
             if pieces & piece::TRAILERS != 0 {
-                self.hub.trailers(stream, next()?)?;
+                self.hub.trailers(stream, wire::read_pairs(next()?)?)?;
             }
             if pieces & piece::END != 0 || whole {
                 self.hub.end(stream)?;
@@ -1298,7 +1298,7 @@ impl ServerSession {
     fn head(&mut self, stream: u64, whole: bool, bytes: &[u8]) -> Result<Option<String>, Fail> {
         let mut st = self.hub.lock();
         st.known(stream)?;
-        let head = wire::read_response_head(bytes)?;
+        let mut head = wire::read_response_head(bytes)?;
         // Two walks of the head: its records read into a map, and the map encoded by hyper.
         #[cfg(test)]
         crate::hub::cost::walked_out(2);
@@ -1324,6 +1324,21 @@ impl ServerSession {
                     "a response head's status is outside 200..=599 (101 only answers an upgrade)",
                 )
             })?;
+        // Hyper 1.13 carries its implicit chunked suffix into later Connection and Trailer
+        // groups. Make the final coding explicit so only Transfer-Encoding gets the suffix.
+        let te = http::header::TRANSFER_ENCODING;
+        if !st.h2_server
+            && head
+                .headers
+                .get_all(&te)
+                .iter()
+                .next_back()
+                .is_some_and(|v| !h1::is_chunked(v.as_bytes()))
+        {
+            head.headers
+                .try_append(te, HeaderValue::from_static("chunked"))
+                .map_err(|_| invalid("too many HTTP header fields"))?;
+        }
         let Some(slot) = st.served(stream) else {
             return Ok(None);
         };
