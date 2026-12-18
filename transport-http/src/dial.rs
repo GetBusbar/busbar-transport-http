@@ -42,8 +42,8 @@ use crate::fast::{grow_wiped, known, put, wipe_free, HOLD_MAX};
 use crate::h1::{at, span, NameGroups};
 use crate::hub::{Call, Wire, HIGH_WATER, RESET_PROTOCOL, RESET_TIMEOUT};
 use crate::settings::Settings;
-use crate::Put;
 use crate::{h1, invalid, target, wire};
+use crate::{Put, WireOutput};
 
 /// hyper's first read of a head (its read buffer's first size).
 const READ_FIRST: usize = h1::FIRST_READ;
@@ -317,11 +317,14 @@ impl Events {
         }
     }
 
-    /// At the start of an ingest or timer the answer has its full event budget.
-    fn drain(&mut self, out: &mut impl Put) -> Result<(), Fail> {
+    /// Drain in order before wire output. Only the final record can use the control slot, and
+    /// only when the connection needs neither a wake nor a close.
+    fn drain(&mut self, out: &mut impl Put, control: bool) -> Result<(), Fail> {
         let mut progressed = false;
         while let Some(record) = self.owed.front() {
-            if out.append(record).is_err() {
+            let needs_tail = self.owed.len() > 1 || control;
+            if (needs_tail && !out.fits_before_control(record.len())) || out.append(record).is_err()
+            {
                 if !progressed {
                     return Err(Fail::failed_because(
                         F_LIMIT,
@@ -825,7 +828,7 @@ impl Dial {
                     return Ok(false);
                 };
                 out.opened(id)?;
-                self.finish(mio, out, now, Call::Emit)?;
+                self.finish(mio, out, now, Call::Emit, false)?;
                 return Ok(true);
             }
             // Pieces for a stream whose request is whole on the wire: hyper's queue takes none of them.
@@ -841,7 +844,7 @@ impl Dial {
             if pieces & piece::END != 0 {
                 known(self.highest, stream)?;
             }
-            self.finish(mio, out, now, Call::Emit)?;
+            self.finish(mio, out, now, Call::Emit, false)?;
             return Ok(true);
         }
         match pieces {
@@ -855,7 +858,7 @@ impl Dial {
                     // hyper's connection, with no request in flight, ends with its sender.
                     self.over = true;
                 }
-                self.finish(mio, out, now, Call::Goodbye)?;
+                self.finish(mio, out, now, Call::Goodbye, false)?;
                 return Ok(true);
             }
             piece::RESET | piece::REFUSE => {
@@ -875,7 +878,7 @@ impl Dial {
             }
             _ => return Err(Fail::unsupported()),
         }
-        self.finish(mio, out, now, Call::Emit)?;
+        self.finish(mio, out, now, Call::Emit, false)?;
         Ok(true)
     }
 
@@ -1058,7 +1061,7 @@ impl Dial {
         mio: &mut MemIo,
         out: &mut impl Put,
     ) -> Result<(), Fail> {
-        self.events.drain(out)?;
+        let deferred = !self.events.owed.is_empty();
         if !self.over {
             if self.ex.is_none() {
                 // hyper's connection between exchanges reads a byte as an unexpected message, and the end of
@@ -1087,7 +1090,7 @@ impl Dial {
                 }
             }
         }
-        self.finish(mio, out, now, Call::Ingest)
+        self.finish(mio, out, now, Call::Ingest, deferred)
     }
 
     /// The conn's own timer: the request ceiling.
@@ -1097,11 +1100,11 @@ impl Dial {
         mio: &mut MemIo,
         out: &mut impl Put,
     ) -> Result<(), Fail> {
-        self.events.drain(out)?;
+        let deferred = !self.events.owed.is_empty();
         if !self.over && self.ex.as_ref().is_some_and(|e| now >= e.deadline) {
             self.time_out(out);
         }
-        self.finish(mio, out, now, Call::Ingest)
+        self.finish(mio, out, now, Call::Ingest, deferred)
     }
 
     /// The exchange outran `limits.upstream_request_timeout_secs`: reset, and hyper's connection goes.
@@ -1442,12 +1445,13 @@ impl Dial {
     /// `hub::finish` for the fast path, in its order: the bytes as labelled parts with the end marks
     /// reached (the events were told as they were read), the end marks this session states itself,
     /// NO_NEW_STREAMS, one WAKE_AT, CLOSE once the conn is over.
-    pub(crate) fn finish(
+    fn finish(
         &mut self,
         mio: &mut MemIo,
         out: &mut impl Put,
         now: u64,
         call: Call,
+        deferred: bool,
     ) -> Result<(), Fail> {
         if self.events.full {
             return Err(Fail::failed_because(
@@ -1455,11 +1459,23 @@ impl Dial {
                 "a response record exceeds the backlog limit",
             ));
         }
+        // While a record was waiting, `tell` queued every new record behind it. We now know whether
+        // the last record also needs room for a deadline, a close or a retry of pending wire output.
+        if deferred {
+            let control =
+                self.over || self.ex.is_some() || !self.reqs.is_empty() || !self.ends.is_empty();
+            self.events.drain(out, control)?;
+        }
+        let waiting = !self.events.owed.is_empty();
+        let mut wire = WireOutput {
+            out,
+            reserve: deferred || (call == Call::Ingest && waiting),
+        };
         let left = {
             let mut leaving = Leaving {
                 reqs: &mut self.reqs,
             };
-            mio.flush(out, &mut leaving)
+            mio.flush(&mut wire, &mut leaving)
         };
         if left.fault {
             return Err(Fail::failed_because(
@@ -1488,22 +1504,22 @@ impl Dial {
         self.reqs.retain(|(_, w)| !w.ended);
         let mut ends_left = false;
         while let Some(end) = self.ends.pop() {
-            if end.put(out).is_err() {
+            if end.put(&mut wire).is_err() {
                 self.ends.push(end);
                 ends_left = true;
                 break;
             }
         }
+        let unfinished = waiting || left.full || ends_left;
+        wire.reserve = unfinished || self.ex.is_some();
         if call == Call::Ingest
             && !self.no_new_told
             && !self.over
             && self.no_new
-            && records::put_no_new_streams(out).is_ok()
+            && records::put_no_new_streams(&mut wire).is_ok()
         {
             self.no_new_told = true;
         }
-        let waiting = !self.events.owed.is_empty();
-        let unfinished = waiting || left.full || ends_left;
         let closed = self.over && !unfinished && left.held == 0;
         match call {
             Call::Goodbye => {

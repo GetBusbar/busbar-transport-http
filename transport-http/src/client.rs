@@ -543,8 +543,21 @@ impl ClientSession {
                     .next()
                     .ok_or_else(|| invalid("a piece that carries bytes has no entry"))
             };
-            // Resolve every blob and validate trailers before opening a stream or queuing bytes.
             let head = (pieces & piece::HEAD != 0).then(&mut next).transpose()?;
+            if head.is_some() {
+                if stream != 0 {
+                    return Err(invalid(
+                        "a request head opens a stream: it comes on stream 0",
+                    ));
+                }
+                // A busy dial declines the whole set without inspecting the request or its trailers.
+                let st = self.hub.lock();
+                if st.over || st.no_new || (!self.h2 && st.active > 0) {
+                    out.busy()?;
+                    return Ok(());
+                }
+            }
+            // Resolve every remaining blob and validate trailers before opening or queuing bytes.
             let body = (pieces & piece::BODY != 0).then(&mut next).transpose()?;
             let trailers = (pieces & piece::TRAILERS != 0)
                 .then(|| wire::read_pairs(next()?))
@@ -555,20 +568,9 @@ impl ClientSession {
             let whole = pieces == (piece::HEAD | piece::END)
                 || (pieces == piece::HEAD && arg & END_STREAM != 0);
             if let Some(head) = head {
-                if stream != 0 {
-                    return Err(invalid(
-                        "a request head opens a stream: it comes on stream 0",
-                    ));
-                }
                 let ended = pieces & piece::END != 0;
-                let Some(id) = self.open(whole, ended, head)? else {
-                    // Busy: no stream opened, nothing written, nothing of the head kept. Not a fault: the
-                    // engine opens the request on another connection.
-                    out.busy()?;
-                    return Ok(());
-                };
-                out.opened(id)?;
-                stream = id;
+                stream = self.open(whole, ended, head)?;
+                out.opened(stream)?;
             }
             if let Some(body) = body {
                 if self.hub.queue(stream, body, self.settings.body_max)? {
@@ -639,21 +641,14 @@ impl ClientSession {
         Uri::from_parts(parts).map_err(|_| invalid("the request target is not a URI"))
     }
 
-    /// Opens an exchange from the engine's request head. `Ok(None)`: the session cannot carry it now
-    /// (STREAM_BUSY). `whole`: the head is the whole request. `ended`: END came with the head.
+    /// Opens an exchange after the busy check. `whole`: the head is the whole request.
+    /// `ended`: END came with the head.
     ///
     /// A head with no H_BODY_LEN and no END on an HTTP/2 session opens a body of unknown length: its
     /// pieces are DATA frames, the ceiling holds per piece, and the request ceiling bounds only the answer's
     /// head. HTTP/1.1 keeps the whole-exchange ceiling and a chunked body (the engine refuses an open body
     /// on a session without S_MULTIPLEX).
-    fn open(&mut self, whole: bool, ended: bool, bytes: &[u8]) -> Result<Option<u64>, Fail> {
-        // Busy is decided before anything of the head is read: nothing of it is kept.
-        {
-            let st = self.hub.lock();
-            if st.over || st.no_new || (!self.h2 && st.active > 0) {
-                return Ok(None);
-            }
-        }
+    fn open(&mut self, whole: bool, ended: bool, bytes: &[u8]) -> Result<u64, Fail> {
         let mut head = wire::read_request_head(bytes, self.h2)?;
         // 1.6.0 refuses a sealed query value on an HTTP/2 dial, before anything of it reaches hyper: the
         // HTTP/2 client loses the target's sealed places (h2 clears a request's extensions before it
@@ -749,6 +744,6 @@ impl ClientSession {
             self.h2,
             open,
         ));
-        Ok(Some(id))
+        Ok(id)
     }
 }

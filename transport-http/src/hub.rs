@@ -40,7 +40,7 @@ use http_body::{Body, Frame, SizeHint};
 use hyper::client::conn::{http1, http2};
 
 use crate::wire;
-use crate::Put;
+use crate::{Put, WireOutput};
 
 /// HTTP/2 receive windows for both roles, in bytes. Give hyper the same limits the engine sees.
 pub(crate) const H2_SESSION: SessionRec = SessionRec {
@@ -132,9 +132,31 @@ impl Event {
         }
     }
 
-    /// Writes the event's records. A body that does not fit whole keeps what is left, so a re-queued event
-    /// never repeats a piece already written.
-    fn write(&mut self, w: &mut impl Put) -> Result<(), Full> {
+    /// Whether `write_one` fits in `out` with room left for a trailing WAKE_AT or CLOSE.
+    fn fits_before_control(&self, out: &mut impl Put) -> bool {
+        let need = match self {
+            Event::Head { head, .. } => 16usize.checked_add(head.len()).and_then(HeadBuf::room),
+            Event::Request { parts, tls, .. } => {
+                return out.fits_head_with_before_control(|nested| {
+                    wire::write_request_head(nested, parts, *tls)
+                });
+            }
+            Event::Body { bytes, .. } => 16usize
+                .checked_add(bytes.len().min(PIECE))
+                .and_then(HeadBuf::room),
+            Event::Joined { buf, .. } => 16usize.checked_add(buf.len()).and_then(HeadBuf::room),
+            Event::Trailers { pairs, .. } => {
+                8usize.checked_add(pairs.len()).and_then(HeadBuf::room)
+            }
+            Event::End(_) | Event::Writable(_) => HeadBuf::room(8),
+            Event::Reset { .. } => HeadBuf::room(16),
+            Event::Raw(records) => Some(records.len()),
+        };
+        need.is_some_and(|bytes| out.fits_before_control(bytes))
+    }
+
+    /// Write one indivisible record. The caller advances a body only after the write succeeds.
+    fn write_one(&self, w: &mut impl Put) -> Result<(), Full> {
         match self {
             Event::Head { stream, end, head } => w.head(*stream, *end, head),
             Event::Request {
@@ -145,14 +167,7 @@ impl Event {
             } => w.head_with(*stream, *end, |nested| {
                 wire::write_request_head(nested, parts, *tls)
             }),
-            Event::Body { stream, bytes } => {
-                while !bytes.is_empty() {
-                    let n = bytes.len().min(PIECE);
-                    w.body(*stream, 0, &bytes[..n])?;
-                    bytes.advance(n);
-                }
-                Ok(())
-            }
+            Event::Body { stream, bytes } => w.body(*stream, 0, &bytes[..bytes.len().min(PIECE)]),
             Event::Joined { stream, buf } => w.body(*stream, 0, &buf[..]),
             Event::Trailers { stream, pairs } => w.trailers(*stream, pairs),
             Event::End(stream) => w.stream_end(*stream),
@@ -1611,18 +1626,32 @@ pub(crate) fn finish(
     now: u64,
     call: Call,
 ) -> Result<(), Fail> {
+    // A newly produced event gets one chance to defer. On retry the first record must fit.
+    let deferred = call == Call::Ingest && !hub.lock().events.is_empty();
     let ran = mio.run(now, RUN_BUDGET);
     if let Call::Begin(session) = call {
         session.put(out)?;
     }
     let mut st = hub.lock();
     if call == Call::Ingest {
+        let control = deferred
+            && (st.over
+                || ran == Ran::Closed
+                || !st.ends.is_empty()
+                || mio.next_wake().is_some()
+                || !mio.is_settled());
         let mut progressed = false;
         while let Some(mut event) = st.events.pop_front() {
-            if event.write(out).is_err() {
-                let blocked = !progressed && matches!(event, Event::Raw(_));
+            if matches!(&event, Event::Body { bytes, .. } if bytes.is_empty()) {
+                continue;
+            }
+            let more = !st.events.is_empty()
+                || matches!(&event, Event::Body { bytes, .. } if bytes.len() > PIECE);
+            if ((control || (deferred && more)) && !event.fits_before_control(out))
+                || event.write_one(out).is_err()
+            {
                 st.events.push_front(event);
-                if blocked {
+                if deferred && !progressed {
                     return Err(Fail::failed_because(
                         F_LIMIT,
                         "the answer cannot fit the first deferred record",
@@ -1631,19 +1660,29 @@ pub(crate) fn finish(
                 break;
             }
             progressed = true;
-            if let Event::Head { stream, .. } | Event::Request { stream, .. } = event {
-                st.told(stream);
+            match &mut event {
+                Event::Head { stream, .. } | Event::Request { stream, .. } => st.told(*stream),
+                Event::Body { bytes, .. } if bytes.len() > PIECE => {
+                    bytes.advance(PIECE);
+                    st.events.push_front(event);
+                }
+                _ => {}
             }
         }
     }
     // The bytes first, then the end marks: an end mark this session states itself names a stream none of
     // whose bytes are still inside the plugin, so it may follow any part.
+    let waiting = !st.events.is_empty();
+    let mut wire = WireOutput {
+        out,
+        reserve: deferred || (call == Call::Ingest && waiting),
+    };
     let left = {
         let mut leaving = Leaving {
             st: &mut st,
             translate: hub.translate.load(Ordering::Acquire),
         };
-        mio.flush(out, &mut leaving)
+        mio.flush(&mut wire, &mut leaving)
     };
     if left.fault {
         return Err(Fail::failed_because(
@@ -1665,7 +1704,7 @@ pub(crate) fn finish(
         // it discarded. Once the pipe is empty and closed, that label cannot advance.
         let missing = st.streams.iter_mut().find_map(|(id, s)| {
             let w = &mut s.wire;
-            if w.open() && w.handed && w.engine_ended {
+            if w.open() && w.handed && w.engine_ended && w.serializer.is_none() {
                 w.ended = true;
                 Some(*id)
             } else {
@@ -1683,27 +1722,26 @@ pub(crate) fn finish(
     }
     let mut ends_left = false;
     while let Some(end) = st.ends.pop() {
-        if end.put(out).is_err() {
+        if end.put(&mut wire).is_err() {
             st.ends.push(end);
             ends_left = true;
             break;
         }
     }
     // A dial whose far end takes no new stream says so once, where events may be told.
+    let unfinished = waiting || left.full || ends_left;
     if call == Call::Ingest
         && !st.no_new_told
         && !st.over
         && (st.no_new || st.sender.as_ref().is_some_and(Sender::is_closed))
-        && records::put_no_new_streams(out).is_ok()
     {
-        st.no_new_told = true;
+        wire.reserve = unfinished || mio.next_wake().is_some();
+        st.no_new_told = records::put_no_new_streams(&mut wire).is_ok();
     }
-    let waiting = !st.events.is_empty();
     let over = st.over;
     drop(st);
     drop(discarded);
 
-    let unfinished = waiting || left.full || ends_left;
     let closed = (over || ran == Ran::Closed) && !unfinished && left.held == 0;
     match call {
         Call::Goodbye => {
