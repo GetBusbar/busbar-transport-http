@@ -106,10 +106,8 @@ fn emit(
 /// A `timer` call's answer (none when the session has nothing to run).
 fn pump(s: &mut ServerSession, now: u64) -> Answer {
     let mut out = Reply::new();
-    match s.timer(now, &mut out) {
-        Ok(()) => read(&out),
-        Err(_) => Vec::new(),
-    }
+    s.timer(now, &mut out).expect("timer");
+    read(&out)
 }
 
 /// HTTP/2 frames of a run of whole frames (a leading client preface skipped): (type, flags, stream, payload).
