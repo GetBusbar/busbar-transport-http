@@ -394,7 +394,26 @@ export CONF_HEAD="${MODERNCI_COMMIT:-$actual_head}"
 # busbar itself carries no .busbar-ref: its core suites judge this checkout, so the pin is HEAD.
 if [ -f .busbar-ref ]; then
   sdk_pin="$(awk '{print $1; exit}' .busbar-ref)"
-  [[ "$sdk_pin" =~ ^[0-9a-f]{40}$ ]] || { say ".busbar-ref field 1 is not a full sha: '$sdk_pin'"; exit 2; }
+  # A tagged SDK is pinned by its lockfile commit. Never resolve a moving tag over the network.
+  if [[ ! "$sdk_pin" =~ ^[0-9a-f]{40}$ ]]; then
+    sdk_pin="$(python3 -I - "$sdk_pin" <<'PYLOCK'
+import re, sys, tomllib
+
+with open("Cargo.toml", "rb") as manifest:
+    sdk = tomllib.load(manifest)["workspace"]["dependencies"]["busbar-plugin-sdk"]
+tag = sys.argv[1]
+if not tag or sdk.get("tag") != tag:
+    raise SystemExit(".busbar-ref does not match the SDK tag in Cargo.toml")
+with open("Cargo.lock", "rb") as lock:
+    sources = [p.get("source", "") for p in tomllib.load(lock)["package"]
+               if p["name"] == "busbar-plugin-sdk"]
+prefix = f"git+{sdk['git']}?tag={tag}#"
+if len(sources) != 1 or not re.fullmatch(re.escape(prefix) + "[0-9a-f]{40}", sources[0]):
+    raise SystemExit("expected one locked SDK commit for the manifest tag")
+print(sources[0][len(prefix):])
+PYLOCK
+)" || exit 2
+  fi
   pin="${BUSBAR_ADMISSION_CORE_REVISION:-}"
   [[ "$pin" =~ ^[0-9a-f]{40}$ ]] || { say "BUSBAR_ADMISSION_CORE_REVISION must select the exact assembled host; .busbar-ref selects only its SDK"; exit 2; }
 else
