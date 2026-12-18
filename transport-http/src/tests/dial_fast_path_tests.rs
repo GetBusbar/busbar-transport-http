@@ -1147,6 +1147,84 @@ fn tight(room: usize, c: Call) -> Call {
     Call::Tight(room, Box::new(c))
 }
 
+#[test]
+fn a_later_connection_close_is_reported_before_the_body_finishes() {
+    for hyper in [false, true] {
+        let mut out = Reply::new();
+        let mut s = if hyper {
+            ClientSession::begin_hyper_only("", false, Settings::default(), 1, &mut out)
+        } else {
+            ClientSession::begin("", false, Settings::default(), 1, &mut out)
+        }
+        .expect("begin");
+        call_into(&mut s, 2, &whole(&req("GET", "/")), &mut Reply::new()).expect("open");
+        let mut out = Reply::new();
+        s.ingest(3, b"HTTP/1.1 200 OK\r\nconnection: keep-alive\r\nConnection: Close\r\ncontent-length: 4\r\n\r\nab", &mut out).expect("response");
+        assert!(records(out.as_bytes())
+            .iter()
+            .any(|(t, _)| *t == tag::NO_NEW_STREAMS));
+    }
+}
+
+#[test]
+fn goodbye_fails_when_the_pending_request_does_not_fit() {
+    let mut s =
+        ClientSession::begin("", false, Settings::default(), 1, &mut Reply::new()).expect("begin");
+    let mut room = [0; 40];
+    call_into(
+        &mut s,
+        2,
+        &whole(&req("GET", "/pending")),
+        &mut Fixed::new(&mut room),
+    )
+    .expect("opened");
+    let error = s
+        .emit(3, 0, CLOSE, (0, 0), &[], &mut Fixed::new(&mut room))
+        .expect_err("pending wire bytes");
+    assert_eq!(error.code(), busbar_plugin_sdk::fail::failed::F_LIMIT);
+}
+
+#[test]
+fn deferred_response_records_drain_in_order_with_fixed_room() {
+    let mut s =
+        ClientSession::begin("", false, Settings::default(), 1, &mut Reply::new()).expect("begin");
+    call_into(&mut s, 2, &whole(&req("GET", "/")), &mut Reply::new()).expect("open");
+    let mut response = b"HTTP/1.1 200 OK\r\ncontent-length: 49152\r\n\r\n".to_vec();
+    for byte in b"abc" {
+        response.extend(std::iter::repeat_n(*byte, 16 * 1024));
+    }
+    let mut room = vec![0; 16 * 1024 + 256];
+    for (i, byte) in b"abc".iter().enumerate() {
+        let mut out = Fixed::new(&mut room);
+        if i == 0 {
+            s.ingest(3, &response, &mut out).expect("response");
+        } else {
+            s.timer(3, &mut out).expect("drain");
+        }
+        let answer = records(out.as_bytes());
+        let body = answer
+            .iter()
+            .find(|(t, _)| *t == tag::STREAM_BODY)
+            .expect("one body piece per call");
+        assert_eq!(body.1[16..], vec![*byte; 16 * 1024]);
+        assert_eq!(answer.iter().any(|(t, _)| *t == tag::STREAM_END), i == 2);
+        assert_eq!(answer.iter().any(|(t, _)| *t == tag::WAKE_AT), i != 2);
+    }
+}
+
+#[test]
+fn a_deferred_head_larger_than_a_fresh_answer_fails_instead_of_spinning() {
+    let mut s =
+        ClientSession::begin("", false, Settings::default(), 1, &mut Reply::new()).expect("begin");
+    call_into(&mut s, 2, &whole(&req("GET", "/")), &mut Reply::new()).expect("open");
+    let mut room = [0; 40];
+    s.ingest(3, OK, &mut Fixed::new(&mut room)).expect("defer");
+    let error = s
+        .timer(4, &mut Fixed::new(&mut room))
+        .expect_err("head cannot fit");
+    assert_eq!(error.code(), busbar_plugin_sdk::fail::failed::F_LIMIT);
+}
+
 /// A request that arrives while the last request's bytes still wait to leave (the answers it went out in
 /// had no room for them) is opened as hyper opens it, in order after them: never BUSY. Whether the fast
 /// path takes it or hands the conn to hyper, the waiting bytes leave first under their own stream.

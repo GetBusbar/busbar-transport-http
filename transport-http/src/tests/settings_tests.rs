@@ -60,6 +60,39 @@ fn bad_documents_are_refused() {
     }
 }
 
+/// A refusal names the key of a count or flag of the wrong type, calls an unknown key one, and never quotes
+/// the document (an unknown key is the operator's text, as a value is).
+#[test]
+fn a_refusal_names_the_key_and_quotes_nothing() {
+    for (text, says) in [
+        (
+            r#"{"advanced.upstream_http1_only":null}"#,
+            "advanced.upstream_http1_only must be true or false",
+        ),
+        (
+            r#"{"advanced.upstream_h2_prior_knowledge":1}"#,
+            "advanced.upstream_h2_prior_knowledge must be true or false",
+        ),
+        (
+            r#"{"limits.upstream_request_timeout_secs":null}"#,
+            "limits.upstream_request_timeout_secs must be a count above 0",
+        ),
+        (
+            r#"{"advanced.upstream_http1_only":true,"advanced.typo-9f3a":true}"#,
+            "a key outside the accepted keys",
+        ),
+    ] {
+        let fail = load(text.as_bytes()).expect_err(text);
+        assert_eq!(fail.code(), R_CONFIG, "{text}");
+        assert!(fail.text().contains(says), "{text}: {}", fail.text());
+        assert!(
+            !fail.text().contains("typo-9f3a"),
+            "{text}: {}",
+            fail.text()
+        );
+    }
+}
+
 /// The offer: both ids by default, h2 only on prior knowledge, http/1.1 only under `http1_only` (which wins).
 #[test]
 fn the_offer_follows_the_two_keys() {
