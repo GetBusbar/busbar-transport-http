@@ -52,7 +52,8 @@ use busbar_plugin_sdk::fail::{
 use busbar_plugin_sdk::host::HostExt;
 use busbar_plugin_sdk::memio::records::RecordPut;
 use busbar_plugin_sdk::typed::transport::{
-    scheme, Conn, Declare, Emit, Methods, Role, Sides, Sink, Transport, Wire,
+    scheme, Conn, Declare, Emit, HeadBuf, HeadOut, HeadWrite, Methods, Role, Sides, Sink,
+    Transport, Wire,
 };
 use busbar_plugin_sdk::typed::{Ctx, Full, Plugin};
 
@@ -63,10 +64,91 @@ use crate::settings::Settings;
 
 pub use target::{encode_target, REFUSED as TARGET_REFUSED};
 
+/// 1024-byte (8-byte aligned) ASCII padding used to probe remaining sink capacity via `HeadWrite::text`.
+const PROBE_PAD: &str = concat!(
+    "................................................................",
+    "................................................................",
+    "................................................................",
+    "................................................................",
+    "................................................................",
+    "................................................................",
+    "................................................................",
+    "................................................................",
+    "................................................................",
+    "................................................................",
+    "................................................................",
+    "................................................................",
+    "................................................................",
+    "................................................................",
+    "................................................................",
+    "................................................................",
+);
+
 /// What a framing function needs of the answer it writes: the typed sink, and the SDK's memio record writer
 /// (the labelled parts and end marks hyper's bytes leave as). `Wire`, `Backlog` and a plain record buffer all are.
-pub(crate) trait Put: Sink + RecordPut<Full = Full> {}
+pub(crate) trait Put: Sink + RecordPut<Full = Full> {
+    /// Probe whether `need` bytes fit with room for a trailing WAKE_AT or CLOSE (both 16 bytes:
+    /// 8-byte record header + 8-byte payload). The outer `trailers_with` record (header + `StreamFlow`)
+    /// accounts for those 16 bytes and rolls back the entire probe cleanly on `Err(Full)`.
+    fn fits_before_control(&mut self, need: usize) -> bool {
+        let Some(mut rem) = need.checked_add(7).map(|n| n & !7) else {
+            return false;
+        };
+        let mut fits = false;
+        let _ = self.trailers_with(0, |probe| {
+            while rem > 0 {
+                let take = (rem - 8).min(PROBE_PAD.len());
+                probe.text(&PROBE_PAD[..take])?;
+                rem -= 8 + take;
+            }
+            fits = true;
+            Err(Full)
+        });
+        fits
+    }
+
+    /// Probe a streamed `STREAM_HEAD` written via `head_with` with room for a trailing WAKE_AT or CLOSE.
+    /// Outer `trailers_with` accounts for the 16-byte control record; `status(0)` (16 bytes) + `text("")`
+    /// (8 bytes) account for `STREAM_HEAD`'s 24-byte header + prefix.
+    fn fits_head_with_before_control(
+        &mut self,
+        fill: impl FnOnce(&mut HeadOut<'_, '_>) -> Result<(), Full>,
+    ) -> bool {
+        let mut fits = false;
+        let _ = self.trailers_with(0, |probe| {
+            probe.status(0)?;
+            probe.text("")?;
+            fill(probe)?;
+            fits = true;
+            Err(Full)
+        });
+        fits
+    }
+}
 impl<T: Sink + RecordPut<Full = Full>> Put for T {}
+
+/// Keep the same control slot free while MemIo flushes parts and end marks after deferred events.
+struct WireOutput<'a, W> {
+    out: &'a mut W,
+    reserve: bool,
+}
+
+impl<W: Put> RecordPut for WireOutput<'_, W> {
+    type Full = Full;
+
+    fn put_parts(&mut self, tag: u16, parts: &[&[u8]]) -> Result<(), Full> {
+        if self.reserve {
+            let need = parts
+                .iter()
+                .try_fold(0usize, |acc, part| acc.checked_add(part.len()))
+                .and_then(HeadBuf::room);
+            if !need.is_some_and(|bytes| self.out.fits_before_control(bytes)) {
+                return Err(Full);
+            }
+        }
+        self.out.put_parts(tag, parts)
+    }
+}
 
 /// The refusal of input this plugin cannot read or carry (R_INVALID), with `text` as its reason.
 pub(crate) fn invalid(text: &'static str) -> Fail {
