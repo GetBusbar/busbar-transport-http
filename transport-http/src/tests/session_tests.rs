@@ -76,6 +76,56 @@ fn emit(
 
 const GET: &[u8] = b"GET /x/entries HTTP/1.1\r\nhost: peer.test\r\nauthorization: Bearer k\r\n\r\n";
 
+#[test]
+fn goodbye_discards_a_pipelined_request_before_its_head_is_announced() {
+    for hyper in [false, true] {
+        for reason in [CR_DRAIN, CR_REVOKED] {
+            let mut s = accepted(1);
+            if hyper {
+                s = s.hyper_only();
+            }
+            assert_eq!(heads(&ingest(&mut s, 2, GET)), [(1, true)]);
+            assert!(heads(&ingest(&mut s, 3, GET)).is_empty());
+            let first = emit(
+                &mut s,
+                4,
+                1,
+                E_HEAD,
+                SH_END_STREAM,
+                status(204, &[]).as_bytes(),
+            );
+            assert_eq!(count(&first, tag::WAKE_AT), 1);
+            assert!(heads(&first).is_empty());
+            let goodbye = close(&mut s, 5, reason);
+            assert_eq!(count(&goodbye, tag::CLOSE), 1);
+            assert_eq!(count(&goodbye, tag::WIRE_END), 0);
+            assert!(heads(&pump(&mut s, 6)).is_empty());
+        }
+    }
+}
+
+#[test]
+fn only_transfer_encoding_gets_the_implicit_chunked_suffix() {
+    let mut s = accepted(1);
+    ingest(&mut s, 2, GET);
+    let head = status(
+        200,
+        &[
+            ("transfer-encoding", "gzip"),
+            ("connection", "close"),
+            ("trailer", "x-sum"),
+        ],
+    );
+    let answer = emit(&mut s, 3, 1, E_HEAD, 0, head.as_bytes());
+    let wire = dateless(&written(&answer));
+    assert!(
+        wire.contains(
+            "transfer-encoding: gzip, chunked\r\nconnection: close\r\ntrailer: x-sum\r\n"
+        ),
+        "{wire}"
+    );
+}
+
 /// A kept-alive HTTP/1.1 conn carries one request after another, each its own stream.
 #[test]
 fn a_kept_alive_conn_serves_one_request_after_another() {
@@ -178,10 +228,8 @@ fn a_response_is_written_as_handed() {
 /// the pump these tests always ran after an answer's last piece.
 fn release(s: &mut ServerSession, now: u64, _stream: u64) -> Vec<u8> {
     let mut out = Reply::new();
-    match s.timer(now, &mut out) {
-        Ok(()) => written(&read(&out)),
-        Err(_) => Vec::new(),
-    }
+    s.timer(now, &mut out).expect("timer");
+    written(&read(&out))
 }
 
 /// THE WIRE PIN: what a kept-alive HTTP/1.1 conn writes for a content-length answer, a streamed (chunked)
@@ -1347,6 +1395,15 @@ fn an_h1_body_without_a_length_stays_chunked_and_bounded_over_the_whole_exchange
         String::from_utf8_lossy(&wire)
     );
     assert!(emit_to(&mut s, 6, E_BODY, b"ab").is_err());
+    let mut accepted = emit_to(&mut s, 7, E_BODY, b"d").expect("one byte remains");
+    accepted.extend(emit_to(&mut s, 8, E_END, b"").expect("end"));
+    accepted.extend(timer_at(&mut s, 9));
+    let ends: Vec<_> = accepted
+        .iter()
+        .filter(|(t, _)| *t == tag::WIRE_END)
+        .map(|(_, b)| u32::from_le_bytes(b[8..12].try_into().expect("end kind")))
+        .collect();
+    assert_eq!(ends, [busbar_plugin_sdk::memio::records::END_FLUSH]);
     let (mut s, _) = open_post(tight(), "http/1.1", None);
     assert_eq!(count(&timer_at(&mut s, 10 * SECOND), tag::STREAM_RESET), 1);
 }
@@ -1911,6 +1968,29 @@ fn a_hundred_one_byte_chunks_in_one_ingest_are_joined_into_few_body_records() {
     assert!(records.len() <= 2, "{} records", records.len());
     assert_eq!(records.concat(), want);
     assert_eq!(count(&body, tag::STREAM_END), 1);
+}
+
+#[test]
+fn malformed_trailers_with_a_head_leave_the_first_exchange_available() {
+    let mut s = ClientSession::begin("http/1.1", false, Settings::default(), 1, &mut Reply::new())
+        .expect("begin");
+    let head = dial_head("/first");
+    let mut out = Reply::new();
+    s.emit(
+        2,
+        0,
+        E_HEAD | E_BODY | piece::TRAILERS | E_END,
+        (0, 0),
+        &[head.as_bytes(), b"a", b"bad"],
+        &mut out,
+    )
+    .expect_err("invalid trailers");
+    assert!(out.as_bytes().is_empty());
+    s.emit(3, 0, E_HEAD | E_END, (0, 0), &[head.as_bytes()], &mut out)
+        .expect("open");
+    let answer = read(&out);
+    assert_eq!(count(&answer, tag::STREAM_OPENED), 1);
+    assert_eq!(stream(&answer[0].1), 1);
 }
 
 /// A body piece that travels with the head and is over the ceiling fails the emit with F_LIMIT before any

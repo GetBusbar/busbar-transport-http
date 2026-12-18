@@ -449,9 +449,10 @@ impl Fast {
         let whole = body.is_empty();
         // Older events go first: once one record waits, every later one waits behind it.
         let mut later = later || !self.events.is_empty();
+        let (_, groups) = self.lines.split();
         if !later
             && out
-                .head_with(id, whole, |n| req.write(bytes, tls, n))
+                .head_with(id, whole, |n| req.write(bytes, tls, groups, n))
                 .is_ok()
         {
             if let Some(s) = self.stream.as_mut() {
@@ -459,7 +460,7 @@ impl Fast {
             }
         } else {
             self.events
-                .head_with(id, whole, |n| req.write(bytes, tls, n))?;
+                .head_with(id, whole, |n| req.write(bytes, tls, groups, n))?;
             self.told_later = Some(id);
             owe(&mut self.events_of, id);
             later = true;
@@ -820,14 +821,9 @@ impl Fast {
                 && s.trailers.is_none()
                 && matches!(enc, Enc::Length(rest) if (chunk.len() as u64) < *rest)
             {
-                // Hyper 1.13's write_body_and_end fails before flushing its buffer. Its
-                // labels describe the discarded bytes, but neither bytes nor an end
-                // mark leave the pipe. Preserve that ordering even when HEAD shares
-                // this call with the short final BODY.
-                if write_head {
-                    self.labels.span(id, false, self.buf.len());
-                }
-                self.labels.span(id, true, chunk.len());
+                // The final write fails before flushing this call's head or body. A span for
+                // either would wait forever for discarded bytes and block the failure mark.
+                self.labels.end(id, Ended::Failed(0));
                 s.phase = Phase::Done;
                 s.queue = false;
                 self.over = true;
@@ -849,15 +845,6 @@ impl Fast {
                     if (chunk.len() as u64) >= owed {
                         self.labels.end(id, Ended::Flush);
                         self.message_done(now);
-                        return;
-                    }
-                    if eos {
-                        // The body ended short of its stated length: the message is given up and the
-                        // conn ends.
-                        self.labels.end(id, Ended::Failed(0));
-                        s.phase = Phase::Done;
-                        s.queue = false;
-                        self.over = true;
                         return;
                     }
                 }
@@ -935,6 +922,13 @@ impl Fast {
     /// ends failed. A revoke (`revoked`) ends the conn at once. Any other reason is hyper's graceful
     /// shutdown: a conn between messages ends at once, and a message in flight is finished first.
     fn goodbye(&mut self, revoked: bool) {
+        self.events = Backlog::new();
+        self.events_of.clear();
+        self.told_later = None;
+        if self.stream.as_ref().is_some_and(|s| !s.wire.told) {
+            self.stream = None;
+        }
+        self.finishing.retain(|s| s.wire.told);
         if revoked || !self.in_message() {
             self.over = true;
         } else {
@@ -942,7 +936,7 @@ impl Fast {
         }
         self.armed = false;
         for s in self.stream.iter_mut().chain(self.finishing.iter_mut()) {
-            if !s.wire.ended {
+            if s.wire.open() {
                 s.wire.ended = true;
                 self.ends.push(WireEnd {
                     stream: s.id,

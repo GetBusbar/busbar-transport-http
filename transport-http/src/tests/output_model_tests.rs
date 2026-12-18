@@ -163,6 +163,33 @@ fn healthz_on_http1_is_labelled_whole_and_ends_after_the_engines_end() {
     assert!(Answer::new(told.as_bytes()).any(|rec| matches!(rec, Ok(Rec::Head { stream: 2, .. }))));
 }
 
+#[test]
+fn a_short_final_body_fails_once_without_flushing_the_short_write() {
+    for combined in [true, false] {
+        let mut s = Served::begin("");
+        s.ingest(HEALTHZ);
+        let head = status(200, &[("content-length", "4")]);
+        let answer = if combined {
+            s.emit(
+                1,
+                piece::HEAD | piece::BODY | piece::END,
+                0,
+                &[head.as_bytes(), b"ab"],
+            )
+        } else {
+            s.emit(1, piece::HEAD, 0, &[head.as_bytes()]);
+            s.emit(1, piece::BODY | piece::END, 0, &[b"ab"])
+        };
+        assert!(parts(&answer, 1).is_empty());
+        let end = s
+            .host
+            .ending(1)
+            .expect("the short write must end the stream");
+        assert_eq!((end.how, end.arg, end.payload), (END_FAILED, 0, 0));
+        assert_eq!(s.host.open(), 0);
+    }
+}
+
 /// Rule L8, chunked: until the END piece the wire holds no last chunk, and no end mark is stated.
 #[test]
 fn a_chunked_answer_is_not_complete_on_the_wire_until_the_engines_end() {
@@ -532,6 +559,40 @@ fn empty_h2_request(d: &mut Dialled) -> u64 {
         "request serialized"
     );
     id
+}
+
+#[test]
+fn h2_wire_labels_survive_out_of_order_completion() {
+    use crate::hub::{finish, Call, Hub, Sink};
+    use hyper::serialization::{End, Labels};
+
+    let mut mio = busbar_plugin_sdk::memio::MemIo::new();
+    let hub = Hub::new(mio.executor(), mio.labels());
+    hub.translates();
+    let labels = Sink { hub: hub.clone() };
+    for wire in [1, 3, 5] {
+        let mut st = hub.lock();
+        st.h2 = true;
+        let id = st.open(None, None, 0);
+        st.told(id);
+        st.next_request(id);
+        drop(st.engine_end(id, false));
+        drop(st);
+        labels.request(Some(wire));
+    }
+    for (wire, expected) in [(3, 2), (1, 1), (5, 3)] {
+        labels.end(wire, End::Flush);
+        let mut out = Reply::new();
+        finish(&mut mio, &hub, &mut out, 1, Call::Ingest).expect("flush");
+        let ends: Vec<_> = Answer::new(out.as_bytes())
+            .filter_map(|rec| match rec.expect("record") {
+                Rec::End(end) => Some(end.stream),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ends, [expected]);
+    }
+    assert_eq!(hub.lock().streams(), 0);
 }
 
 #[test]

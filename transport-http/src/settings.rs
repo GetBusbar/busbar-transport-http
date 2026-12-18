@@ -2,7 +2,9 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! The instance settings (D_SCHEMA is `settings.schema.json`): four keys at their 1.5.5 paths. Empty or blank
-//! bytes mean `{}`; an unknown key, `null` and a wrong type are refused (REFUSED R_CONFIG, text naming the key).
+//! bytes mean `{}`; an unknown key, `null` and a wrong type are refused (REFUSED R_CONFIG). The text names the
+//! key of a count or flag of the wrong type, calls an unknown key one, lists the accepted keys, and never
+//! quotes the document.
 //!
 //! This plugin has no data and no older settings shape: no 1.5.5 config can hold a `transport` instance (IF
 //! §8.7), so `open`'s migration (IF §7.2, round 31) is one marker read that always says "current": a key this
@@ -13,7 +15,7 @@ use std::time::Duration;
 use busbar_plugin_sdk::fail::{refused::R_CONFIG, Fail};
 use serde::Deserialize;
 use sonic_rs::error::Category;
-use sonic_rs::{JsonValueTrait, Value};
+use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
 
 /// `advanced.upstream_h2_prior_knowledge`.
 const H2_PRIOR_KNOWLEDGE: &str = "advanced.upstream_h2_prior_knowledge";
@@ -158,6 +160,19 @@ fn json_error_reason(e: &sonic_rs::Error) -> &'static str {
     }
 }
 
+/// Why a well-formed object is refused, named by key and never quoting the document: a flag that is not
+/// `true` or `false` (`null` included), or a key outside the four. `None`: the parser's category says it.
+fn culprit(bytes: &[u8]) -> Option<String> {
+    let doc: Value = sonic_rs::from_slice(bytes).ok()?;
+    doc.as_object()?.iter().find_map(|(key, value)| match key {
+        H2_PRIOR_KNOWLEDGE | HTTP1_ONLY if !value.is_boolean() => {
+            Some(format!("{key} must be true or false"))
+        }
+        H2_PRIOR_KNOWLEDGE | HTTP1_ONLY | REQUEST_TIMEOUT_SECS | BODY_MAX_BYTES => None,
+        _ => Some("a key outside the accepted keys".to_owned()),
+    })
+}
+
 /// Reads `bytes` (empty or blank = `{}`) and validates it.
 ///
 /// # Errors
@@ -180,9 +195,9 @@ pub fn load(bytes: &[u8]) -> Result<Settings, Fail> {
         )));
     }
     let bag: Bag = sonic_rs::from_slice(bytes).map_err(|e| {
+        let reason = culprit(bytes).unwrap_or_else(|| json_error_reason(&e).to_owned());
         refuse(format!(
-            "settings: {} (keys: {H2_PRIOR_KNOWLEDGE}, {HTTP1_ONLY}, {REQUEST_TIMEOUT_SECS}, {BODY_MAX_BYTES}; flags are true or false)",
-            json_error_reason(&e)
+            "settings: {reason} (keys: {H2_PRIOR_KNOWLEDGE}, {HTTP1_ONLY}, {REQUEST_TIMEOUT_SECS}, {BODY_MAX_BYTES}; flags are true or false)"
         ))
     })?;
     let secs = count(

@@ -19,16 +19,31 @@ fn conformance(file: &str) -> PathBuf {
 
 #[test]
 fn a_port_drawn_twice_is_handed_out_once() {
+    // Two loopback ports this test holds bound and nothing accepts on: the local ends of two connections to a
+    // listener of its own. free_port's probe finds both closed whatever else the host runs, and neither is in
+    // the 20000-29999 range other runs draw from.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+    let to = listener.local_addr().expect("listener address");
+    let held = [
+        std::net::TcpStream::connect(to).expect("first held port"),
+        std::net::TcpStream::connect(to).expect("second held port"),
+    ];
+    let [a, b] = held
+        .each_ref()
+        .map(|s| s.local_addr().expect("held port").port());
     let dir = std::env::temp_dir().join(format!("busbar-ports-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let bin = dir.join("bin");
     std::fs::create_dir_all(&bin).expect("scratch");
-    // Draws 29997, 29997, 29998, then 29999 for ever: the second port must skip the repeated draw.
+    // Draws a, a, b, then no draw at all: the second port must skip the repeated draw, and a free_port that
+    // looped on would get an empty draw and end instead of hanging.
     let shuf = bin.join("shuf");
     std::fs::write(
         &shuf,
-        "#!/bin/sh\nn=$(cat \"$W/draws\" 2>/dev/null || echo 0); echo $((n + 1)) > \"$W/draws\"\n\
-         case $n in 0|1) echo 29997 ;; 2) echo 29998 ;; *) echo 29999 ;; esac\n",
+        format!(
+            "#!/bin/sh\nn=$(cat \"$W/draws\" 2>/dev/null || echo 0); echo $((n + 1)) > \"$W/draws\"\n\
+             case $n in 0|1) echo {a} ;; 2) echo {b} ;; *) exit 1 ;; esac\n"
+        ),
     )
     .expect("shuf");
     let mut perm = std::fs::metadata(&shuf).expect("shuf").permissions();
@@ -55,8 +70,9 @@ fn a_port_drawn_twice_is_handed_out_once() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert_eq!(got, "29997 29998", "the second port repeats the first");
+    assert_eq!(got, format!("{a} {b}"), "the second port repeats the first");
     std::fs::remove_dir_all(&dir).expect("scratch removed");
+    drop((held, listener));
 }
 
 /// wait_port (boot.sh) reports a subject served only while the subject lives: a port that accepts for another

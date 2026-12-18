@@ -113,10 +113,13 @@ cargo test --workspace
 
 Only the drop-in image is built with `dropped-in`. A Busbar build that links the plugin must not carry the exported symbol. The `golden` feature of `busbar-transport-http` is test-only.
 
-The workspace has two more members:
+The third workspace member, `transport-reference`, is a test image that the engine uses to check its transport adapter.
 
-- `transport-reference`: a test image (one message per line) that the engine's transport adapter is proven against.
-- `testing/conformance/capabilities`: conformance tooling.
+The workspace excludes `testing/conformance/capabilities`. CI tests the conformance tooling separately with
+
+```sh
+cargo test --locked --manifest-path testing/conformance/capabilities/Cargo.toml
+```
 
 The transport and migrate conformance cases are in `testing/conformance/cases.toml`. They run against the built release cdylib named by `BUSBAR_PLUGIN_CDYLIB`.
 

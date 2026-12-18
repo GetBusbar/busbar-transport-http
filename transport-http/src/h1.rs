@@ -161,6 +161,7 @@ impl Request {
         &self,
         bytes: &[u8],
         tls: bool,
+        groups: &mut NameGroups,
         w: &mut impl HeadWrite,
     ) -> Result<(), Full> {
         w.method(ascii(at(bytes, self.method)))?;
@@ -170,13 +171,10 @@ impl Request {
         }
         w.scheme(if tls { "https" } else { "http" })?;
         let lines = &self.lines[..self.n];
-        for (i, (name, _)) in lines.iter().enumerate() {
-            let name = at(bytes, *name);
-            if name.eq_ignore_ascii_case(b"host")
-                || lines[..i]
-                    .iter()
-                    .any(|(seen, _)| at(bytes, *seen).eq_ignore_ascii_case(name))
-            {
+        groups.build(lines.len(), |i| at(bytes, lines[i].0));
+        for first in groups.firsts() {
+            let name = at(bytes, lines[first].0);
+            if name.eq_ignore_ascii_case(b"host") {
                 continue;
             }
             let mut lowered = [0u8; NAME_MAX];
@@ -184,10 +182,8 @@ impl Request {
             lowered.copy_from_slice(name);
             lowered.make_ascii_lowercase();
             let lowered = ascii(lowered);
-            for (other, value) in &lines[i..] {
-                if at(bytes, *other).eq_ignore_ascii_case(name) {
-                    w.pair(lowered, at(bytes, *value))?;
-                }
+            for i in groups.members(first) {
+                w.pair(lowered, at(bytes, lines[i].1))?;
             }
         }
         Ok(())
@@ -266,7 +262,7 @@ pub(crate) fn parse_request(bytes: &[u8]) -> Option<Request> {
 
 const GROUP_NONE: u32 = u32::MAX;
 
-/// Reusable O(N) field-name grouping index for HTTP/1.1 response encoding: preserves first-seen
+/// Reusable O(N) field-name grouping index for HTTP/1.1 heads and trailers: preserves first-seen
 /// name order and per-name value order without heap allocations once warmed.
 #[derive(Default)]
 pub(crate) struct NameGroups {
@@ -282,8 +278,18 @@ impl NameGroups {
         self.next = Vec::new();
     }
 
-    fn build(&mut self, lines: &impl LineSet) {
-        let n = lines.count();
+    pub(crate) fn firsts(&self) -> impl Iterator<Item = usize> + '_ {
+        self.heads.iter().map(|&(first, _)| first as usize)
+    }
+
+    pub(crate) fn members(&self, first: usize) -> impl Iterator<Item = usize> + '_ {
+        std::iter::successors(Some(first), move |&i| {
+            let next = self.next[i];
+            (next != GROUP_NONE).then_some(next as usize)
+        })
+    }
+
+    pub(crate) fn build<'a>(&mut self, n: usize, name_at: impl Fn(usize) -> &'a [u8]) {
         self.heads.clear();
         self.next.clear();
         if n == 0 {
@@ -300,7 +306,7 @@ impl NameGroups {
         self.buckets.resize(cap, GROUP_NONE);
         let mask = cap - 1;
         for i in 0..n {
-            let name = lines.name(i);
+            let name = name_at(i);
             let mut slot = (name_hash(name) as usize) & mask;
             loop {
                 let entry = self.buckets[slot];
@@ -311,7 +317,7 @@ impl NameGroups {
                     break;
                 }
                 let (first, last) = &mut self.heads[entry as usize];
-                if lines.name(*first as usize).eq_ignore_ascii_case(name) {
+                if name_at(*first as usize).eq_ignore_ascii_case(name) {
                     self.next[*last as usize] = i as u32;
                     *last = i as u32;
                     break;
@@ -542,8 +548,8 @@ pub(crate) fn encode_head(
     let mut must_write_chunked = false;
     let mut prev_len: Option<u64> = None;
 
-    groups.build(lines);
-    for &(first, _) in &groups.heads {
+    groups.build(lines.count(), |i| lines.name(i));
+    for first in groups.firsts() {
         // A new name: the line of the one before it ends.
         if is_name_written {
             dst.extend_from_slice(if must_write_chunked {
@@ -553,7 +559,8 @@ pub(crate) fn encode_head(
             });
         }
         is_name_written = false;
-        let name = lines.name(first as usize);
+        must_write_chunked = false;
+        let name = lines.name(first);
         let is = |want: &str| name.eq_ignore_ascii_case(want.as_bytes());
         let (cl, te, conn, dt, tr) = (
             is("content-length"),
@@ -562,10 +569,7 @@ pub(crate) fn encode_head(
             is("date"),
             is("trailer"),
         );
-        let mut cur = first;
-        while cur != GROUP_NONE {
-            let k = cur as usize;
-            cur = groups.next[k];
+        for k in groups.members(first) {
             let value = lines.value(k);
             if cl {
                 if wrote_len && !is_name_written {
