@@ -16,7 +16,7 @@
 //! STREAM_FULL, so an event told during an `emit` waits for the next `ingest` or `timer`, and `finish` asks
 //! for that call with a WAKE_AT for "now".
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -411,6 +411,8 @@ struct Stream {
     quiet: bool,
     /// The tasks and bodies still alive that can speak for it.
     live: u32,
+    /// HTTP/2 dial only: the reverse of State::wires, assigned when hyper sends the request.
+    wire_id: Option<u32>,
     /// Its output on the wire.
     wire: Wire,
     /// A multiplexing session: inbound body bytes the engine's reader took and the far end's window has not
@@ -508,7 +510,7 @@ pub(crate) struct State {
     /// HTTP/2 dial: the exchanges handed to hyper and not yet given a wire stream, in order; and the wire
     /// stream of each one that was, until its output ends.
     submitted: VecDeque<u64>,
-    wires: Vec<(u32, u64)>,
+    wires: BTreeMap<u32, u64>,
     /// End marks this session states itself (a stream whose message never reached the serializer, or whose
     /// serializer finished before the engine's END piece): written in the next answer.
     ends: Vec<WireEnd>,
@@ -563,11 +565,14 @@ impl State {
         highest: u64,
         no_new: bool,
         no_new_told: bool,
-        events: Backlog,
+        events: VecDeque<Backlog>,
         ends: Vec<WireEnd>,
         wires: Vec<(u64, Wire)>,
     ) {
-        self.adopt(highest, events, ends, wires);
+        self.adopt(highest, Backlog::new(), ends, wires);
+        for record in events.into_iter().rev() {
+            self.events.push_front(Event::Raw(record));
+        }
         self.no_new |= no_new;
         self.no_new_told |= no_new_told;
     }
@@ -603,7 +608,6 @@ impl State {
         self.streams.shrink_to_fit();
         self.order.shrink_to_fit();
         self.submitted.shrink_to_fit();
-        self.wires.shrink_to_fit();
         self.ends.shrink_to_fit();
         self.waiters.shrink_to_fit();
         self.conn = None;
@@ -656,6 +660,7 @@ impl State {
                 reset_reported: false,
                 quiet: false,
                 live,
+                wire_id: None,
                 wire: Wire::default(),
                 credit: 0,
                 reader: None,
@@ -924,7 +929,7 @@ impl State {
             q.waker.take()
         });
         let reader = s.reader.take();
-        if !s.wire.ended && (!s.wire.handed || s.wire.serializer.is_some()) {
+        if s.wire.open() && (!s.wire.handed || s.wire.serializer.is_some()) {
             s.wire.ended = true;
             s.wire.serializer = None;
             self.ends.push(WireEnd {
@@ -999,8 +1004,9 @@ impl State {
                 && s.answer.is_none()
                 && s.wire.ended
         }) {
-            self.streams.remove(&stream);
-            self.wires.retain(|(_, id)| *id != stream);
+            if let Some(wire) = self.streams.remove(&stream).and_then(|s| s.wire_id) {
+                self.wires.remove(&wire);
+            }
         }
     }
 
@@ -1009,10 +1015,7 @@ impl State {
         if !translate {
             return Some(stream);
         }
-        self.wires
-            .iter()
-            .find(|(_, id)| *id == stream)
-            .map(|(wire, _)| u64::from(*wire))
+        self.streams.get(&stream)?.wire_id.map(u64::from)
     }
 
     /// The stream a label names: itself, except on an HTTP/2 dial, where hyper labels by wire stream.
@@ -1020,17 +1023,27 @@ impl State {
         if !translate || label == 0 {
             return label;
         }
-        // Hyper assigns HTTP/2 wire numbers in increasing order. Removing a finished
-        // exchange keeps that order even when responses complete out of order.
-        self.wires
-            .binary_search_by_key(&label, |(wire, _)| u64::from(*wire))
-            .map_or(0, |i| self.wires[i].1)
+        u32::try_from(label)
+            .ok()
+            .and_then(|wire| self.wires.get(&wire).copied())
+            .unwrap_or(0)
     }
 
     /// The session ends by the engine's decision: every stream still open ends failed.
-    fn fail_open(&mut self) {
+    fn fail_open(&mut self) -> Vec<http::Response<OutBody>> {
+        self.events.clear();
+        // An unannounced request has no delivery entry at the engine. Release any response
+        // bodies outside the lock, since their destructors re-enter this hub.
+        let mut discarded = Vec::new();
+        self.streams.0.retain_mut(|(_, s)| {
+            if !s.wire.told {
+                discarded.extend(s.held.take());
+                discarded.extend(s.answer.take());
+            }
+            s.wire.told
+        });
         for (id, s) in self.streams.iter_mut() {
-            if !s.wire.ended {
+            if s.wire.open() {
                 s.wire.ended = true;
                 self.ends.push(WireEnd {
                     stream: *id,
@@ -1039,6 +1052,7 @@ impl State {
                 });
             }
         }
+        discarded
     }
 }
 
@@ -1111,7 +1125,7 @@ impl Hub {
                 h2_server: false,
                 order: VecDeque::new(),
                 submitted: VecDeque::new(),
-                wires: Vec::new(),
+                wires: BTreeMap::new(),
                 ends: Vec::new(),
                 over: false,
                 recording: true,
@@ -1208,27 +1222,27 @@ impl Hub {
             let Some(s) = st.streams.get_mut(&stream) else {
                 return Ok(false);
             };
-            s.wire.body_given = s.wire.body_given.saturating_add(bytes.len() as u64);
-            if s.held.is_some() {
-                return Ok(false);
-            }
-            let Some(q) = s.out.as_mut().filter(|q| !q.ended && q.reset.is_none()) else {
+            let len = bytes.len() as u64;
+            let given = s.wire.body_given.saturating_add(len);
+            let Some(q) = s
+                .out
+                .as_mut()
+                .filter(|q| s.held.is_none() && !q.ended && q.reset.is_none() && !q.discard)
+            else {
+                // A bodiless response still owes an END_NO_BODY verdict for discarded bytes.
+                s.wire.body_given = given;
                 return Ok(false);
             };
-            if q.discard {
-                return Ok(false);
-            }
-            let over = if q.streaming {
-                bytes.len() as u64 > ceiling
-            } else {
-                q.total = q.total.saturating_add(bytes.len() as u64);
-                q.total > ceiling
-            };
-            if over {
+            let prior = if q.streaming { 0 } else { q.total };
+            if len > ceiling.saturating_sub(prior) {
                 return Err(Fail::failed_because(
                     F_LIMIT,
                     "the request body is over limits.request_body_max_bytes",
                 ));
+            }
+            s.wire.body_given = given;
+            if !q.streaming {
+                q.total = prior + len;
             }
             if !bytes.is_empty() {
                 q.queued += bytes.len();
@@ -1264,11 +1278,10 @@ impl Hub {
         Ok(())
     }
 
-    /// Sets the trailers (PAIR records) the body ends with.
-    pub(crate) fn trailers(&self, stream: u64, pairs: &[u8]) -> Result<(), Fail> {
+    /// Sets the validated trailers the body ends with.
+    pub(crate) fn trailers(&self, stream: u64, trailers: HeaderMap) -> Result<(), Fail> {
         let mut st = self.lock();
         st.known(stream)?;
-        let trailers = wire::read_pairs(pairs)?;
         if let Some(q) = st.out(stream) {
             q.trailers = Some(trailers);
         }
@@ -1374,8 +1387,11 @@ impl hyper::serialization::Labels for Sink {
             return;
         };
         if let Some(wire) = wire {
-            st.wires.push((wire, id));
-            st.handed(id);
+            if let Some(s) = st.streams.get_mut(&id) {
+                s.wire_id = Some(wire);
+                s.wire.handed = true;
+                st.wires.insert(wire, id);
+            }
         }
     }
 
@@ -1601,11 +1617,20 @@ pub(crate) fn finish(
     }
     let mut st = hub.lock();
     if call == Call::Ingest {
+        let mut progressed = false;
         while let Some(mut event) = st.events.pop_front() {
             if event.write(out).is_err() {
+                let blocked = !progressed && matches!(event, Event::Raw(_));
                 st.events.push_front(event);
+                if blocked {
+                    return Err(Fail::failed_because(
+                        F_LIMIT,
+                        "the answer cannot fit the first deferred record",
+                    ));
+                }
                 break;
             }
+            progressed = true;
             if let Event::Head { stream, .. } | Event::Request { stream, .. } = event {
                 st.told(stream);
             }
@@ -1626,6 +1651,7 @@ pub(crate) fn finish(
             "the serializer wrote a byte it stated no label for",
         ));
     }
+    let mut discarded = Vec::new();
     if call == Call::Goodbye {
         if left.full {
             return Err(Fail::failed_because(
@@ -1633,7 +1659,27 @@ pub(crate) fn finish(
                 "the goodbye answer cannot fit all pending output",
             ));
         }
-        st.fail_open();
+        discarded = st.fail_open();
+    } else if st.over && !st.h2 && !left.full && left.held == 0 {
+        // A short final HTTP/1 write leaves hyper's failure label behind spans for bytes
+        // it discarded. Once the pipe is empty and closed, that label cannot advance.
+        let missing = st.streams.iter_mut().find_map(|(id, s)| {
+            let w = &mut s.wire;
+            if w.open() && w.handed && w.engine_ended {
+                w.ended = true;
+                Some(*id)
+            } else {
+                None
+            }
+        });
+        if let Some(stream) = missing {
+            st.ends.push(WireEnd {
+                stream,
+                how: END_FAILED,
+                arg: 0,
+            });
+            st.settle(stream);
+        }
     }
     let mut ends_left = false;
     while let Some(end) = st.ends.pop() {
@@ -1655,6 +1701,7 @@ pub(crate) fn finish(
     let waiting = !st.events.is_empty();
     let over = st.over;
     drop(st);
+    drop(discarded);
 
     let unfinished = waiting || left.full || ends_left;
     let closed = (over || ran == Ran::Closed) && !unfinished && left.held == 0;

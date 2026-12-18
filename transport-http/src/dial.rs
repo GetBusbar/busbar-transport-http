@@ -26,6 +26,7 @@
 //! is hyper's: STREAM_RESET with RESET_PROTOCOL, and the conn is over.
 
 use std::borrow::Cow;
+use std::collections::VecDeque;
 
 use busbar_plugin_sdk::fail::{
     failed::{F_LIMIT, F_PROTOCOL},
@@ -38,7 +39,7 @@ use busbar_plugin_sdk::typed::Full;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::fast::{grow_wiped, known, put, wipe_free, HOLD_MAX};
-use crate::h1::{at, span};
+use crate::h1::{at, span, NameGroups};
 use crate::hub::{Call, Wire, HIGH_WATER, RESET_PROTOCOL, RESET_TIMEOUT};
 use crate::settings::Settings;
 use crate::Put;
@@ -91,11 +92,6 @@ fn read_request(
     queries.clear();
     let (mut method, mut path, mut authority, mut body_len) = (None, None, None, None);
     let mut saw_sealed_pair = false;
-    let named = |lines: &[Line], name: &[u8]| {
-        lines
-            .iter()
-            .any(|l| at(bytes, l.name).eq_ignore_ascii_case(name))
-    };
     for rec in Head::of(bytes).fields() {
         let rec = rec.ok()?;
         match rec.name {
@@ -108,7 +104,7 @@ fn read_request(
             }
             Name::SealedPair => {
                 let (name, len) = rec.value.sealed()?;
-                if !h1::field_name(name) || lines.len() >= LINES_MAX || named(&lines[..], name) {
+                if !h1::field_name(name) || lines.len() >= LINES_MAX {
                     return None;
                 }
                 lines.push(Line {
@@ -141,12 +137,6 @@ fn read_request(
                 let (name, value) = rec.value.pair().ok()?;
                 let name = name.as_bytes();
                 if !h1::field_name(name) || !h1::field_value(value) || lines.len() >= LINES_MAX {
-                    return None;
-                }
-                if lines
-                    .iter()
-                    .any(|l| l.sealed != 0 && at(bytes, l.name).eq_ignore_ascii_case(name))
-                {
                     return None;
                 }
                 lines.push(Line {
@@ -255,17 +245,17 @@ enum Told<'a> {
 
 /// PAIR records of `lines` (offsets into `bytes`) in a header map's order: names lowered, lines of one name
 /// together where the first of them stood.
-fn put_lines(w: &mut impl HeadWrite, bytes: &[u8], lines: &Lines) -> Result<(), Full> {
+fn put_lines(
+    w: &mut impl HeadWrite,
+    bytes: &[u8],
+    lines: &Lines,
+    groups: &mut NameGroups,
+) -> Result<(), Full> {
     let mut lowered = [0u8; 64];
     let mut long = Vec::new();
-    for (i, (name, _)) in lines.iter().enumerate() {
-        let name = at(bytes, *name);
-        if lines[..i]
-            .iter()
-            .any(|(seen, _)| at(bytes, *seen).eq_ignore_ascii_case(name))
-        {
-            continue;
-        }
+    groups.build(lines.len(), |i| at(bytes, lines[i].0));
+    for first in groups.firsts() {
+        let name = at(bytes, lines[first].0);
         let lower: &[u8] = if name.len() <= lowered.len() {
             let l = &mut lowered[..name.len()];
             l.copy_from_slice(name);
@@ -277,16 +267,14 @@ fn put_lines(w: &mut impl HeadWrite, bytes: &[u8], lines: &Lines) -> Result<(), 
             &long
         };
         let lower = std::str::from_utf8(lower).unwrap_or_default();
-        for (other, value) in &lines[i..] {
-            if at(bytes, *other).eq_ignore_ascii_case(name) {
-                w.pair(lower, at(bytes, *value))?;
-            }
+        for i in groups.members(first) {
+            w.pair(lower, at(bytes, lines[i].1))?;
         }
     }
     Ok(())
 }
 
-fn put_told(w: &mut impl Put, t: &Told<'_>) -> Result<(), Full> {
+fn put_told(w: &mut impl Put, t: &Told<'_>, groups: &mut NameGroups) -> Result<(), Full> {
     match *t {
         Told::Head {
             stream,
@@ -296,16 +284,56 @@ fn put_told(w: &mut impl Put, t: &Told<'_>) -> Result<(), Full> {
             lines,
         } => w.head_with(stream, end, |n| {
             n.status(u32::from(status))?;
-            put_lines(n, bytes, lines)
+            put_lines(n, bytes, lines, groups)
         }),
         Told::Body { stream, bytes } => w.body(stream, 0, bytes),
         Told::Trailers {
             stream,
             bytes,
             lines,
-        } => w.trailers_with(stream, |n| put_lines(n, bytes, lines)),
+        } => w.trailers_with(stream, |n| put_lines(n, bytes, lines, groups)),
         Told::End(stream) => w.stream_end(stream),
         Told::Reset { stream, code } => w.reset(stream, code, 0),
+    }
+}
+
+/// One atomic SDK backlog per deferred record so a smaller answer can take a prefix.
+#[derive(Default)]
+struct Events {
+    owed: VecDeque<Backlog>,
+    full: bool,
+}
+
+impl Events {
+    fn tell(&mut self, out: &mut impl Put, t: &Told<'_>, groups: &mut NameGroups) {
+        if self.owed.is_empty() && put_told(out, t, groups).is_ok() {
+            return;
+        }
+        let mut record = Backlog::new();
+        if put_told(&mut record, t, groups).is_err() {
+            self.full = true;
+        } else {
+            self.owed.push_back(record);
+        }
+    }
+
+    /// At the start of an ingest or timer the answer has its full event budget.
+    fn drain(&mut self, out: &mut impl Put) -> Result<(), Fail> {
+        let mut progressed = false;
+        while let Some(record) = self.owed.front() {
+            if out.append(record).is_err() {
+                if !progressed {
+                    return Err(Fail::failed_because(
+                        F_LIMIT,
+                        "the answer cannot fit the first deferred response record",
+                    ));
+                }
+                break;
+            }
+            self.owed.pop_front();
+            progressed = true;
+        }
+        Ok(())
     }
 }
 
@@ -669,7 +697,7 @@ pub(crate) struct Dial {
     /// The far end's last answer was HTTP/1.0 (hyper then writes the next request as HTTP/1.0).
     v10: bool,
     /// Records owed to the engine that no answer had room for.
-    events: Backlog,
+    events: Events,
     /// End marks this session states itself.
     ends: Vec<WireEnd>,
     /// The encoded request head, the body pieces being told: kept while the conn is active, wiped.
@@ -677,6 +705,7 @@ pub(crate) struct Dial {
     acc: Vec<u8>,
     /// The request's lines and sealed queries, the answer's lines (offsets), kept while the conn is active.
     lines: Vec<Line>,
+    groups: NameGroups,
     queries: Vec<((u32, u32), u32)>,
     hdrs: Vec<((u32, u32), (u32, u32))>,
     marks: Vec<(usize, u32)>,
@@ -697,11 +726,12 @@ impl Dial {
             no_new: false,
             no_new_told: false,
             v10: false,
-            events: Backlog::new(),
+            events: Events::default(),
             ends: Vec::new(),
             buf: Vec::new(),
             acc: Vec::new(),
             lines: Vec::new(),
+            groups: NameGroups::default(),
             queries: Vec::new(),
             hdrs: Vec::new(),
             marks: Vec::new(),
@@ -711,9 +741,9 @@ impl Dial {
     /// What the fast path still owes, for the hub when hyper's connection takes the conn: the records no
     /// answer had room for, its own end marks, and the output state of each request whose bytes are still
     /// in the pipe (their labels are named for those streams).
-    pub(crate) fn hand_over(&mut self) -> (Backlog, Vec<WireEnd>, Vec<(u64, Wire)>) {
+    pub(crate) fn hand_over(&mut self) -> (VecDeque<Backlog>, Vec<WireEnd>, Vec<(u64, Wire)>) {
         (
-            std::mem::take(&mut self.events),
+            std::mem::take(&mut self.events.owed),
             std::mem::take(&mut self.ends),
             std::mem::take(&mut self.reqs),
         )
@@ -721,17 +751,7 @@ impl Dial {
 
     /// Tells `t`: into the answer, unless older records wait or it has no room (then it waits too).
     fn tell(&mut self, out: &mut impl Put, t: &Told<'_>) {
-        if self.events.is_empty() && put_told(out, t).is_ok() {
-            return;
-        }
-        let _ = put_told(&mut self.events, t);
-    }
-
-    /// The records owed from earlier answers go first.
-    fn drain_owed(&mut self, out: &mut impl Put) {
-        if !self.events.is_empty() && out.append(&self.events).is_ok() {
-            self.events = Backlog::new();
-        }
+        self.events.tell(out, t, &mut self.groups);
     }
 
     /// hyper's connection is over: what it read goes, wiped.
@@ -897,6 +917,17 @@ impl Dial {
                 }
             }
         }
+        let lines = &self.lines;
+        self.groups.build(lines.len(), |i| at(head, lines[i].name));
+        // Reordering a repeated sealed name would change its slot. Leave it to hyper.
+        if self.groups.firsts().any(|first| {
+            self.groups
+                .members(first)
+                .skip(1)
+                .any(|i| lines[first].sealed != 0 || lines[i].sealed != 0)
+        }) {
+            return None;
+        }
         let method = at(head, req.method);
         let mut owned_target = None;
         let (target, spans) = match target::encode_target_borrowed(at(head, req.path)).ok()? {
@@ -955,19 +986,10 @@ impl Dial {
         } else {
             b" HTTP/1.1\r\n"
         });
-        let lines = &self.lines;
-        for (i, l) in lines.iter().enumerate() {
-            let name = at(head, l.name);
-            if lines[..i]
-                .iter()
-                .any(|seen| at(head, seen.name).eq_ignore_ascii_case(name))
-            {
-                continue;
-            }
-            for other in &lines[i..] {
-                if !at(head, other.name).eq_ignore_ascii_case(name) {
-                    continue;
-                }
+        for first in self.groups.firsts() {
+            let name = at(head, lines[first].name);
+            for i in self.groups.members(first) {
+                let other = &lines[i];
                 buf.extend(name.iter().map(u8::to_ascii_lowercase));
                 buf.extend_from_slice(b": ");
                 if other.sealed != 0 {
@@ -1036,7 +1058,7 @@ impl Dial {
         mio: &mut MemIo,
         out: &mut impl Put,
     ) -> Result<(), Fail> {
-        self.drain_owed(out);
+        self.events.drain(out)?;
         if !self.over {
             if self.ex.is_none() {
                 // hyper's connection between exchanges reads a byte as an unexpected message, and the end of
@@ -1075,7 +1097,7 @@ impl Dial {
         mio: &mut MemIo,
         out: &mut impl Put,
     ) -> Result<(), Fail> {
-        self.drain_owed(out);
+        self.events.drain(out)?;
         if !self.over && self.ex.as_ref().is_some_and(|e| now >= e.deadline) {
             self.time_out(out);
         }
@@ -1253,10 +1275,6 @@ impl Dial {
                     keep = h1::has_token(value, "keep-alive");
                 }
             }
-            // The exchange's own reading of `connection: close` (its first line): no new stream.
-            let closing = named("connection")
-                .next()
-                .is_some_and(|v| h1::has_token(v, "close"));
             #[cfg(test)]
             crate::hub::cost::walked_in(1);
             let head_at = *at;
@@ -1268,11 +1286,9 @@ impl Dial {
                 bytes: &self.rbuf[head_at..],
                 lines: &self.hdrs,
             };
-            if !self.events.is_empty() || put_told(out, &t).is_err() {
-                let _ = put_told(&mut self.events, &t);
-            }
+            self.events.tell(out, &t, &mut self.groups);
             self.v10 = version == 0;
-            if closing {
+            if saw_close {
                 self.no_new = true;
             }
             ex.keep_alive = keep && !upgrade;
@@ -1433,6 +1449,12 @@ impl Dial {
         now: u64,
         call: Call,
     ) -> Result<(), Fail> {
+        if self.events.full {
+            return Err(Fail::failed_because(
+                F_LIMIT,
+                "a response record exceeds the backlog limit",
+            ));
+        }
         let left = {
             let mut leaving = Leaving {
                 reqs: &mut self.reqs,
@@ -1446,6 +1468,12 @@ impl Dial {
             ));
         }
         if call == Call::Goodbye {
+            if left.full {
+                return Err(Fail::failed_because(
+                    F_LIMIT,
+                    "the goodbye answer cannot fit all pending output",
+                ));
+            }
             for (id, w) in self.reqs.iter_mut() {
                 if !w.ended {
                     w.ended = true;
@@ -1474,11 +1502,17 @@ impl Dial {
         {
             self.no_new_told = true;
         }
-        let waiting = !self.events.is_empty();
+        let waiting = !self.events.owed.is_empty();
         let unfinished = waiting || left.full || ends_left;
         let closed = self.over && !unfinished && left.held == 0;
         match call {
             Call::Goodbye => {
+                if ends_left {
+                    return Err(Fail::failed_because(
+                        F_LIMIT,
+                        "the goodbye answer cannot fit all stream end marks",
+                    ));
+                }
                 out.close(close::GRACEFUL)?;
             }
             _ => {

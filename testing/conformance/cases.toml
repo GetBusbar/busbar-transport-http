@@ -73,7 +73,14 @@ streams = 1
 # The suite over a bag that sets every key.
 [[transport]]
 name = "the transport suite passes with every key set"
-settings = { "advanced.upstream_http1_only" = true, "limits.upstream_request_timeout_secs" = 30, "limits.request_body_max_bytes" = 1048576 }
+settings = { "advanced.upstream_http1_only" = true, "advanced.upstream_h2_prior_knowledge" = true, "limits.upstream_request_timeout_secs" = 30, "limits.request_body_max_bytes" = 1048576 }
+
+# The suite checks the client ALPN offer. HTTP/1.1 must still be offered when both switches are on.
+[[transport.cases]]
+role = "client"
+alpn = "http/1.1"
+input = ["HTTP/1.1 204 No Content\r\n\r\n"]
+streams = 1
 
 [[transport.cases]]
 role = "server"

@@ -287,9 +287,9 @@ async fn run(
     let closing = keep.sender.is_some()
         && parts
             .headers
-            .get(http::header::CONNECTION)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("close")));
+            .get_all(http::header::CONNECTION)
+            .iter()
+            .any(|v| crate::h1::has_token(v.as_bytes(), "close"));
     if closing {
         hub.lock().no_new = true;
     }
@@ -543,19 +543,25 @@ impl ClientSession {
                     .next()
                     .ok_or_else(|| invalid("a piece that carries bytes has no entry"))
             };
+            // Resolve every blob and validate trailers before opening a stream or queuing bytes.
+            let head = (pieces & piece::HEAD != 0).then(&mut next).transpose()?;
+            let body = (pieces & piece::BODY != 0).then(&mut next).transpose()?;
+            let trailers = (pieces & piece::TRAILERS != 0)
+                .then(|| wire::read_pairs(next()?))
+                .transpose()?;
             let mut stream = stream;
             // A head that travels with END and nothing between, or alone under END_STREAM, is the whole
             // request: the engine stating the end with the head (its END piece said the older way).
             let whole = pieces == (piece::HEAD | piece::END)
                 || (pieces == piece::HEAD && arg & END_STREAM != 0);
-            if pieces & piece::HEAD != 0 {
+            if let Some(head) = head {
                 if stream != 0 {
                     return Err(invalid(
                         "a request head opens a stream: it comes on stream 0",
                     ));
                 }
                 let ended = pieces & piece::END != 0;
-                let Some(id) = self.open(whole, ended, next()?)? else {
+                let Some(id) = self.open(whole, ended, head)? else {
                     // Busy: no stream opened, nothing written, nothing of the head kept. Not a fault: the
                     // engine opens the request on another connection.
                     out.busy()?;
@@ -564,13 +570,13 @@ impl ClientSession {
                 out.opened(id)?;
                 stream = id;
             }
-            if pieces & piece::BODY != 0
-                && self.hub.queue(stream, next()?, self.settings.body_max)?
-            {
-                out.full(stream)?;
+            if let Some(body) = body {
+                if self.hub.queue(stream, body, self.settings.body_max)? {
+                    out.full(stream)?;
+                }
             }
-            if pieces & piece::TRAILERS != 0 {
-                self.hub.trailers(stream, next()?)?;
+            if let Some(trailers) = trailers {
+                self.hub.trailers(stream, trailers)?;
             }
             if pieces & piece::END != 0 || whole {
                 self.hub.end(stream)?;

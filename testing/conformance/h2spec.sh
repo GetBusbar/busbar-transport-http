@@ -31,12 +31,47 @@ spec() {
 # cases <junit>: "<pass|fail|skip> TAB <package> TAB <classname>" per <testcase>, or exit 1 when the JUnit is absent,
 # empty or malformed.
 cases() {
-  awk 'function attr(s, n,   r) { if (!match(s, n "=\"[^\"]*\"")) return ""; return substr(s, RSTART + length(n) + 2, RLENGTH - length(n) - 3) }
-    /<testcase[ >]/ { if (open) bad = 1; open = 1; st = "pass"; pkg = attr($0, "package"); cls = attr($0, "classname") }
-    open && /<(failure|error)[ >\/]/ { st = "fail" }
-    open && /<skipped[ >\/]/ && st == "pass" { st = "skip" }
-    open && (/<\/testcase>/ || /<testcase[^>]*\/>/) { print st "\t" pkg "\t" cls; open = 0; n++ }
-    END { if (open || bad || n == 0) exit 1 }' "$1" 2>/dev/null
+  python3 -I - "$1" <<'PYJUNIT'
+import collections
+import sys
+import xml.etree.ElementTree as ET
+
+rows = []
+
+def suite(node):
+    counts = collections.Counter()
+    for child in node:
+        if child.tag in ("testsuite", "testsuites"):
+            counts.update(suite(child))
+        elif child.tag == "testcase":
+            counts["tests"] += 1
+            result = "pass"
+            for marker, key, status in (("error", "errors", "fail"), ("failure", "failures", "fail"),
+                                        ("skipped", "skipped", "skip")):
+                if child.find(marker) is not None:
+                    counts[key] += 1
+                    result = status
+                    break
+            rows.append((result, child.get("package", ""), child.get("classname", "")))
+    for key in ("tests", "failures", "errors", "skipped"):
+        declared = node.get(key)
+        if declared is not None and (not declared.isdecimal() or int(declared) != counts[key]):
+            raise SystemExit(f"inconsistent JUnit {key} count")
+    return counts
+
+try:
+    root = ET.parse(sys.argv[1]).getroot()
+except (OSError, ET.ParseError) as error:
+    raise SystemExit(f"unreadable JUnit: {error}")
+if root.tag not in ("testsuite", "testsuites"):
+    raise SystemExit("expected a JUnit suite")
+suite(root)
+if not rows or len(rows) != len(root.findall(".//testcase")):
+    raise SystemExit("empty or misplaced JUnit cases")
+flatten = str.maketrans("\t\r\n", "   ")
+for row in rows:
+    print("\t".join(field.translate(flatten) for field in row))
+PYJUNIT
 }
 count() { grep -c "^$1"$'\t' <<< "$2"; }
 # refuses <port> <probe> <expect>: on a fresh connection the subject answers the probe bytes (printf %b) with a first line

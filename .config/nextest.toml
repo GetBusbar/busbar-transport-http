@@ -1,2 +1,8 @@
 [profile.default.junit]
 path = "junit.xml"
+
+# The conformance port tests run bash scripts: one that hangs is killed after 60 s, instead of holding the
+# CI job until the job's own timeout.
+[[profile.default.overrides]]
+filter = "binary(conformance_ports)"
+slow-timeout = { period = "30s", terminate-after = 2 }
