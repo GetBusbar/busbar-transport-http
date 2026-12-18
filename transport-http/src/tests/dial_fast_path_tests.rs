@@ -1186,14 +1186,31 @@ fn goodbye_fails_when_the_pending_request_does_not_fit() {
 
 #[test]
 fn deferred_response_records_drain_in_order_with_fixed_room() {
-    let mut s =
-        ClientSession::begin("", false, Settings::default(), 1, &mut Reply::new()).expect("begin");
+    // Two full body records fit exactly in the second buffer, leaving no room for WAKE_AT.
+    for room in [16 * 1024 + 256, 32_816] {
+        drain_response(room);
+    }
+}
+
+fn open_get(hyper: bool) -> ClientSession {
+    let mut out = Reply::new();
+    let mut s = if hyper {
+        ClientSession::begin_hyper_only("", false, Settings::default(), 1, &mut out)
+    } else {
+        ClientSession::begin("", false, Settings::default(), 1, &mut out)
+    }
+    .expect("begin");
     call_into(&mut s, 2, &whole(&req("GET", "/")), &mut Reply::new()).expect("open");
+    s
+}
+
+fn drain_response(room: usize) {
+    let mut s = open_get(false);
     let mut response = b"HTTP/1.1 200 OK\r\ncontent-length: 49152\r\n\r\n".to_vec();
     for byte in b"abc" {
         response.extend(std::iter::repeat_n(*byte, 16 * 1024));
     }
-    let mut room = vec![0; 16 * 1024 + 256];
+    let mut room = vec![0; room];
     for (i, byte) in b"abc".iter().enumerate() {
         let mut out = Fixed::new(&mut room);
         if i == 0 {
@@ -1214,15 +1231,65 @@ fn deferred_response_records_drain_in_order_with_fixed_room() {
 
 #[test]
 fn a_deferred_head_larger_than_a_fresh_answer_fails_instead_of_spinning() {
-    let mut s =
-        ClientSession::begin("", false, Settings::default(), 1, &mut Reply::new()).expect("begin");
-    call_into(&mut s, 2, &whole(&req("GET", "/")), &mut Reply::new()).expect("open");
-    let mut room = [0; 40];
-    s.ingest(3, OK, &mut Fixed::new(&mut room)).expect("defer");
-    let error = s
-        .timer(4, &mut Fixed::new(&mut room))
-        .expect_err("head cannot fit");
-    assert_eq!(error.code(), busbar_plugin_sdk::fail::failed::F_LIMIT);
+    for hyper in [false, true] {
+        let mut s = open_get(hyper);
+        let mut room = [0; 40];
+        let mut out = Fixed::new(&mut room);
+        s.ingest(3, OK, &mut out).expect("defer");
+        assert_eq!(
+            records(out.as_bytes()),
+            [(tag::WAKE_AT, 3u64.to_le_bytes().to_vec())]
+        );
+        let error = s
+            .timer(4, &mut Fixed::new(&mut room))
+            .expect_err("head cannot fit");
+        assert_eq!(error.code(), busbar_plugin_sdk::fail::failed::F_LIMIT);
+    }
+}
+
+#[test]
+fn a_partial_hyper_body_counts_as_progress_and_resumes_at_the_next_piece() {
+    use crate::hub::{finish, Call, Event, Hub};
+    use busbar_plugin_sdk::memio::MemIo;
+
+    let mut mio = MemIo::new();
+    let hub = Hub::new(mio.executor(), mio.labels());
+    let mut body = vec![b'a'; 16 * 1024];
+    body.extend(std::iter::repeat_n(b'b', 16 * 1024));
+    hub.tell(Event::Body {
+        stream: 1,
+        bytes: body.into(),
+    });
+    hub.tell(Event::End(1));
+    let mut room = vec![0; 32_816];
+    for (byte, last) in [(b'a', tag::WAKE_AT), (b'b', tag::STREAM_END)] {
+        let mut out = Fixed::new(&mut room);
+        finish(&mut mio, &hub, &mut out, 3, Call::Ingest).expect("drain");
+        let answer = records(out.as_bytes());
+        assert_eq!(answer.len(), 2);
+        assert_eq!(answer[0].0, tag::STREAM_BODY);
+        assert_eq!(answer[0].1[16..], vec![byte; 16 * 1024]);
+        assert_eq!(answer[1].0, last);
+    }
+}
+
+#[test]
+fn a_busy_dial_declines_the_head_before_parsing_its_trailers() {
+    for hyper in [false, true] {
+        let mut s = open_get(hyper);
+        let mut out = Reply::new();
+        let next = req("POST", "/next");
+        s.emit(
+            3,
+            0,
+            HEAD | TRAILERS | END,
+            (0, 0),
+            &[&next, b"bad"],
+            &mut out,
+        )
+        .expect("busy");
+        assert_eq!(records(out.as_bytes()), [(tag::STREAM_BUSY, Vec::new())]);
+    }
 }
 
 /// A request that arrives while the last request's bytes still wait to leave (the answers it went out in
