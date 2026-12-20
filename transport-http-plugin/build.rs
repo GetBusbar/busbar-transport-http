@@ -290,6 +290,7 @@ fn assignment(field: &str, path: &mut Vec<String>, visit: &mut impl FnMut(&[Stri
 }
 
 fn visit_manifest(manifest: &str, mut visit: impl FnMut(&[String], &str)) {
+    let manifest = manifest.strip_prefix('\u{feff}').unwrap_or(manifest);
     let text = split_toml(manifest, b'#')
         .collect::<String>()
         .replace("\r\n", "\n");
@@ -364,47 +365,47 @@ fn parse_manifest_deps(manifest: &str, include_dev: bool) -> BTreeSet<String> {
     resolved_deps(manifest, include_dev, &aliases)
 }
 
-fn parse_lockfile_adj(lock_text: &str) -> BTreeMap<String, BTreeSet<String>> {
-    let mut adj: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut current_name: Option<String> = None;
-    let mut in_deps = false;
+type DependencyGraph = BTreeMap<String, BTreeSet<String>>;
 
-    for raw_line in lock_text.lines() {
-        let line = raw_line.trim();
-        if line == "[[package]]" {
-            current_name = None;
-            in_deps = false;
+fn parse_lockfile_adj(lock_text: &str, dev_only: &DependencyGraph) -> DependencyGraph {
+    let mut adj = DependencyGraph::new();
+    let lines: Vec<_> = lock_text.lines().map(str::trim).collect();
+    for package in lines.split(|line| *line == "[[package]]").skip(1) {
+        let field = |key: &str| {
+            package
+                .iter()
+                .filter_map(|line| line.split_once('='))
+                .find_map(|(k, v)| (k.trim() == key).then(|| v.trim()))
+        };
+        let Some(name) = field("name").map(unquote) else {
             continue;
-        }
-        if current_name.is_none() {
-            current_name = line
-                .strip_prefix("name = \"")
-                .and_then(|rest| rest.find('"').map(|end| rest[..end].to_owned()));
+        };
+        let Some(start) = package
+            .iter()
+            .position(|line| line.starts_with("dependencies = ["))
+        else {
             continue;
-        }
-        if let Some(rest) = line.strip_prefix("dependencies = [") {
-            if let Some(pkg) = current_name.as_ref() {
-                let entry = adj.entry(pkg.clone()).or_default();
-                for item in rest.split('"').skip(1).step_by(2) {
-                    if let Some(dep_name) = item.split_whitespace().next() {
-                        entry.insert(dep_name.to_owned());
-                    }
+        };
+        // Cargo omits source for path packages. Filter this record before
+        // combining names so a registry or git package keeps all its edges.
+        let excluded = if field("source").is_some() {
+            None
+        } else {
+            dev_only.get(&name)
+        };
+        let edges = adj.entry(name).or_default();
+        for line in &package[start..] {
+            for item in line.split('"').skip(1).step_by(2) {
+                let Some(dep) = item.split_whitespace().next() else {
+                    continue;
+                };
+                if excluded.is_some_and(|deps| deps.contains(dep)) {
+                    continue;
                 }
+                edges.insert(dep.to_owned());
             }
-            in_deps = !rest.contains(']');
-            continue;
-        }
-        if in_deps {
-            if let Some(pkg) = current_name.as_ref() {
-                let entry = adj.entry(pkg.clone()).or_default();
-                for item in line.split('"').skip(1).step_by(2) {
-                    if let Some(dep_name) = item.split_whitespace().next() {
-                        entry.insert(dep_name.to_owned());
-                    }
-                }
-            }
-            if line.contains(']') {
-                in_deps = false;
+            if line.ends_with(']') {
+                break;
             }
         }
     }
@@ -445,14 +446,10 @@ fn package_name(manifest: &str) -> Option<String> {
 /// Cargo.lock merges dependency kinds for workspace packages. Subtract only edges
 /// declared exclusively for development, keeping shared normal/build edges and
 /// the locked graph of external packages intact.
-fn workspace_graph(
-    root: &Path,
-    lock: &str,
-    include_dev: bool,
-) -> BTreeMap<String, BTreeSet<String>> {
-    let mut graph = parse_lockfile_adj(lock);
+fn workspace_graph(root: &Path, lock: &str, include_dev: bool) -> DependencyGraph {
+    let mut dev_only = DependencyGraph::new();
     if include_dev {
-        return graph;
+        return parse_lockfile_adj(lock, &dev_only);
     }
     let manifest = root.join("Cargo.toml");
     println!("cargo:rerun-if-changed={}", manifest.display());
@@ -466,25 +463,19 @@ fn workspace_graph(
             fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
         let name = package_name(&text)
             .unwrap_or_else(|| panic!("missing package name in {}", path.display()));
-        if let Some(edges) = graph.get_mut(&name) {
-            let production = resolved_deps(&text, false, &aliases);
-            for dev_only in resolved_deps(&text, true, &aliases).difference(&production) {
-                edges.remove(dev_only);
-            }
-        }
+        let production = resolved_deps(&text, false, &aliases);
+        let mut all = resolved_deps(&text, true, &aliases);
+        all.retain(|dep| !production.contains(dep));
+        dev_only.insert(name, all);
     }
-    graph
+    parse_lockfile_adj(lock, &dev_only)
 }
 
 #[cfg(test)]
 #[path = "../transport-http/tests/support/dependency_cases.rs"]
 mod dependency_cases;
 
-fn check_lockfile_graph(
-    pkg_name: &str,
-    direct_deps: &BTreeSet<String>,
-    adj: &BTreeMap<String, BTreeSet<String>>,
-) {
+fn check_lockfile_graph(pkg_name: &str, direct_deps: &BTreeSet<String>, adj: &DependencyGraph) {
     let mut visited = BTreeSet::new();
     let mut parent: BTreeMap<String, String> = BTreeMap::new();
     let mut queue = VecDeque::new();
