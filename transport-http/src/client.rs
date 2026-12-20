@@ -33,7 +33,7 @@
 use std::future::Future;
 use std::pin::{pin, Pin};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use busbar_plugin_sdk::fail::{failed::F_LIMIT, refused, Fail};
@@ -104,7 +104,7 @@ struct H2Connection {
     driver: Option<Task>,
 }
 
-impl H2Connection {
+impl crate::hub::H2Driver for H2Connection {
     fn poll(&mut self, cx: &mut Context<'_>, hub: &Hub) -> Poll<()> {
         if let Some(dispatch) = &mut self.dispatch {
             if dispatch.as_mut().poll(cx).is_ready() {
@@ -122,37 +122,6 @@ impl H2Connection {
             Poll::Ready(())
         } else {
             Poll::Pending
-        }
-    }
-}
-
-#[derive(Clone)]
-pub(crate) struct H2Sender {
-    sender: http2::SendRequest<OutBody>,
-    connection: Weak<Mutex<H2Connection>>,
-    waker: Waker,
-}
-
-impl H2Sender {
-    pub(crate) fn is_closed(&self) -> bool {
-        self.sender.is_closed()
-    }
-
-    /// Never yield to the engine between assigning a wire ID and writing
-    /// HEADERS. A SETTINGS reduction in that gap can park the request in
-    /// h2's pending-open queue, where even RESET preserves its HEADERS.
-    /// Also flush sendable DATA at the end of a full run. MemIo writes
-    /// synchronously. Use the connection's own waker so that later IO
-    /// still wakes it after the exchange has gone away.
-    pub(crate) fn dispatch(&self, hub: &Hub) {
-        if let Some(connection) = self.connection.upgrade() {
-            let mut conn = connection.lock().unwrap_or_else(PoisonError::into_inner);
-            if conn
-                .poll(&mut Context::from_waker(&self.waker), hub)
-                .is_ready()
-            {
-                self.waker.wake_by_ref();
-            }
         }
     }
 }
@@ -281,8 +250,10 @@ async fn run(
         Sender::H2(mut sender) => {
             // Handed to hyper in this order: the label sink is told the wire stream of each, in order.
             hub.lock().next_request(id);
-            let sent = sender.sender.send_request(req);
-            sender.dispatch(hub);
+            let sent = sender.send_request(req);
+            // A SETTINGS reduction between assigning the ID and writing HEADERS
+            // can park the request where even RESET preserves its HEADERS.
+            hub.dispatch_h2();
             match head_limit {
                 Some(sleep) => within(hub, id, sleep, sent)
                     .await
@@ -466,28 +437,17 @@ impl ClientSession {
                 if let Ok((sender, conn)) = b.handshake::<_, OutBody>(io).await {
                     let io = driver.lock().unwrap_or_else(PoisonError::into_inner).take();
                     drop(driver);
-                    let connection = Arc::new(Mutex::new(H2Connection {
+                    let connection = H2Connection {
                         dispatch: Some(Box::pin(async move {
                             let _ = conn.await;
                         })),
                         driver: io,
-                    }));
-                    let mut sender = Some(sender);
-                    std::future::poll_fn(|cx| {
-                        if let Some(sender) = sender.take() {
-                            let sender = H2Sender {
-                                sender,
-                                connection: Arc::downgrade(&connection),
-                                waker: cx.waker().clone(),
-                            };
-                            handshaken(&task_hub, Some(Sender::H2(sender)));
-                        }
-                        connection
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .poll(cx, &task_hub)
-                    })
-                    .await;
+                    };
+                    task_hub
+                        .drive_h2(connection, |_| {
+                            handshaken(&task_hub, Some(Sender::H2(sender)))
+                        })
+                        .await;
                 } else {
                     handshaken(&task_hub, None);
                 }

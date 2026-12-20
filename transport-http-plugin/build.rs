@@ -131,33 +131,64 @@ fn find_lockfile(start: &Path) -> Option<PathBuf> {
     None
 }
 
-fn extract_quoted_value(text: &str, key: &str) -> Option<String> {
-    let mut rest = text;
-    while let Some(pos) = rest.find(key) {
-        let before_ok = pos == 0
-            || !rest[..pos]
-                .chars()
-                .next_back()
-                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
-        rest = &rest[pos + key.len()..];
-        if !before_ok {
-            continue;
-        }
-        let after_eq = rest.trim_start().strip_prefix('=')?;
-        let after_ws = after_eq.trim_start();
-        let quote = after_ws.chars().next()?;
-        if quote != '"' && quote != '\'' {
-            continue;
-        }
-        let body = &after_ws[1..];
-        let end = body.find(quote)?;
-        return Some(body[..end].to_owned());
+/// Decode only after tokenization: escaped punctuation is part of a key
+/// or value, and literal strings never interpret backslashes.
+fn unquote(token: &str) -> String {
+    let token = token.trim();
+    let Some(quote @ (b'"' | b'\'')) = token.bytes().next() else {
+        return token.to_owned();
+    };
+    let multiline = token.as_bytes().starts_with(&[quote; 3]);
+    let width = if multiline { 3 } else { 1 };
+    let mut body = &token[width..token.len() - width];
+    if multiline {
+        body = body.strip_prefix('\n').unwrap_or(body);
     }
-    None
-}
+    if quote == b'\'' || !body.contains('\\') {
+        return body.to_owned();
+    }
 
-fn unquote(key: &str) -> &str {
-    key.trim().trim_matches(['"', '\''])
+    let mut decoded = String::with_capacity(body.len());
+    let mut chars = body.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            decoded.push(ch);
+            continue;
+        }
+        let escape = chars.next().expect("incomplete TOML escape");
+        decoded.push(match escape {
+            '"' | '\\' => escape,
+            'b' => '\u{8}',
+            't' => '\t',
+            'n' => '\n',
+            'f' => '\u{c}',
+            'r' => '\r',
+            'e' => '\u{1b}',
+            'x' | 'u' | 'U' => {
+                let digits = match escape {
+                    'x' => 2,
+                    'u' => 4,
+                    _ => 8,
+                };
+                let mut code = 0;
+                for _ in 0..digits {
+                    let digit = chars.next().and_then(|c| c.to_digit(16));
+                    code = code * 16 + digit.expect("invalid TOML hex escape");
+                }
+                char::from_u32(code).expect("invalid TOML Unicode scalar")
+            }
+            ' ' | '\t' | '\n' if multiline => {
+                if escape != '\n' {
+                    while chars.next_if(|&c| matches!(c, ' ' | '\t')).is_some() {}
+                    assert_eq!(chars.next(), Some('\n'), "invalid TOML line ending");
+                }
+                while chars.next_if(|&c| matches!(c, ' ' | '\t' | '\n')).is_some() {}
+                continue;
+            }
+            _ => panic!("invalid TOML escape: \\{escape}"),
+        });
+    }
+    decoded
 }
 
 #[derive(Default)]
@@ -168,8 +199,8 @@ struct Dependency {
 
 impl Dependency {
     fn property(&mut self, key: &str, value: &str) {
-        match unquote(key) {
-            "package" => self.package = Some(unquote(value).to_owned()),
+        match key {
+            "package" => self.package = Some(unquote(value)),
             "workspace" => self.inherited = value.trim() == "true",
             _ => {}
         }
@@ -241,11 +272,7 @@ fn split_toml(text: &str, separator: u8) -> impl Iterator<Item = &str> {
 /// Inline tables introduce the same paths as dotted keys and sections.
 /// Visit the table itself too: a dependency can have only a version or
 /// features, without a package rename or workspace flag.
-fn assignment<'a>(
-    field: &'a str,
-    path: &mut Vec<&'a str>,
-    visit: &mut impl FnMut(&[&'a str], &'a str),
-) {
+fn assignment(field: &str, path: &mut Vec<String>, visit: &mut impl FnMut(&[String], &str)) {
     let mut parts = split_toml(field, b'=');
     let Some((key, value)) = parts.next().zip(parts.next()) else {
         return;
@@ -262,9 +289,12 @@ fn assignment<'a>(
     path.truncate(prefix);
 }
 
-fn visit_manifest<'a>(text: &'a str, mut visit: impl FnMut(&[&'a str], &'a str)) {
+fn visit_manifest(manifest: &str, mut visit: impl FnMut(&[String], &str)) {
+    let text = split_toml(manifest, b'#')
+        .collect::<String>()
+        .replace("\r\n", "\n");
     let mut table = Vec::new();
-    for line in split_toml(text, b'\n').map(str::trim) {
+    for line in split_toml(&text, b'\n').map(str::trim) {
         if let Some(header) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
             table = split_toml(header, b'.').map(unquote).collect();
             visit(&table, "");
@@ -277,19 +307,18 @@ fn visit_manifest<'a>(text: &'a str, mut visit: impl FnMut(&[&'a str], &'a str))
 /// Include the target and kind in the key so aliases on distinct edges
 /// cannot overwrite one another.
 fn declarations(manifest: &str, include_dev: bool, workspace: bool) -> Vec<(String, Dependency)> {
-    let text: String = split_toml(manifest, b'#').collect();
-    let mut deps = BTreeMap::<Vec<&str>, Dependency>::new();
-    visit_manifest(&text, |path, value| {
+    let mut deps = BTreeMap::<Vec<String>, Dependency>::new();
+    visit_manifest(manifest, |path, value| {
         let edge = match path {
-            ["workspace", rest @ ..] if workspace => rest,
-            ["target", _, rest @ ..] if !workspace => rest,
+            [root, rest @ ..] if workspace && root == "workspace" => rest,
+            [root, _, rest @ ..] if !workspace && root == "target" => rest,
             _ if !workspace => path,
             _ => return,
         };
         let [kind, _, properties @ ..] = edge else {
             return;
         };
-        match *kind {
+        match kind.as_str() {
             "dependencies" | "build-dependencies" | "build_dependencies" => {}
             "dev-dependencies" | "dev_dependencies" if include_dev => {}
             _ => return,
@@ -302,7 +331,7 @@ fn declarations(manifest: &str, include_dev: bool, workspace: bool) -> Vec<(Stri
         }
     });
     deps.into_iter()
-        .map(|(path, dep)| (path.last().expect("dependency name").to_string(), dep))
+        .map(|(mut path, dep)| (path.pop().expect("dependency name"), dep))
         .collect()
 }
 
@@ -382,6 +411,37 @@ fn parse_lockfile_adj(lock_text: &str) -> BTreeMap<String, BTreeSet<String>> {
     adj
 }
 
+/// This workspace lists literal paths. Split the array only outside strings,
+/// so punctuation in a directory name cannot change the set of members.
+fn workspace_members(manifest: &str) -> Vec<String> {
+    let mut members = Vec::new();
+    visit_manifest(manifest, |path, value| {
+        if path == ["workspace", "members"] {
+            let items = value
+                .strip_prefix('[')
+                .and_then(|v| v.strip_suffix(']'))
+                .expect("workspace.members array");
+            members.extend(
+                split_toml(items, b',')
+                    .map(str::trim)
+                    .filter(|item| !item.is_empty())
+                    .map(unquote),
+            );
+        }
+    });
+    members
+}
+
+fn package_name(manifest: &str) -> Option<String> {
+    let mut name = None;
+    visit_manifest(manifest, |path, value| {
+        if path == ["package", "name"] {
+            name = Some(unquote(value));
+        }
+    });
+    name
+}
+
 /// Cargo.lock merges dependency kinds for workspace packages. Subtract only edges
 /// declared exclusively for development, keeping shared normal/build edges and
 /// the locked graph of external packages intact.
@@ -399,38 +459,18 @@ fn workspace_graph(
     let workspace = fs::read_to_string(&manifest)
         .unwrap_or_else(|e| panic!("read {}: {e}", manifest.display()));
     let aliases = workspace_aliases(&workspace);
-    // This workspace lists literal member paths, one or more per line.
-    let mut in_members = false;
-    for raw in workspace.lines() {
-        let line = raw.split('#').next().unwrap_or("").trim();
-        if !in_members {
-            if !line
-                .split_once('=')
-                .is_some_and(|(key, _)| key.trim() == "members")
-            {
-                continue;
+    for member in workspace_members(&workspace) {
+        let path = root.join(member).join("Cargo.toml");
+        println!("cargo:rerun-if-changed={}", path.display());
+        let text =
+            fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        let name = package_name(&text)
+            .unwrap_or_else(|| panic!("missing package name in {}", path.display()));
+        if let Some(edges) = graph.get_mut(&name) {
+            let production = resolved_deps(&text, false, &aliases);
+            for dev_only in resolved_deps(&text, true, &aliases).difference(&production) {
+                edges.remove(dev_only);
             }
-            in_members = true;
-        }
-        for member in line.split('"').skip(1).step_by(2) {
-            let path = root.join(member).join("Cargo.toml");
-            println!("cargo:rerun-if-changed={}", path.display());
-            let text = fs::read_to_string(&path)
-                .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-            let name = text
-                .lines()
-                .map(|line| line.split('#').next().unwrap_or("").trim())
-                .find_map(|line| extract_quoted_value(line, "name"))
-                .unwrap_or_else(|| panic!("missing package name in {}", path.display()));
-            if let Some(edges) = graph.get_mut(&name) {
-                let production = resolved_deps(&text, false, &aliases);
-                for dev_only in resolved_deps(&text, true, &aliases).difference(&production) {
-                    edges.remove(dev_only);
-                }
-            }
-        }
-        if line.contains(']') {
-            break;
         }
     }
     graph

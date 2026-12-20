@@ -201,8 +201,8 @@ fn tail_after(tail: u32, bytes: &[u8]) -> u32 {
     }
 }
 
-/// Spawns hyper's connection for the conn: the builder, the service and hyper's connection live in the task
-/// itself, one allocation.
+/// Spawns hyper's connection. HTTP/1.1 lives in the task itself. HTTP/2 also
+/// lets the hub poll the connection when stream tasks use up the run budget.
 ///
 /// THE PROTOCOL is chosen here, once per connection, and only hyper's own HTTP/1.1 or HTTP/2 connection
 /// serves it. `multiplex` (the listener's TLS negotiated `h2`): HTTP/2 from the first byte, so its SETTINGS
@@ -279,9 +279,21 @@ fn serve(mio: &mut MemIo, hub: &Arc<Hub>, tls: bool, multiplex: bool, http1_only
                         .half_close(true)
                         .timer(timer)
                         .header_read_timeout(HEADER_READ_TIMEOUT);
-                    let conn = pin!(builder.serve_connection(io, accept));
+                    let mut conn = pin!(builder.serve_connection(io, accept));
                     // The CLOSE piece: HTTP/1.1 closes once idle.
-                    drive(conn, &task_hub, &mut known, |conn| conn.graceful_shutdown()).await;
+                    let mut asked = false;
+                    std::future::poll_fn(|cx| {
+                        if !known {
+                            known = true;
+                            task_hub.conn(cx.waker());
+                        }
+                        if !asked && task_hub.closing.load(Ordering::Acquire) {
+                            asked = true;
+                            conn.as_mut().graceful_shutdown();
+                        }
+                        conn.as_mut().poll(cx).map(drop)
+                    })
+                    .await;
                 }
                 // An invalid HTTP/2 connection preface is a connection error (RFC 9113 §3.4); before the
                 // server's own preface the conn is closed without a GOAWAY, which §3.4 allows.
@@ -303,9 +315,13 @@ fn serve(mio: &mut MemIo, hub: &Arc<Hub>, tls: bool, multiplex: bool, http1_only
                         .initial_stream_window_size(H2_SESSION.stream_window)
                         .initial_connection_window_size(H2_SESSION.conn_window)
                         .max_concurrent_streams(CONCURRENT_STREAMS);
-                    let conn = pin!(builder.serve_connection(io, accept));
-                    // The CLOSE piece: HTTP/2 says GOAWAY.
-                    drive(conn, &task_hub, &mut known, |conn| conn.graceful_shutdown()).await;
+                    let driver = H2Server {
+                        conn: Some(builder.serve_connection(io, accept)),
+                        asked: false,
+                    };
+                    task_hub
+                        .drive_h2(driver, |waker| task_hub.conn(waker))
+                        .await;
                 }
             }
         }
@@ -317,27 +333,24 @@ fn serve(mio: &mut MemIo, hub: &Arc<Hub>, tls: bool, multiplex: bool, http1_only
     });
 }
 
-/// Polls hyper's connection to its end. The first poll tells the hub which task is the conn's; once the
-/// engine closes the conn, `shut` asks the connection to end (once).
-async fn drive<C: Future>(
-    mut conn: Pin<&mut C>,
-    hub: &Hub,
-    known: &mut bool,
-    shut: impl Fn(Pin<&mut C>),
-) {
-    let mut asked = false;
-    std::future::poll_fn(|cx| {
-        if !*known {
-            *known = true;
-            hub.conn(cx.waker());
+struct H2Server {
+    conn: Option<hyper::server::conn::http2::Connection<Replayed, Accept, crate::hub::H2Exec>>,
+    asked: bool,
+}
+
+impl crate::hub::H2Driver for H2Server {
+    fn poll(&mut self, cx: &mut Context<'_>, hub: &Hub) -> Poll<()> {
+        let Some(conn) = &mut self.conn else {
+            return Poll::Ready(());
+        };
+        if !self.asked && hub.closing.load(Ordering::Acquire) {
+            self.asked = true;
+            Pin::new(&mut *conn).graceful_shutdown();
         }
-        if !asked && hub.closing.load(Ordering::Acquire) {
-            asked = true;
-            shut(conn.as_mut());
-        }
-        conn.as_mut().poll(cx).map(drop)
-    })
-    .await;
+        let _ = std::task::ready!(Pin::new(conn).poll(cx));
+        self.conn = None;
+        Poll::Ready(())
+    }
 }
 
 /// The protocol an accepted conn speaks, chosen once ([`serve`]).

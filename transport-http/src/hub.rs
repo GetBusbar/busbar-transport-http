@@ -25,7 +25,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::pin::{pin, Pin};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::{Context, Poll, Waker};
 
 use busbar_plugin_sdk::fail::{
@@ -43,7 +43,7 @@ use busbar_plugin_sdk::typed::Full;
 use bytes::{Buf, Bytes};
 use http::HeaderMap;
 use http_body::{Body, Frame, SizeHint};
-use hyper::client::conn::http1;
+use hyper::client::conn::{http1, http2};
 
 use crate::wire;
 use crate::{Put, WireOutput};
@@ -470,7 +470,7 @@ pub(crate) enum Sender {
     /// HTTP/1.1: one exchange holds it at a time.
     H1(http1::SendRequest<OutBody>),
     /// HTTP/2: every exchange has its own clone.
-    H2(crate::client::H2Sender),
+    H2(http2::SendRequest<OutBody>),
 }
 
 impl Sender {
@@ -480,6 +480,18 @@ impl Sender {
             Sender::H2(s) => s.is_closed(),
         }
     }
+}
+
+/// MemIo owns the connection task. A synchronous dispatch may finish it
+/// first, so subsequent polls must remain ready without polling hyper again.
+pub(crate) trait H2Driver: Send {
+    fn poll(&mut self, cx: &mut Context<'_>, hub: &Hub) -> Poll<()>;
+}
+
+#[derive(Clone)]
+struct H2Handle {
+    driver: Weak<Mutex<dyn H2Driver>>,
+    waker: Waker,
 }
 
 /// A conn's streams by number, in number order. Stream numbers only grow, so a new stream is (nearly always)
@@ -614,6 +626,8 @@ pub(crate) struct State {
     pub(crate) recording: bool,
     /// The accepted conn's task, to wake for a goodbye.
     conn: Option<Waker>,
+    /// Both roles may need to flush DATA before the next input arrives.
+    h2_driver: Option<H2Handle>,
     /// A dial's sender once its handshake is done, and the exchanges waiting for it.
     pub(crate) sender: Option<Sender>,
     pub(crate) waiters: Vec<Waker>,
@@ -1251,6 +1265,7 @@ impl Hub {
                 over: false,
                 recording: true,
                 conn: None,
+                h2_driver: None,
                 sender: None,
                 waiters: Vec::new(),
                 active: 0,
@@ -1295,6 +1310,48 @@ impl Hub {
     /// The accepted conn's task remembers how to be woken for a goodbye.
     pub(crate) fn conn(&self, waker: &Waker) {
         register_waker(&mut self.lock().conn, waker);
+    }
+
+    /// Publish a weak handle before handing out the sender or accepting
+    /// streams. The driver itself holds the hub through its IO and labels.
+    pub(crate) async fn drive_h2(
+        &self,
+        driver: impl H2Driver + 'static,
+        started: impl FnOnce(&Waker),
+    ) {
+        let driver: Arc<Mutex<dyn H2Driver>> = Arc::new(Mutex::new(driver));
+        let mut started = Some(started);
+        std::future::poll_fn(|cx| {
+            if let Some(started) = started.take() {
+                self.lock().h2_driver = Some(H2Handle {
+                    driver: Arc::downgrade(&driver),
+                    waker: cx.waker().clone(),
+                });
+                started(cx.waker());
+            }
+            driver
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .poll(cx, self)
+        })
+        .await;
+    }
+
+    pub(crate) fn dispatch_h2(&self) {
+        // IO and label callbacks take the hub lock. Release it before
+        // polling, and keep future IO registered to the connection task.
+        let Some(handle) = self.lock().h2_driver.clone() else {
+            return;
+        };
+        if let Some(driver) = handle.driver.upgrade() {
+            let mut driver = driver.lock().unwrap_or_else(PoisonError::into_inner);
+            if driver
+                .poll(&mut Context::from_waker(&handle.waker), self)
+                .is_ready()
+            {
+                handle.waker.wake_by_ref();
+            }
+        }
     }
 
     /// The CLOSE piece on an accepted conn: its task says goodbye the next time it runs.
@@ -1884,18 +1941,10 @@ pub(crate) fn finish(
     let deferred = call == Call::Ingest && !hub.lock().events.is_empty();
     let ran = mio.run(now, RUN_BUDGET);
     if ran == Ran::BudgetLeft {
-        // A burst of newly writable uploads can leave the connection driver
-        // behind the poll limit. Once h2 accepts final DATA after an early
-        // response, neither half has a handle left to reset it. Drain those
-        // frames before the next ingest can reduce the window. The driver's
-        // label callbacks take the hub lock, so release it before polling.
-        let sender = match &hub.lock().sender {
-            Some(Sender::H2(sender)) => Some(sender.clone()),
-            _ => None,
-        };
-        if let Some(sender) = sender {
-            sender.dispatch(hub);
-        }
+        // Once h2 accepts final DATA and the other half has ended, neither
+        // side retains a handle to reset it. Flush uploads and responses
+        // before the next ingest can revoke their credit.
+        hub.dispatch_h2();
     }
     if let Call::Begin(session) = call {
         session.put(out)?;
