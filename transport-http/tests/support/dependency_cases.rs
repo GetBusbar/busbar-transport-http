@@ -121,3 +121,55 @@ fn inline_tables_keep_aliases_on_both_sides_of_multiline_arrays() {
     expected.insert("sha2".into());
     assert_eq!(parse_manifest_deps(manifest, true), expected);
 }
+
+#[test]
+fn inline_dependency_containers_resolve_each_edge_and_alias() {
+    let root = r#"workspace.dependencies = { shared = { package = "sha2", version = "1" } }"#;
+    let manifest = r#"
+        dependencies = { ring = "0.17", shared.workspace = true, a = { package = "runtime" } }
+        build_dependencies = { a = { package = "builder" } }
+        dev_dependencies = { a = { package = "tests" } }
+        [target.'cfg(unix)']
+        dependencies = { a = { features = ["one", "two"], package = "unix" } }
+        [target.'cfg(windows)'.build_dependencies]
+        tools = "1"
+        [package.metadata]
+        dependencies = { ignored = "1" }
+    "#;
+    let aliases = workspace_aliases(root);
+    let mut expected = BTreeSet::from([
+        "ring".into(),
+        "sha2".into(),
+        "runtime".into(),
+        "builder".into(),
+        "unix".into(),
+        "tools".into(),
+    ]);
+    assert_eq!(resolved_deps(manifest, false, &aliases), expected);
+    expected.insert("tests".into());
+    assert_eq!(resolved_deps(manifest, true, &aliases), expected);
+}
+
+#[test]
+fn multiline_descriptions_do_not_hide_or_invent_dependencies() {
+    for description in [
+        r#""""
+C# client""""#,
+        "'''\nBusbar's HTTP transport\n'''",
+        r#""""
+A lone " and an escaped \""" inside the description
+[dependencies]
+fake = '1'
+""" "#,
+        "'''\n[dependencies]\nfake = \"1\"\nends with a quote''''",
+    ] {
+        let manifest = format!(
+            "[package]\ndescription = {description} # '''\n[dependencies]\nring = '0.17'\n"
+        );
+        assert_eq!(
+            parse_manifest_deps(&manifest, false),
+            BTreeSet::from(["ring".into()]),
+            "{description}"
+        );
+    }
+}

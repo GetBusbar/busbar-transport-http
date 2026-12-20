@@ -733,6 +733,57 @@ fn lowering_the_limit_at_a_poll_boundary_keeps_unwritten_heads_cancellable() {
 }
 
 #[test]
+fn final_h2_uploads_remain_cancellable_across_a_credit_burst() {
+    let mut d = Dialled::begin("h2");
+    let window = |size| h2_frame(4, 0, 0, &[0, 4, 0, 0, 0, size]);
+    d.ingest(&window(0));
+    let head = messages_head(8, 1, None);
+    let mut uploads = Vec::new();
+    for n in 0..crate::hub::RUN_BUDGET + 40 {
+        let id = d
+            .open(
+                piece::HEAD | piece::BODY | piece::END,
+                &[head.as_bytes(), b"x"],
+                &[8],
+            )
+            .unwrap();
+        let wire = 2 * n + 1;
+        let response = d.ingest(&h2_frame(1, 5, wire, &[0x88]));
+        assert!(Answer::new(response.as_bytes()).any(|r| matches!(
+            r, Ok(Rec::Head { stream, flags }) if stream == id && flags & SH_END_STREAM != 0
+        )));
+        assert!(d.host.ending(id).is_none());
+        uploads.push((id, wire));
+    }
+
+    // The body tasks can consume the whole poll budget before the writer runs.
+    // Revoke credit immediately, then cut the first still-unwritten upload.
+    d.ingest(&window(1));
+    d.ingest(&window(0));
+    let &(cut, wire) = uploads
+        .iter()
+        .find(|&&(id, _)| d.host.ending(id).is_none())
+        .expect("some uploads still blocked");
+    let mut out = Reply::new();
+    d.now += 1;
+    d.session
+        .emit(d.now, cut, piece::RESET, (7, 0), &[], &mut out)
+        .unwrap();
+    d.host.answer(out.as_bytes()).unwrap();
+    d.ingest(&window(1));
+    d.pump();
+    assert!(frame_payloads(d.host.wire(), 0, wire).is_empty());
+    assert_eq!(
+        frame_payloads(d.host.wire(), 3, wire),
+        [7u32.to_be_bytes().to_vec()]
+    );
+    for (id, _) in uploads {
+        let expected = if id == cut { END_FAILED } else { END_FLUSH };
+        assert_eq!(d.host.ending(id).unwrap().how, expected);
+    }
+}
+
+#[test]
 fn eof_drains_all_queued_h2_exchanges_before_close() {
     use busbar_plugin_sdk::memio::records::tag;
     use std::collections::BTreeSet;
