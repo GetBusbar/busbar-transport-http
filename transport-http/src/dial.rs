@@ -34,13 +34,15 @@ use busbar_plugin_sdk::fail::{
 };
 use busbar_plugin_sdk::memio::records::{self, piece, WireEnd, END_FAILED, WIRE_CONTROL};
 use busbar_plugin_sdk::memio::{Ended, MemIo, MemLabels, MemStream, Shape};
-use busbar_plugin_sdk::typed::transport::{close, piece as pc, Backlog, Head, HeadWrite, Name};
+use busbar_plugin_sdk::typed::transport::{
+    close, piece as pc, Backlog, Head, HeadBuf, HeadWrite, Name,
+};
 use busbar_plugin_sdk::typed::Full;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::fast::{grow_wiped, known, put, wipe_free, HOLD_MAX};
 use crate::h1::{at, span, NameGroups};
-use crate::hub::{Call, Wire, HIGH_WATER, RESET_PROTOCOL, RESET_TIMEOUT};
+use crate::hub::{Call, Event, Wire, HIGH_WATER, RESET_PROTOCOL, RESET_TIMEOUT};
 use crate::settings::Settings;
 use crate::{h1, invalid, target, wire};
 use crate::{Put, WireOutput};
@@ -297,23 +299,57 @@ fn put_told(w: &mut impl Put, t: &Told<'_>, groups: &mut NameGroups) -> Result<(
     }
 }
 
+impl Told<'_> {
+    /// Record sizes include the stream prefix and the nested status and PAIR records.
+    fn fits_before_control(&self, out: &mut impl Put) -> bool {
+        let (base, lines): (usize, &Lines) = match self {
+            Told::Head { lines, .. } => (40, lines),
+            Told::Trailers { lines, .. } => (16, lines),
+            Told::Body { bytes, .. } => return out.fits_before_control(24 + bytes.len()),
+            Told::End(_) => return out.fits_before_control(16),
+            Told::Reset { .. } => return out.fits_before_control(24),
+        };
+        lines
+            .iter()
+            .try_fold(base, |total, &((_, name), (_, value))| {
+                let pair = 8usize
+                    .checked_add(name as usize)?
+                    .checked_add(value as usize)?;
+                total.checked_add(HeadBuf::room(pair)?)
+            })
+            .is_some_and(|need| out.fits_before_control(need))
+    }
+}
+
 /// One atomic SDK backlog per deferred record so a smaller answer can take a prefix.
 #[derive(Default)]
 struct Events {
-    owed: VecDeque<Backlog>,
+    owed: VecDeque<Event>,
+    wrote: bool,
     full: bool,
 }
 
 impl Events {
     fn tell(&mut self, out: &mut impl Put, t: &Told<'_>, groups: &mut NameGroups) {
-        if self.owed.is_empty() && put_told(out, t, groups).is_ok() {
+        if self.owed.is_empty() && t.fits_before_control(out) && put_told(out, t, groups).is_ok() {
+            self.wrote = true;
             return;
         }
         let mut record = Backlog::new();
         if put_told(&mut record, t, groups).is_err() {
             self.full = true;
         } else {
-            self.owed.push_back(record);
+            let stream = match *t {
+                Told::Head { stream, .. }
+                | Told::Body { stream, .. }
+                | Told::Trailers { stream, .. }
+                | Told::End(stream)
+                | Told::Reset { stream, .. } => stream,
+            };
+            self.owed.push_back(Event::Raw {
+                stream,
+                records: record,
+            });
         }
     }
 
@@ -323,8 +359,7 @@ impl Events {
         let mut progressed = false;
         while let Some(record) = self.owed.front() {
             let needs_tail = self.owed.len() > 1 || control;
-            if (needs_tail && !out.fits_before_control(record.len())) || out.append(record).is_err()
-            {
+            if (needs_tail && !record.fits_before_control(out)) || record.write_one(out).is_err() {
                 if !progressed {
                     return Err(Fail::failed_because(
                         F_LIMIT,
@@ -696,11 +731,13 @@ pub(crate) struct Dial {
     over: bool,
     /// The far end takes no new stream (an answer said `connection: close`), and whether that was told.
     pub(crate) no_new: bool,
-    pub(crate) no_new_told: bool,
+    pub(crate) notice: crate::hub::CloseNotice,
     /// The far end's last answer was HTTP/1.0 (hyper then writes the next request as HTTP/1.0).
-    v10: bool,
+    pub(crate) v10: bool,
     /// Records owed to the engine that no answer had room for.
     events: Events,
+    /// The previous answer deferred wire output for lack of space.
+    wire_pending: bool,
     /// End marks this session states itself.
     ends: Vec<WireEnd>,
     /// The encoded request head, the body pieces being told: kept while the conn is active, wiped.
@@ -727,9 +764,10 @@ impl Dial {
             eof: false,
             over: false,
             no_new: false,
-            no_new_told: false,
+            notice: crate::hub::CloseNotice::default(),
             v10: false,
             events: Events::default(),
+            wire_pending: false,
             ends: Vec::new(),
             buf: Vec::new(),
             acc: Vec::new(),
@@ -744,7 +782,7 @@ impl Dial {
     /// What the fast path still owes, for the hub when hyper's connection takes the conn: the records no
     /// answer had room for, its own end marks, and the output state of each request whose bytes are still
     /// in the pipe (their labels are named for those streams).
-    pub(crate) fn hand_over(&mut self) -> (VecDeque<Backlog>, Vec<WireEnd>, Vec<(u64, Wire)>) {
+    pub(crate) fn hand_over(&mut self) -> (VecDeque<Event>, Vec<WireEnd>, Vec<(u64, Wire)>) {
         (
             std::mem::take(&mut self.events.owed),
             std::mem::take(&mut self.ends),
@@ -785,16 +823,6 @@ impl Dial {
             if pieces & !piece::TOGETHER != 0 {
                 return Err(invalid("RESET, REFUSE, CONSUMED and CLOSE each come alone"));
             }
-            if pieces & (piece::HEAD | piece::BODY) == piece::HEAD | piece::BODY
-                && blobs
-                    .get(1)
-                    .is_some_and(|body| body.len() as u64 > settings.body_max)
-            {
-                return Err(Fail::failed_because(
-                    F_LIMIT,
-                    "the request body is over limits.request_body_max_bytes",
-                ));
-            }
             let mut it = blobs.iter().copied();
             let mut next = || {
                 it.next()
@@ -808,10 +836,20 @@ impl Dial {
                         "a request head opens a stream: it comes on stream 0",
                     ));
                 }
-                let head = next()?;
                 if self.over || self.no_new || self.ex.is_some() {
                     records::put_stream_busy(out)?;
                     return Ok(true);
+                }
+                let head = next()?;
+                if pieces & piece::BODY != 0
+                    && blobs
+                        .get(1)
+                        .is_some_and(|b| b.len() as u64 > settings.body_max)
+                {
+                    return Err(Fail::failed_because(
+                        F_LIMIT,
+                        "the request body is over limits.request_body_max_bytes",
+                    ));
                 }
                 let body: Option<&[u8]> = if whole {
                     Some(&[][..])
@@ -863,6 +901,10 @@ impl Dial {
             }
             piece::RESET | piece::REFUSE => {
                 known(self.highest, stream)?;
+                self.events.owed.retain(|event| event.stream() != stream);
+                if let Some((_, wire)) = self.reqs.iter_mut().find(|(id, _)| *id == stream) {
+                    wire.cancelled = true;
+                }
                 if self.ex.as_ref().is_some_and(|e| e.id == stream) {
                     // The exchange gives its request up, and hyper's connection with it.
                     self.close_conn();
@@ -898,7 +940,9 @@ impl Dial {
             return None;
         }
         let m = body.len() as u64;
-        if !whole && (req.body_len != Some(m) || body.len() >= HIGH_WATER) {
+        if req.body_len.is_some_and(|n| n != m)
+            || (!whole && (req.body_len.is_none() || body.len() >= HIGH_WATER))
+        {
             return None;
         }
         let is = |l: &Line, name: &str| at(head, l.name).eq_ignore_ascii_case(name.as_bytes());
@@ -1462,15 +1506,18 @@ impl Dial {
         // While a record was waiting, `tell` queued every new record behind it. We now know whether
         // the last record also needs room for a deadline, a close or a retry of pending wire output.
         if deferred {
-            let control =
-                self.over || self.ex.is_some() || !self.reqs.is_empty() || !self.ends.is_empty();
+            // MemIo may own an unwritten WIRE_END even after Leaving retired its request.
+            let control = self.over
+                || self.notice.pending()
+                || self.ex.is_some()
+                || !self.reqs.is_empty()
+                || !self.ends.is_empty()
+                || !mio.is_settled();
             self.events.drain(out, control)?;
         }
+        let progressed = std::mem::take(&mut self.events.wrote) || deferred;
         let waiting = !self.events.owed.is_empty();
-        let mut wire = WireOutput {
-            out,
-            reserve: deferred || (call == Call::Ingest && waiting),
-        };
+        let mut wire = WireOutput::new(out);
         let left = {
             let mut leaving = Leaving {
                 reqs: &mut self.reqs,
@@ -1510,16 +1557,20 @@ impl Dial {
                 break;
             }
         }
-        let unfinished = waiting || left.full || ends_left;
-        wire.reserve = unfinished || self.ex.is_some();
-        if call == Call::Ingest
-            && !self.no_new_told
-            && !self.over
-            && self.no_new
-            && records::put_no_new_streams(&mut wire).is_ok()
-        {
-            self.no_new_told = true;
-        }
+        wire.check_retry(
+            &mut self.wire_pending,
+            left.full || ends_left,
+            call == Call::Ingest && !progressed && !waiting,
+        )?;
+        let pending = waiting || left.full || ends_left;
+        let notice = self.notice.write(
+            &mut wire,
+            call,
+            self.no_new && !self.over,
+            pending || self.over || self.ex.is_some(),
+            !progressed && !pending,
+        )?;
+        let unfinished = pending || notice;
         let closed = self.over && !unfinished && left.held == 0;
         match call {
             Call::Goodbye => {

@@ -2407,3 +2407,40 @@ fn many_distinct_and_repeated_response_headers_group_linearly_and_match_hyper() 
         owned.len()
     );
 }
+
+#[test]
+fn deferred_request_drains_one_fitting_prefix_at_a_time() {
+    use busbar_plugin_sdk::records::Fixed;
+    use busbar_plugin_sdk::transport::tag;
+    let mut s = ServerSession::begin("", false, 1, &mut Reply::new()).unwrap();
+    let mut post = b"POST / HTTP/1.1\r\nhost: peer.test\r\ncontent-length: 512\r\n\r\n".to_vec();
+    post.extend_from_slice(&[b'x'; 512]);
+    let mut small = [0; 32];
+    s.ingest(2, &post, &mut Fixed::new(&mut small)).unwrap();
+    let mut room = [0; 552];
+    let mut tags = Vec::new();
+    for now in 3..=4 {
+        let mut out = Fixed::new(&mut room);
+        s.timer(now, &mut out).unwrap();
+        tags.extend(records(out.as_bytes()).into_iter().map(|(t, _)| t));
+    }
+    assert_eq!(
+        tags,
+        [
+            tag::STREAM_HEAD,
+            tag::WAKE_AT,
+            tag::STREAM_BODY,
+            tag::STREAM_END
+        ]
+    );
+}
+
+#[test]
+fn a_deferred_request_that_cannot_fit_fails_instead_of_waking_forever() {
+    use busbar_plugin_sdk::records::Fixed;
+    let mut s = ServerSession::begin("", false, 1, &mut Reply::new()).unwrap();
+    let mut room = [0; 32];
+    s.ingest(2, GET, &mut Fixed::new(&mut room)).unwrap();
+    let err = s.timer(3, &mut Fixed::new(&mut room)).unwrap_err();
+    assert_eq!(err.code(), busbar_plugin_sdk::fail::failed::F_LIMIT);
+}

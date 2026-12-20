@@ -2072,3 +2072,16 @@ fn an_h2_goaway_is_no_new_streams_at_once_and_the_next_head_is_busy() {
     let tags: Vec<u16> = answer.iter().map(|(t, _)| *t).collect();
     assert_eq!(tags, [tag::STREAM_BUSY], "{answer:?}");
 }
+
+#[test]
+fn h2_upload_blocked_after_an_early_response_is_cancelled_without_credit() {
+    let (mut s, _) = open_post(tight(), "h2", None);
+    // SETTINGS_INITIAL_WINDOW_SIZE = 0, followed by a complete response.
+    let response = b"\x00\x00\x06\x04\x00\x00\x00\x00\x00\x00\x04\x00\x00\x00\x00\x00\x00\x01\x01\x05\x00\x00\x00\x01\x88";
+    s.ingest(4, response, &mut Reply::new()).unwrap();
+    let body = emit_to(&mut s, 5, E_BODY, b"cut").unwrap();
+    assert!(!frames(&written(&body)).iter().any(|f| f.0 == DATA));
+    let mut wire = written(&emit_to(&mut s, 6, E_RESET, b"").unwrap());
+    wire.extend(written(&timer_at(&mut s, 7)));
+    assert_body_reset(&wire, h2::Reason::CANCEL);
+}

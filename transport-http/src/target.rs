@@ -62,15 +62,12 @@ pub(crate) fn encode_target_borrowed(target: &[u8]) -> Result<Cow<'_, [u8]>, &'s
         return Err(REFUSED);
     }
 
-    let start = target
-        .iter()
-        .position(|b| *b > 0x20)
-        .unwrap_or(target.len());
+    // The implicit slash precedes URL normalization, so only trailing C0/space is trimmed.
     let end = target
         .iter()
         .rposition(|b| *b > 0x20)
-        .map_or(start, |at| at + 1);
-    let kept = &target[start..end];
+        .map_or(0, |at| at + 1);
+    let kept = &target[..end];
     let kept = kept
         .iter()
         .position(|b| *b == b'#')
@@ -85,9 +82,10 @@ pub(crate) fn encode_target_borrowed(target: &[u8]) -> Result<Cow<'_, [u8]>, &'s
     let mut bytes = path
         .iter()
         .filter(|b| **b != b'\t')
-        .map(|&b| if b == b'\\' { b'/' } else { b })
-        .peekable();
-    bytes.next_if_eq(&b'/');
+        .map(|&b| if b == b'\\' { b'/' } else { b });
+    if matches!(path.first(), Some(b'/' | b'\\')) {
+        bytes.next();
+    }
     // Each segment is written as `/` and its encoded bytes, and resolved when it ends: a `.` is taken back,
     // a `..` is taken back with the segment before it (to that one's `/`; no encoded byte is a `/`). Encoding
     // changes neither spelling of a dot, so the written segment is the one judged.

@@ -616,12 +616,17 @@ fn h2_peer_refusal_marks_only_unprocessed_requests_retryable() {
 
 #[test]
 fn h2_engine_cancel_after_empty_request_serialization_cancels_the_wire_stream() {
-    for piece in [piece::RESET, piece::REFUSE] {
+    for (piece, arg, expected) in [
+        (piece::RESET, 0, h2::Reason::CANCEL),
+        (piece::REFUSE, 0, h2::Reason::CANCEL),
+        (piece::RESET, 7, h2::Reason::REFUSED_STREAM),
+        (piece::REFUSE, 500, h2::Reason::INTERNAL_ERROR),
+    ] {
         let mut d = Dialled::begin("h2");
         let id = empty_h2_request(&mut d);
         let mut out = Reply::new();
         d.session
-            .emit(d.now + 1, id, piece, (0, 0), &[], &mut out)
+            .emit(d.now + 1, id, piece, (arg, 0), &[], &mut out)
             .expect("cancel");
         d.host
             .answer(out.as_bytes())
@@ -629,12 +634,302 @@ fn h2_engine_cancel_after_empty_request_serialization_cancels_the_wire_stream() 
         d.pump();
         assert_eq!(
             frame_payloads(d.host.wire(), 3, 1),
-            [u32::from(h2::Reason::CANCEL).to_be_bytes().to_vec()]
+            [u32::from(expected).to_be_bytes().to_vec()]
         );
         let delayed = d.ingest(&h2_frame(1, 5, 1, &[0x88]));
         assert!(!Answer::new(delayed.as_bytes())
             .any(|rec| matches!(rec, Ok(Rec::Head { stream, .. }) if stream == id)));
     }
+}
+
+fn max_streams(limit: u8) -> Vec<u8> {
+    h2_frame(4, 0, 0, &[0, 3, 0, 0, 0, limit])
+}
+
+#[test]
+fn cancelled_or_expired_h2_opens_never_reach_the_peer() {
+    for timeout in [false, true] {
+        let settings = Settings {
+            request_timeout: std::time::Duration::from_secs(1),
+            ..Settings::default()
+        };
+        let mut d = Dialled::with_settings("h2", settings);
+        for chunk in max_streams(0).chunks(2) {
+            d.ingest(chunk);
+        }
+        let head = messages_head(8, 0, None);
+        let id = d
+            .open(piece::HEAD | piece::END, &[head.as_bytes()], &[8])
+            .unwrap();
+        assert!(d.host.ending(id).is_none());
+        let mut out = Reply::new();
+        if timeout {
+            d.now = 2_000_000_000;
+            d.session.timer(d.now, &mut out).unwrap();
+            assert!(Answer::new(out.as_bytes()).any(|rec| matches!(
+                rec, Ok(Rec::Reset(r)) if r.stream == id && r.code == crate::hub::RESET_TIMEOUT
+            )));
+        } else {
+            d.now += 1;
+            d.session
+                .emit(d.now, id, piece::RESET, (0, 0), &[], &mut out)
+                .unwrap();
+        }
+        d.host.answer(out.as_bytes()).unwrap();
+        d.ingest(&max_streams(1));
+        d.pump();
+        assert!(frame_payloads(d.host.wire(), 1, 1).is_empty());
+        assert!(frame_payloads(d.host.wire(), 3, 1).is_empty());
+        assert_eq!(d.host.ending(id).unwrap().how, END_FAILED);
+        let next = d
+            .open(piece::HEAD | piece::END, &[head.as_bytes()], &[8])
+            .unwrap();
+        assert_eq!(frame_payloads(d.host.wire(), 1, 1).len(), 1);
+        assert_eq!(d.host.ending(next).unwrap().how, END_FLUSH);
+    }
+}
+
+fn queued_h2_requests(count: usize) -> (Dialled, Vec<u64>) {
+    let mut d = Dialled::begin("h2");
+    d.ingest(&max_streams(0));
+    let head = messages_head(8, 0, None);
+    let ids = (0..count)
+        .map(|_| {
+            d.open(piece::HEAD | piece::END, &[head.as_bytes()], &[8])
+                .unwrap()
+        })
+        .collect();
+    (d, ids)
+}
+
+#[test]
+fn lowering_the_limit_at_a_poll_boundary_keeps_unwritten_heads_cancellable() {
+    let (mut d, ids) = queued_h2_requests(200);
+    // One run admits a burst but runs out of polls between tasks. Hyper can
+    // already have assigned the next wire ID without writing its HEADERS.
+    d.ingest(&max_streams(200));
+    let written = ids
+        .iter()
+        .take_while(|&&id| d.host.ending(id).is_some())
+        .count();
+    assert!(written > 0 && written < ids.len());
+    d.ingest(&max_streams(0));
+    for &id in &ids[written..] {
+        let mut out = Reply::new();
+        d.now += 1;
+        d.session
+            .emit(d.now, id, piece::RESET, (0, 0), &[], &mut out)
+            .unwrap();
+        d.host.answer(out.as_bytes()).unwrap();
+    }
+    d.ingest(&max_streams(200));
+    d.pump();
+    for &id in &ids[written..] {
+        assert_eq!(d.host.ending(id).unwrap().how, END_FAILED);
+    }
+    let next_wire = 2 * written as u32 + 1;
+    assert!(frame_payloads(d.host.wire(), 1, next_wire).is_empty());
+    assert!(frame_payloads(d.host.wire(), 3, next_wire).is_empty());
+}
+
+#[test]
+fn final_h2_uploads_remain_cancellable_across_a_credit_burst() {
+    let mut d = Dialled::begin("h2");
+    let window = |size| h2_frame(4, 0, 0, &[0, 4, 0, 0, 0, size]);
+    d.ingest(&window(0));
+    let head = messages_head(8, 1, None);
+    let mut uploads = Vec::new();
+    for n in 0..crate::hub::RUN_BUDGET + 40 {
+        let id = d
+            .open(
+                piece::HEAD | piece::BODY | piece::END,
+                &[head.as_bytes(), b"x"],
+                &[8],
+            )
+            .unwrap();
+        let wire = 2 * n + 1;
+        let response = d.ingest(&h2_frame(1, 5, wire, &[0x88]));
+        assert!(Answer::new(response.as_bytes()).any(|r| matches!(
+            r, Ok(Rec::Head { stream, flags }) if stream == id && flags & SH_END_STREAM != 0
+        )));
+        assert!(d.host.ending(id).is_none());
+        uploads.push((id, wire));
+    }
+
+    // The body tasks can consume the whole poll budget before the writer runs.
+    // Revoke credit immediately, then cut the first still-unwritten upload.
+    d.ingest(&window(1));
+    d.ingest(&window(0));
+    let &(cut, wire) = uploads
+        .iter()
+        .find(|&&(id, _)| d.host.ending(id).is_none())
+        .expect("some uploads still blocked");
+    let mut out = Reply::new();
+    d.now += 1;
+    d.session
+        .emit(d.now, cut, piece::RESET, (7, 0), &[], &mut out)
+        .unwrap();
+    d.host.answer(out.as_bytes()).unwrap();
+    d.ingest(&window(1));
+    d.pump();
+    assert!(frame_payloads(d.host.wire(), 0, wire).is_empty());
+    assert_eq!(
+        frame_payloads(d.host.wire(), 3, wire),
+        [7u32.to_be_bytes().to_vec()]
+    );
+    for (id, _) in uploads {
+        let expected = if id == cut { END_FAILED } else { END_FLUSH };
+        assert_eq!(d.host.ending(id).unwrap().how, expected);
+    }
+}
+
+#[test]
+fn final_h2_responses_flush_before_credit_can_be_revoked() {
+    for alpn in ["h2", ""] {
+        let mut s = Served::begin(alpn);
+        let window = |size| h2_frame(4, 0, 0, &[0, 4, 0, 0, 0, size]);
+        let mut opening = H2_OPENING.to_vec();
+        opening.extend(window(0));
+        s.ingest(&opening);
+        let head = status(200, &[]);
+        let mut burst = window(1);
+        // Wake 150 response writers and 150 request readers in one ingest.
+        // Leave a second byte on the last stream so there is always a RESET
+        // to send, even if every writer ran before the poll limit.
+        let streams = (1..=299u32).step_by(2);
+        for wire in streams.clone() {
+            let mut request = h2_get(wire);
+            request[4] = 4; // END_HEADERS only
+            s.ingest(&request);
+            let body: &[u8] = if wire == 299 { b"xy" } else { b"x" };
+            s.emit(
+                u64::from(wire),
+                piece::HEAD | piece::BODY | piece::END,
+                0,
+                &[head.as_bytes(), body],
+            );
+            assert!(s.host.ending(u64::from(wire)).is_none());
+            burst.extend(h2_frame(0, 1, wire, &[]));
+        }
+
+        s.ingest(&burst);
+        let flushed = s.host.ending(1);
+        s.ingest(&window(0));
+        let cut = streams
+            .clone()
+            .find(|&wire| s.host.ending(u64::from(wire)).is_none())
+            .unwrap();
+        let before = frame_payloads(s.host.wire(), 0, cut);
+        s.emit(u64::from(cut), piece::RESET, 7, &[]);
+        s.ingest(&window(2));
+        s.timer();
+        assert_eq!(frame_payloads(s.host.wire(), 0, cut), before);
+        assert_eq!(
+            frame_payloads(s.host.wire(), 3, cut),
+            [7u32.to_be_bytes().to_vec()]
+        );
+        assert_eq!(flushed.unwrap().how, END_FLUSH);
+        for wire in streams {
+            let expected = if wire == cut { END_FAILED } else { END_FLUSH };
+            assert_eq!(s.host.ending(u64::from(wire)).unwrap().how, expected);
+        }
+        assert_eq!(s.session.streams(), 0);
+    }
+}
+
+#[test]
+fn eof_drains_all_queued_h2_exchanges_before_close() {
+    use busbar_plugin_sdk::memio::records::tag;
+    use std::collections::BTreeSet;
+
+    let (mut d, ids) = queued_h2_requests(crate::hub::RUN_BUDGET as usize + 40);
+    let mut resets = BTreeSet::new();
+    let mut out = d.ingest(&[]);
+    for _ in 0..4 {
+        let mut immediate = false;
+        for rec in Answer::new(out.as_bytes()) {
+            match rec.unwrap() {
+                Rec::Reset(r) => {
+                    assert_eq!(r.flags, RESET_NOT_PROCESSED);
+                    assert!(resets.insert(r.stream));
+                }
+                Rec::Other(tag::WAKE_AT, bytes) => {
+                    immediate = crate::common::stream(bytes) == d.now;
+                }
+                Rec::Close(_) => {
+                    assert_eq!(resets, ids.iter().copied().collect());
+                    for id in ids {
+                        assert_eq!(d.host.ending(id).unwrap().how, END_FAILED);
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+        assert!(immediate, "unfinished exchanges need another poll");
+        d.now += 1;
+        out = Reply::new();
+        d.session.timer(d.now, &mut out).unwrap();
+        d.host.answer(out.as_bytes()).unwrap();
+    }
+    panic!("EOF never closed the connection");
+}
+
+#[test]
+fn h2_connect_refusals_use_the_peer_stream_even_across_gaps() {
+    for alpn in ["h2", ""] {
+        let mut s = Served::begin(alpn);
+        let mut opening = H2_OPENING.to_vec();
+        opening.extend(h2_get(1));
+        for id in [3, 9] {
+            opening.extend(h2_frame(1, 4, id, b"\x42\x07CONNECT\x41\x04test"));
+        }
+        let split = opening.len() - 7;
+        let mut heads = Vec::new();
+        for bytes in [&opening[..split], &opening[split..]] {
+            let out = s.ingest(bytes);
+            heads.extend(
+                Answer::new(out.as_bytes()).filter_map(|rec| match rec.unwrap() {
+                    Rec::Head { stream, .. } => Some(stream),
+                    _ => None,
+                }),
+            );
+        }
+        assert_eq!(heads, [1, 3, 9]);
+        for id in [3, 9] {
+            s.emit(id, piece::REFUSE, 403, &[b"denied"]);
+            assert_eq!(s.host.ending(id).unwrap().how, END_FLUSH);
+            assert_eq!(frame_payloads(s.host.wire(), 1, id as u32).len(), 1);
+        }
+    }
+}
+
+#[test]
+fn a_saturated_h2_dial_releases_one_queued_request_per_free_slot() {
+    let mut d = Dialled::begin("h2");
+    d.ingest(&max_streams(1));
+    let head = messages_head(8, 0, None);
+    let mut open = || {
+        d.open(piece::HEAD | piece::END, &[head.as_bytes()], &[8])
+            .unwrap()
+    };
+    let first = open();
+    let cancelled = open();
+    let next = open();
+    assert_eq!(d.host.ending(first).unwrap().how, END_FLUSH);
+    assert!(d.host.ending(next).is_none());
+    let mut out = Reply::new();
+    d.now += 1;
+    d.session
+        .emit(d.now, cancelled, piece::RESET, (0, 0), &[], &mut out)
+        .unwrap();
+    d.host.answer(out.as_bytes()).unwrap();
+    assert_eq!(d.host.ending(cancelled).unwrap().how, END_FAILED);
+    d.ingest(&h2_frame(1, 5, 1, &[0x88]));
+    d.pump();
+    assert_eq!(d.host.ending(next).unwrap().how, END_FLUSH);
+    assert_eq!(frame_payloads(d.host.wire(), 1, 3).len(), 1);
+    assert!(frame_payloads(d.host.wire(), 1, 5).is_empty());
 }
 
 #[test]
@@ -1228,4 +1523,343 @@ fn held_h2_final_data_keeps_one_waker_and_wakes_the_latest_task_on_end() {
         http_body::Body::poll_frame(Pin::new(&mut body), &mut cx),
         Poll::Ready(None)
     ));
+}
+
+fn zero_window_server() -> Served {
+    let mut s = Served::begin("h2");
+    let mut opening = H2_OPENING.to_vec();
+    opening.extend(h2_frame(4, 0, 0, &[0, 4, 0, 0, 0, 0]));
+    opening.extend(h2_get(1));
+    s.ingest(&opening);
+    s
+}
+
+#[test]
+fn engine_reset_interrupts_an_h2_sender_waiting_for_capacity() {
+    let mut s = zero_window_server();
+    s.emit(
+        1,
+        piece::HEAD | piece::BODY,
+        0,
+        &[status(200, &[]).as_bytes(), b"cut"],
+    );
+    assert!(frame_payloads(s.host.wire(), 0, 1).is_empty());
+    s.emit(1, piece::RESET, 0, &[]);
+    assert_eq!(
+        frame_payloads(s.host.wire(), 3, 1),
+        [8u32.to_be_bytes().to_vec()]
+    );
+    assert_eq!(s.host.ending(1).unwrap().how, END_FAILED);
+    s.ingest(&h2_frame(8, 0, 1, &32u32.to_be_bytes()));
+    assert!(frame_payloads(s.host.wire(), 0, 1).is_empty());
+    assert_eq!(s.session.streams(), 0);
+}
+
+#[test]
+fn peer_reset_while_final_h2_data_waits_fails_once_and_releases_the_stream() {
+    let mut s = zero_window_server();
+    s.emit(
+        1,
+        piece::HEAD | piece::BODY | piece::END,
+        0,
+        &[status(200, &[]).as_bytes(), b"last"],
+    );
+    assert!(s.host.ending(1).is_none());
+    let mut answer = s
+        .ingest(&h2_reset(1, h2::Reason::CANCEL))
+        .as_bytes()
+        .to_vec();
+    answer.extend_from_slice(s.timer().as_bytes());
+    assert_eq!(
+        Answer::new(&answer)
+            .filter(|r| matches!(r, Ok(Rec::Reset(r)) if r.stream == 1))
+            .count(),
+        1
+    );
+    assert_eq!(s.host.ending(1).unwrap().how, END_FAILED);
+    assert_eq!(s.session.streams(), 0);
+}
+
+#[test]
+fn window_update_releases_uncancelled_final_h2_data() {
+    let mut s = zero_window_server();
+    s.emit(
+        1,
+        piece::HEAD | piece::BODY | piece::END,
+        0,
+        &[status(200, &[]).as_bytes(), b"last"],
+    );
+    s.ingest(&h2_frame(8, 0, 1, &32u32.to_be_bytes()));
+    s.timer();
+    assert_eq!(frame_payloads(s.host.wire(), 0, 1), [b"last".to_vec()]);
+    assert_eq!(s.host.ending(1).unwrap().how, END_FLUSH);
+    assert_eq!(s.session.streams(), 0);
+}
+
+#[test]
+fn a_reset_before_h2_response_headers_preserves_the_wire_reason() {
+    for (code, reason) in [(0, 8u32), (7, 7)] {
+        let mut s = zero_window_server();
+        s.emit(1, piece::RESET, code, &[]);
+        assert_eq!(
+            frame_payloads(s.host.wire(), 3, 1),
+            [reason.to_be_bytes().to_vec()]
+        );
+        assert_eq!(s.session.streams(), 0);
+    }
+}
+
+#[test]
+fn h2_bodiless_headers_wait_for_end_and_close_without_data() {
+    for (request, code) in [(h2_head(1), 200), (h2_get(1), 204), (h2_get(1), 304)] {
+        let mut s = Served::begin("h2");
+        let mut opening = H2_OPENING.to_vec();
+        opening.extend(request);
+        s.ingest(&opening);
+        s.emit(1, piece::HEAD, 0, &[status(code, &[]).as_bytes()]);
+        s.emit(1, piece::BODY, 0, &[b"discard"]);
+        assert!(frame_payloads(s.host.wire(), 1, 1).is_empty());
+        let offset = s.host.wire().len();
+        s.emit(1, piece::END, 0, &[]);
+        let headers = &s.host.wire()[offset..];
+        assert_eq!(headers[3], 1);
+        assert_eq!(headers[4] & 1, 1);
+        assert!(frame_payloads(headers, 0, 1).is_empty());
+        assert_eq!(s.host.ending(1).unwrap().arg, END_NO_BODY);
+    }
+}
+
+#[test]
+fn reset_overtakes_a_length_complete_end_still_behind_wire_bytes() {
+    use busbar_plugin_sdk::records::Fixed;
+    for hyper in [false, true] {
+        let mut s = ServerSession::begin("", false, 1, &mut Reply::new()).unwrap();
+        if hyper {
+            s = s.hyper_only();
+        }
+        s.ingest(2, HEALTHZ, &mut Reply::new()).unwrap();
+        let head = status(200, &[("content-length", "3")]);
+        let mut room = [0; 40];
+        s.emit(
+            3,
+            1,
+            piece::HEAD | piece::BODY,
+            (0, 0),
+            &[head.as_bytes(), b"abc"],
+            &mut Fixed::new(&mut room),
+        )
+        .unwrap();
+        let mut out = Reply::new();
+        s.emit(4, 1, piece::RESET, (0, 0), &[], &mut out).unwrap();
+        s.timer(5, &mut out).unwrap();
+        let mut payload = Vec::new();
+        let mut endings = Vec::new();
+        for rec in Answer::new(out.as_bytes()) {
+            match rec.unwrap() {
+                Rec::Part(p, bytes) if p.class == WIRE_PAYLOAD => payload.extend_from_slice(bytes),
+                Rec::End(end) => {
+                    assert_eq!(payload, b"abc");
+                    endings.push((end.stream, end.how));
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(endings, [(1, END_FAILED)]);
+        assert_eq!(s.streams(), 0);
+    }
+}
+
+#[test]
+fn reset_discards_the_unsent_suffix_of_final_h2_data() {
+    let mut s = Served::begin("h2");
+    let mut opening = H2_OPENING.to_vec();
+    opening.extend(h2_frame(4, 0, 0, &[0, 4, 0, 0, 0, 1]));
+    opening.extend(h2_get(1));
+    for part in opening.chunks(5) {
+        s.ingest(part);
+    }
+    s.emit(
+        1,
+        piece::HEAD | piece::BODY | piece::END,
+        0,
+        &[status(200, &[]).as_bytes(), b"last"],
+    );
+    assert_eq!(frame_payloads(s.host.wire(), 0, 1), [b"l".to_vec()]);
+    assert!(s.host.ending(1).is_none());
+    s.emit(1, piece::RESET, 7, &[]);
+    s.ingest(&h2_frame(8, 0, 1, &32u32.to_be_bytes()));
+    s.timer();
+    assert_eq!(frame_payloads(s.host.wire(), 0, 1), [b"l".to_vec()]);
+    assert_eq!(
+        frame_payloads(s.host.wire(), 3, 1),
+        [7u32.to_be_bytes().to_vec()]
+    );
+    assert_eq!(s.host.ending(1).unwrap().how, END_FAILED);
+    assert_eq!(s.session.streams(), 0);
+}
+
+#[test]
+fn refusal_while_h2_data_waits_for_credit_preserves_internal_error() {
+    use busbar_plugin_sdk::kinds::transport::transport::E_REFUSE_HEAD_SENT;
+
+    let mut s = zero_window_server();
+    s.emit(
+        1,
+        piece::HEAD | piece::BODY,
+        0,
+        &[status(200, &[]).as_bytes(), b"cut"],
+    );
+    s.emit(1, piece::REFUSE, 500 | E_REFUSE_HEAD_SENT, &[b"fault"]);
+    assert_eq!(
+        frame_payloads(s.host.wire(), 3, 1),
+        [u32::from(h2::Reason::INTERNAL_ERROR).to_be_bytes().to_vec()]
+    );
+    assert_eq!(s.host.ending(1).unwrap().how, END_FAILED);
+    assert_eq!(s.session.streams(), 0);
+}
+
+#[test]
+fn idle_preserves_the_deferred_end_of_a_length_complete_response() {
+    use busbar_plugin_sdk::records::Fixed;
+
+    let mut s = ServerSession::begin("", false, 1, &mut Reply::new()).unwrap();
+    s.ingest(2, HEALTHZ, &mut Reply::new()).unwrap();
+    let head = status(200, &[("content-length", "3")]);
+    s.emit(
+        3,
+        1,
+        piece::HEAD | piece::BODY,
+        (0, 0),
+        &[head.as_bytes(), b"abc"],
+        &mut Reply::new(),
+    )
+    .unwrap();
+    let mut room = [0; 16];
+    s.emit(4, 1, piece::END, (0, 0), &[], &mut Fixed::new(&mut room))
+        .unwrap();
+    s.emit(5, 0, piece::IDLE, (0, 0), &[], &mut Reply::new())
+        .unwrap();
+    let mut out = Reply::new();
+    s.timer(6, &mut out).unwrap();
+    s.timer(7, &mut out).unwrap();
+    let ends: Vec<_> = Answer::new(out.as_bytes())
+        .filter_map(|r| match r.unwrap() {
+            Rec::End(end) => Some((end.stream, end.how)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ends, [(1, END_FLUSH)]);
+}
+
+#[test]
+fn a_wire_retry_too_small_for_the_first_part_and_wake_cannot_spin() {
+    use busbar_plugin_sdk::records::Fixed;
+
+    for hyper in [false, true] {
+        let mut s = ServerSession::begin("", false, 1, &mut Reply::new()).unwrap();
+        if hyper {
+            s = s.hyper_only();
+        }
+        s.ingest(2, HEALTHZ, &mut Reply::new()).unwrap();
+        let head = status(200, &[("content-length", "3")]);
+        s.emit(
+            3,
+            1,
+            piece::HEAD,
+            (0, 0),
+            &[head.as_bytes()],
+            &mut Reply::new(),
+        )
+        .unwrap();
+        let mut room = [0; 32];
+        s.emit(
+            4,
+            1,
+            piece::BODY | piece::END,
+            (0, 0),
+            &[b"abc"],
+            &mut Fixed::new(&mut room),
+        )
+        .unwrap();
+        let err = s.timer(5, &mut Fixed::new(&mut room)).unwrap_err();
+        assert_eq!(err.code(), busbar_plugin_sdk::fail::failed::F_LIMIT);
+    }
+}
+
+#[test]
+fn h2_dial_resumes_only_the_unsent_suffix_on_fragmented_window_updates() {
+    let mut d = Dialled::begin("h2");
+    d.ingest(&h2_frame(4, 0, 0, &[0, 4, 0, 0, 0, 1]));
+    let head = messages_head(8, 4, None);
+    let id = d
+        .open(
+            piece::HEAD | piece::BODY | piece::END,
+            &[head.as_bytes(), b"last"],
+            &[8],
+        )
+        .unwrap();
+    assert_eq!(frame_payloads(d.host.wire(), 0, 1), [b"l".to_vec()]);
+    assert!(d.host.ending(id).is_none());
+    let update = h2_frame(8, 0, 1, &3u32.to_be_bytes());
+    for part in update.chunks(2) {
+        d.ingest(part);
+    }
+    d.pump();
+    assert_eq!(frame_payloads(d.host.wire(), 0, 1).concat(), b"last");
+    assert_eq!(d.host.ending(id).unwrap().how, END_FLUSH);
+}
+
+#[test]
+fn resetting_when_the_h2_connection_window_runs_out_discards_the_tail() {
+    let mut s = Served::begin("h2");
+    let mut opening = H2_OPENING.to_vec();
+    opening.extend(h2_frame(4, 0, 0, &[0, 4, 0, 2, 0, 0]));
+    opening.extend(h2_get(1));
+    s.ingest(&opening);
+    let body = vec![b'x'; 65_536];
+    s.emit(
+        1,
+        piece::HEAD | piece::BODY | piece::END,
+        0,
+        &[status(200, &[]).as_bytes(), &body],
+    );
+    assert_eq!(frame_payloads(s.host.wire(), 0, 1).concat().len(), 65_535);
+    s.emit(1, piece::RESET, 0, &[]);
+    s.ingest(&h2_frame(8, 0, 0, &1u32.to_be_bytes()));
+    s.timer();
+    assert_eq!(frame_payloads(s.host.wire(), 0, 1).concat().len(), 65_535);
+    assert_eq!(s.host.ending(1).unwrap().how, END_FAILED);
+}
+
+#[test]
+fn a_waiting_h2_post_resumes_and_its_later_reset_survives_a_short_answer() {
+    use busbar_plugin_sdk::records::Fixed;
+
+    let mut d = Dialled::begin("h2");
+    d.ingest(&max_streams(0));
+    let head = messages_head(8, 4, None);
+    let id = d
+        .open(
+            piece::HEAD | piece::BODY | piece::END,
+            &[head.as_bytes(), b"post"],
+            &[8],
+        )
+        .unwrap();
+    assert!(frame_payloads(d.host.wire(), 1, 1).is_empty());
+    d.ingest(&max_streams(1));
+    d.pump();
+    assert_eq!(frame_payloads(d.host.wire(), 0, 1).concat(), b"post");
+    assert_eq!(d.host.ending(id).unwrap().how, END_FLUSH);
+    let mut room = [0; 16];
+    let mut out = Fixed::new(&mut room);
+    d.now += 1;
+    d.session
+        .emit(d.now, id, piece::RESET, (7, 0), &[], &mut out)
+        .unwrap();
+    d.host.answer(out.as_bytes()).unwrap();
+    d.pump();
+    assert_eq!(
+        frame_payloads(d.host.wire(), 3, 1),
+        [7u32.to_be_bytes().to_vec()]
+    );
 }

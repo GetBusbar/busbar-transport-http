@@ -15,6 +15,7 @@
 //! makes it), which then serves the conn until it is between messages again. A stream whose message is
 //! whole waits for the engine's END in `finishing`, where its end mark is stated.
 
+use std::collections::VecDeque;
 use std::pin::Pin;
 use std::task::{Context, Waker};
 
@@ -24,15 +25,15 @@ use busbar_plugin_sdk::fail::{
 };
 use busbar_plugin_sdk::memio::records::{WireEnd, END_FAILED, WIRE_CONTROL};
 use busbar_plugin_sdk::memio::{Ended, MemIo, MemLabels, MemStream, Shape};
-use busbar_plugin_sdk::typed::transport::{close, piece, Backlog, Sink};
+use busbar_plugin_sdk::typed::transport::{close, piece, HeadBuf};
 use http::{HeaderMap, StatusCode};
 use hyper::rt::Write as _;
 use zeroize::Zeroize;
 
 use crate::h1::{self, BodyLen, Enc, HeadLines, LineSet, Lines, RefusalLines};
-use crate::hub::{Call, Wire, FIRST_STREAM, HIGH_WATER, RESET_CANCEL};
+use crate::hub::{Call, Event, Wire, FIRST_STREAM, HIGH_WATER, RESET_CANCEL};
 use crate::wire;
-use crate::{invalid, Put};
+use crate::{invalid, Put, WireOutput};
 
 /// hyper's bound on the next head's arrival (`server::HEADER_READ_TIMEOUT`), in nanoseconds.
 const HEAD_TIMEOUT_NS: u64 = 30_000_000_000;
@@ -93,12 +94,9 @@ pub(crate) struct Fast {
     /// The engine asked for a graceful goodbye while a message was in flight: the conn ends once it is whole.
     closing: bool,
     /// Records the engine is owed that no answer had room for, or that an `emit` answer may not carry.
-    events: Backlog,
-    /// The stream whose STREAM_HEAD waits in `events`: the engine knows it once they are written.
-    told_later: Option<u64>,
-    /// The streams whose records wait in `events`, each once: a RESET takes them back only when they are all
-    /// the reset stream's.
-    events_of: Vec<u64>,
+    events: VecDeque<Event>,
+    /// The previous answer deferred wire output for lack of space.
+    wire_pending: bool,
     /// End marks this session states itself, written after the parts.
     ends: Vec<WireEnd>,
     /// Bytes that arrived while a stream was open: read once it is over. Wiped when read.
@@ -123,13 +121,6 @@ pub(crate) struct Fast {
     lines_stale: bool,
     /// The host's wall clock (Unix seconds) at this call: the `date` of a fast-path head that states none.
     pub(crate) wall: u64,
-}
-
-/// Notes that a record of `id` waits in the events.
-fn owe(events_of: &mut Vec<u64>, id: u64) {
-    if !events_of.contains(&id) {
-        events_of.push(id);
-    }
 }
 
 /// `id`'s stream among the one being answered and the finishing ones.
@@ -245,9 +236,8 @@ impl Fast {
             stream: None,
             finishing: Vec::new(),
             closing: false,
-            events: Backlog::new(),
-            told_later: None,
-            events_of: Vec::new(),
+            events: VecDeque::new(),
+            wire_pending: false,
             ends: Vec::new(),
             pending: Vec::new(),
             piped: false,
@@ -272,7 +262,10 @@ impl Fast {
 
     /// No stream is held at all: none is being answered, and every end mark has left.
     fn quiet(&self) -> bool {
-        self.stream.is_none() && self.finishing.is_empty()
+        self.stream.is_none()
+            && self.finishing.is_empty()
+            && self.ends.is_empty()
+            && self.events.is_empty()
     }
 
     /// The streams this session holds (test probe).
@@ -388,12 +381,9 @@ impl Fast {
         wipe_free(&mut self.buf);
         wipe_free(&mut self.held);
         wipe_free(&mut self.pending);
-        self.ends = Vec::new();
+        self.ends.shrink_to_fit();
         self.lines.shrink();
-        if self.events.is_empty() {
-            self.events = Backlog::new();
-            self.events_of.clear();
-        }
+        self.events.shrink_to_fit();
     }
 
     /// The fast path hands the conn to hyper: nothing of its own is left open.
@@ -423,6 +413,7 @@ impl Fast {
         req: &h1::Request,
         tls: bool,
         later: bool,
+        wire_pending: bool,
         out: &mut impl Put,
     ) -> Result<(), Fail> {
         #[cfg(test)]
@@ -447,10 +438,15 @@ impl Fast {
         });
         let body = req.body(bytes);
         let whole = body.is_empty();
+        // A fresh request gets the first use of this answer.
+        self.wire_pending = false;
         // Older events go first: once one record waits, every later one waits behind it.
-        let mut later = later || !self.events.is_empty();
+        let later = later || !self.events.is_empty();
         let (_, groups) = self.lines.split();
+        let control = wire_pending || !self.ends.is_empty();
         if !later
+            && ((!control && whole)
+                || out.fits_head_with_before_control(|n| req.write(bytes, tls, groups, n)))
             && out
                 .head_with(id, whole, |n| req.write(bytes, tls, groups, n))
                 .is_ok()
@@ -459,21 +455,29 @@ impl Fast {
                 s.wire.told = true;
             }
         } else {
-            self.events
-                .head_with(id, whole, |n| req.write(bytes, tls, groups, n))?;
-            self.told_later = Some(id);
-            owe(&mut self.events_of, id);
-            later = true;
+            let mut head = HeadBuf::new();
+            req.write(bytes, tls, groups, &mut head)?;
+            self.events.push_back(Event::Head {
+                stream: id,
+                end: whole,
+                head,
+            });
         }
-        if !body.is_empty() {
-            if later || out.body(id, 0, body).is_err() {
-                self.events.body(id, 0, body)?;
-                owe(&mut self.events_of, id);
-                later = true;
+        if !whole {
+            if !self.events.is_empty()
+                || !out.fits_before_control(24 + body.len())
+                || out.body(id, 0, body).is_err()
+            {
+                self.events.push_back(Event::Body {
+                    stream: id,
+                    bytes: bytes::Bytes::from_owner(zeroize::Zeroizing::new(body.to_vec())),
+                });
             }
-            if later || out.stream_end(id).is_err() {
-                self.events.stream_end(id)?;
-                owe(&mut self.events_of, id);
+            if !self.events.is_empty()
+                || (control && !out.fits_before_control(16))
+                || out.stream_end(id).is_err()
+            {
+                self.events.push_back(Event::End(id));
             }
         }
         Ok(())
@@ -618,17 +622,11 @@ impl Fast {
     /// fails), a message already whole on the wire only ends failed.
     pub(crate) fn abort(&mut self, stream: u64) -> Result<(), Fail> {
         known(self.highest, stream)?;
-        // What was told for it and not yet written is taken back, when every record waiting is its own (the
-        // backlog cannot be split: records of another stream, such as the next stream's, are kept).
-        let mine = self.events_of.iter().all(|id| *id == stream);
+        self.events.retain(|event| event.stream() != stream);
         let Some(s) = pick(&mut self.stream, &mut self.finishing, stream) else {
             return Ok(());
         };
-        if mine {
-            self.events = Backlog::new();
-            self.events_of.clear();
-            self.told_later = None;
-        }
+        s.wire.cancelled = true;
         match s.phase {
             Phase::Unanswered | Phase::Held(_) | Phase::Given { .. } | Phase::Refused(_) => {
                 if !s.wire.ended {
@@ -798,8 +796,11 @@ impl Fast {
                     // it never drained is the far end's cancel.
                     self.labels.end(id, Ended::Failed(0));
                     if len != BodyLen::None {
-                        let _ = self.events.reset(id, RESET_CANCEL, 0);
-                        owe(&mut self.events_of, id);
+                        self.events.push_back(Event::Reset {
+                            stream: id,
+                            code: RESET_CANCEL,
+                            flags: 0,
+                        });
                     }
                     s.phase = Phase::Done;
                     s.queue = false;
@@ -814,8 +815,7 @@ impl Fast {
         if let Some(chunk) = body.filter(|b| !b.is_empty()) {
             if s.full {
                 s.full = false;
-                let _ = self.events.writable(id);
-                owe(&mut self.events_of, id);
+                self.events.push_back(Event::Writable(id));
             }
             if s.ended
                 && s.trailers.is_none()
@@ -922,9 +922,7 @@ impl Fast {
     /// ends failed. A revoke (`revoked`) ends the conn at once. Any other reason is hyper's graceful
     /// shutdown: a conn between messages ends at once, and a message in flight is finished first.
     fn goodbye(&mut self, revoked: bool) {
-        self.events = Backlog::new();
-        self.events_of.clear();
-        self.told_later = None;
+        self.events.clear();
         if self.stream.as_ref().is_some_and(|s| !s.wire.told) {
             self.stream = None;
         }
@@ -956,24 +954,17 @@ impl Fast {
         out: &mut impl Put,
         events: bool,
     ) -> Result<bool, Fail> {
+        // Let finish drain a prefix exactly once, with the pending input still owned here.
         if events && !self.events.is_empty() {
-            if out.append(&self.events).is_err() {
-                return Ok(false);
-            }
-            self.events = Backlog::new();
-            self.events_of.clear();
-            if let Some(id) = self.told_later.take() {
-                if let Some(s) = self.this(id) {
-                    s.wire.told = true;
-                }
-            }
+            return Ok(false);
         }
+        let mut wire = WireOutput::new(out);
         let left = {
             let mut leaving = Leaving {
                 stream: &mut self.stream,
                 finishing: &mut self.finishing,
             };
-            mio.flush(out, &mut leaving)
+            mio.flush(&mut wire, &mut leaving)
         };
         self.settle();
         if left.fault {
@@ -983,31 +974,50 @@ impl Fast {
             ));
         }
         while let Some(end) = self.ends.pop() {
-            if end.put(out).is_err() {
+            if end.put(&mut wire).is_err() {
                 self.ends.push(end);
-                return Ok(false);
+                break;
             }
         }
-        Ok(!left.full && left.held == 0 && self.stream.is_none())
+        // A partial flush here and finish_output below share one answer.
+        if wire.wrote {
+            self.wire_pending = false;
+        }
+        Ok(self.ends.is_empty() && !left.full && left.held == 0 && self.stream.is_none())
     }
 
     /// What hyper's connection takes over from the fast path once [`Fast::drained`]: the records no answer
     /// carried yet, and the output state of every finishing stream (its end mark then leaves from the hub).
-    pub(crate) fn owed(&mut self) -> (Backlog, Vec<(u64, Wire)>) {
-        let told = self.told_later.take();
-        let wires = self
-            .finishing
-            .drain(..)
-            .map(|mut s| {
-                // Its STREAM_HEAD is among the records the hub tells first.
-                if told == Some(s.id) {
+    pub(crate) fn owed(&mut self) -> (VecDeque<Event>, Vec<(u64, Wire)>) {
+        let wires = self.finishing.drain(..).map(|s| (s.id, s.wire)).collect();
+        (std::mem::take(&mut self.events), wires)
+    }
+
+    fn drain_events(&mut self, out: &mut impl Put, control: bool) -> Result<(), Fail> {
+        let mut progressed = false;
+        while let Some(event) = self.events.pop_front() {
+            let more = !self.events.is_empty() || event.has_suffix();
+            if ((control || more) && !event.fits_before_control(out))
+                || event.write_one(out).is_err()
+            {
+                self.events.push_front(event);
+                if !progressed {
+                    return Err(Fail::failed_because(
+                        F_LIMIT,
+                        "the answer cannot fit the first deferred request record",
+                    ));
+                }
+                break;
+            }
+            if let Event::Head { stream, .. } = &event {
+                if let Some(s) = self.this(*stream) {
                     s.wire.told = true;
                 }
-                (s.id, s.wire)
-            })
-            .collect();
-        self.events_of.clear();
-        (std::mem::take(&mut self.events), wires)
+            }
+            event.advance(&mut self.events);
+            progressed = true;
+        }
+        Ok(())
     }
 
     /// When the conn next needs a `timer` call: the next head's deadline while hyper's timer would run.
@@ -1032,7 +1042,16 @@ impl Fast {
         now: u64,
         call: Call,
     ) -> Result<(), Fail> {
-        self.answer(mio, out, now, call, false)
+        if call == Call::Ingest && !self.events.is_empty() {
+            let control = self.over
+                || self.has_pending()
+                || self.next_wake().is_some()
+                || !self.ends.is_empty()
+                || !mio.is_settled();
+            self.drain_events(out, control)?;
+            self.wire_pending = false;
+        }
+        self.finish_output(mio, out, now, call, false)
     }
 
     /// The engine's CLOSE piece, answered as [`Fast::finish`] answers a goodbye. `revoked`: its reason is
@@ -1044,10 +1063,10 @@ impl Fast {
         now: u64,
         revoked: bool,
     ) -> Result<(), Fail> {
-        self.answer(mio, out, now, Call::Goodbye, revoked)
+        self.finish_output(mio, out, now, Call::Goodbye, revoked)
     }
 
-    fn answer(
+    pub(crate) fn finish_output(
         &mut self,
         mio: &mut MemIo,
         out: &mut impl Put,
@@ -1055,21 +1074,13 @@ impl Fast {
         call: Call,
         revoked: bool,
     ) -> Result<(), Fail> {
-        if call == Call::Ingest && !self.events.is_empty() && out.append(&self.events).is_ok() {
-            self.events = Backlog::new();
-            self.events_of.clear();
-            if let Some(id) = self.told_later.take() {
-                if let Some(s) = self.this(id) {
-                    s.wire.told = true;
-                }
-            }
-        }
+        let mut wire = WireOutput::new(out);
         let left = {
             let mut leaving = Leaving {
                 stream: &mut self.stream,
                 finishing: &mut self.finishing,
             };
-            mio.flush(out, &mut leaving)
+            mio.flush(&mut wire, &mut leaving)
         };
         self.settle();
         if left.fault {
@@ -1090,7 +1101,7 @@ impl Fast {
         }
         let mut ends_left = false;
         while let Some(end) = self.ends.pop() {
-            if end.put(out).is_err() {
+            if end.put(&mut wire).is_err() {
                 self.ends.push(end);
                 ends_left = true;
                 break;
@@ -1099,6 +1110,11 @@ impl Fast {
         self.settle();
         let waiting =
             !self.events.is_empty() || (self.stream.is_none() && self.has_pending() && !self.over);
+        wire.check_retry(
+            &mut self.wire_pending,
+            left.full || ends_left,
+            call == Call::Ingest,
+        )?;
         let unfinished = waiting || left.full || ends_left;
         let closed = self.over && !unfinished && left.held == 0;
         match call {
@@ -1139,3 +1155,7 @@ impl Drop for Fast {
         self.held.zeroize();
     }
 }
+
+#[cfg(test)]
+#[path = "tests/fast_queue_tests.rs"]
+mod tests;
