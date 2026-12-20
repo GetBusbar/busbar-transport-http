@@ -12,6 +12,7 @@
 #![forbid(unsafe_code)]
 #![doc(test(attr(forbid(unsafe_code))))]
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::env;
 use std::fs;
@@ -192,11 +193,20 @@ fn unquote(token: &str) -> String {
     decoded
 }
 
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+enum SourceKind {
+    Path,
+    Git,
+    #[default]
+    Registry,
+}
+
 #[derive(Default)]
 struct Dependency {
     package: Option<String>,
     inherited: bool,
     version: Option<String>,
+    source: SourceKind,
     dev: bool,
 }
 
@@ -205,6 +215,8 @@ impl Dependency {
         match key {
             "package" => self.package = Some(unquote(value)),
             "version" => self.version = Some(unquote(value)),
+            "path" => self.source = SourceKind::Path,
+            "git" => self.source = SourceKind::Git,
             "workspace" => self.inherited = value.trim() == "true",
             _ => {}
         }
@@ -358,6 +370,7 @@ fn resolved_declarations(
                 if let Some(shared) = workspace.get(&name) {
                     dep.package.clone_from(&shared.package);
                     dep.version.clone_from(&shared.version);
+                    dep.source = shared.source;
                 }
             }
             dep.package.get_or_insert(name);
@@ -391,6 +404,14 @@ struct PackageKey {
 }
 
 impl PackageKey {
+    fn source_kind(&self) -> SourceKind {
+        match self.source.as_deref() {
+            None => SourceKind::Path,
+            Some(id) if id.starts_with("git+") => SourceKind::Git,
+            Some(_) => SourceKind::Registry,
+        }
+    }
+
     fn local(name: String, version: String) -> Self {
         Self {
             name,
@@ -431,7 +452,11 @@ fn resolve_locked<'a>(item: &str, index: &BTreeMap<&str, Vec<&'a PackageKey>>) -
 fn parse_lockfile_adj(lock_text: &str) -> DependencyGraph {
     let mut records = Vec::new();
     let lines: Vec<_> = lock_text.lines().map(str::trim).collect();
-    for package in lines.split(|line| *line == "[[package]]").skip(1) {
+    // Every table starts a new record, including trailing unused patches.
+    for table in lines.chunk_by(|_, next| !next.starts_with('[')) {
+        let ["[[package]]", package @ ..] = table else {
+            continue;
+        };
         let field = |key: &str| {
             package
                 .iter()
@@ -514,24 +539,47 @@ fn member_key(manifest: &str, workspace_version: Option<&str>) -> PackageKey {
     )
 }
 
-/// Only rule out a production declaration when its numeric requirements
-/// exclude this locked version. Keep edges with uncertain prerelease ordering.
+fn version_parts(version: &str) -> (&str, &str) {
+    let version = version.split_once('+').map_or(version, |(v, _)| v);
+    version.split_once('-').unwrap_or((version, ""))
+}
+
+fn compare_prereleases(left: &str, right: &str) -> Ordering {
+    // A release follows every prerelease of the same version.
+    if left.is_empty() || right.is_empty() {
+        return left.is_empty().cmp(&right.is_empty());
+    }
+    // Numeric identifiers come first. They have no leading zeros, so
+    // comparing digit counts before bytes works even beyond u64.
+    fn identifier(s: &str) -> (bool, usize, &str) {
+        if s.bytes().all(|b| b.is_ascii_digit()) {
+            (false, s.len(), s)
+        } else {
+            (true, 0, s)
+        }
+    }
+    left.split('.')
+        .map(identifier)
+        .cmp(right.split('.').map(identifier))
+}
+
+/// All comparators must match. A prerelease also needs an explicit
+/// prerelease comparator on the same major, minor and patch.
 fn permits_version(requirement: Option<&str>, version: &str) -> bool {
     let Some(requirement) = requirement else {
         return true;
     };
     let numbers = |s: &str| {
-        s.split(['-', '+'])
-            .next()
-            .unwrap()
-            .split('.')
+        s.split('.')
             .map(str::parse::<u64>)
             .collect::<Result<Vec<_>, _>>()
     };
-    let Ok(locked) = numbers(version) else {
+    let (core, pre) = version_parts(version);
+    let Ok(locked) = numbers(core) else {
         return true;
     };
-    requirement.split(',').all(|constraint| {
+    let mut eligible = pre.is_empty();
+    let matches = requirement.split(',').all(|constraint| {
         let constraint = constraint.trim();
         let value = constraint.trim_start_matches(['=', '>', '<', '^', '~']);
         let op = &constraint[..constraint.len() - value.len()];
@@ -540,37 +588,46 @@ fn permits_version(requirement: Option<&str>, version: &str) -> bool {
             .into_iter()
             .find_map(|suffix| value.strip_suffix(suffix))
             .unwrap_or(value);
-        let Ok(required) = numbers(prefix) else {
+        let (core, required_pre) = version_parts(prefix);
+        let Ok(required) = numbers(core) else {
             return true;
         };
         let Some(actual) = locked.get(..required.len()) else {
             return true;
         };
         let required = required.as_slice();
-        if actual == required && (version.contains('-') || prefix.contains('-')) {
-            return true;
-        }
+        let numeric = actual.cmp(required);
+        let order = if required.len() == 3 && numeric.is_eq() {
+            eligible |= !required_pre.is_empty();
+            compare_prereleases(pre, required_pre)
+        } else {
+            numeric
+        };
+        let exact = numeric.is_eq() && pre == required_pre;
         match op {
-            "=" => actual == required,
-            ">" => actual > required,
-            ">=" => actual >= required,
-            "<" => actual < required,
-            "<=" => actual <= required,
-            "" if prefix != value => actual == required,
+            "=" => exact,
+            ">" => order.is_gt(),
+            ">=" => order.is_gt() || exact,
+            "<" => order.is_lt(),
+            "<=" => order.is_lt() || exact,
+            "" if prefix != value => exact,
             "~" => {
                 let fixed = required.len().min(2);
-                actual >= required && actual[..fixed] == required[..fixed]
+                order.is_ge()
+                    && actual[..fixed] == required[..fixed]
+                    && (required.len() == 3 || pre.is_empty())
             }
             "" | "^" => {
                 let fixed = required
                     .iter()
                     .position(|&n| n != 0)
                     .map_or(required.len(), |i| i + 1);
-                actual >= required && actual[..fixed] == required[..fixed]
+                order.is_ge() && actual[..fixed] == required[..fixed]
             }
             _ => true,
         }
-    })
+    });
+    matches && eligible
 }
 
 /// Cargo.lock merges dependency kinds for workspace packages. Subtract only edges
@@ -604,10 +661,19 @@ fn workspace_graph(root: &Path, lock: &str, include_dev: bool) -> DependencyGrap
             continue;
         };
         let declarations = resolved_declarations(&text, &shared);
-        edges.retain(|edge| {
+        // A registry declaration may resolve to a path or git patch. Only
+        // require its source kind to break ties between locked identities.
+        let mut source_counts = BTreeMap::new();
+        for edge in edges.iter() {
+            let identity = (&edge.name, &edge.version);
+            *source_counts.entry(identity).or_insert(0) += 1;
+        }
+        let keep = |edge: &&PackageKey| {
+            let ambiguous = source_counts[&(&edge.name, &edge.version)] > 1;
             let mut dev = false;
             for dep in &declarations {
                 if dep.package.as_deref() == Some(edge.name.as_str())
+                    && (!ambiguous || dep.source == edge.source_kind())
                     && permits_version(dep.version.as_deref(), &edge.version)
                 {
                     if !dep.dev {
@@ -617,7 +683,8 @@ fn workspace_graph(root: &Path, lock: &str, include_dev: bool) -> DependencyGrap
                 }
             }
             !dev
-        });
+        };
+        *edges = edges.iter().filter(keep).cloned().collect();
     }
     graph
 }
