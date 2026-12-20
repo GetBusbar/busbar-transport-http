@@ -139,6 +139,8 @@ fn shared_package_requirements_preserve_compatible_production_versions() {
         (">=1.2.3-alpha, <2", "1.2.3-beta", "1.2.4-beta"),
         (">=2.0.0-rc.2, <2.0.0", "2.0.0-rc.10", "2.0.0-rc.1"),
         ("=2.0.0-rc.1", "2.0.0-rc.1+build", "2.0.0"),
+        ("=1.2.3-rc.x", "1.2.3-rc.x", "1.2.3-rc"),
+        ("=1.2.3-rc.X", "1.2.3-rc.X+build", "1.2.3-rc.x"),
         ("~1.2", "1.2.4", "1.3.0"),
         ("1.*", "1.3.0", "2.0.0"),
         (">=1.5, <2", "1.6.0", "2.0.0"),
@@ -148,6 +150,17 @@ fn shared_package_requirements_preserve_compatible_production_versions() {
     }
     assert!(permits_version(None, "2.0.0"));
     assert!(permits_version(None, "2.0.0-rc.1"));
+}
+
+#[test]
+fn wildcard_components_preserve_the_entire_numeric_prefix() {
+    for req in ["1.*.*", "1.x.X", "1.X.*"] {
+        assert!(permits_version(Some(req), "1.9.9"), "{req}");
+        assert!(!permits_version(Some(req), "2.0.0"), "{req}");
+        assert!(!permits_version(Some(req), "1.2.3-rc.x"), "{req}");
+    }
+    assert!(permits_version(Some("1.2.X"), "1.2.9"));
+    assert!(!permits_version(Some("1.2.X"), "1.3.0"));
 }
 
 #[test]
@@ -186,6 +199,119 @@ fn prerelease_dev_alias_stays_out_of_a_stable_production_range() {
         name = "ring"
         version = "0.17.0"
     "#;
+    check_app(&root.0, lock, false);
+    assert_banned(&root.0, lock, true, "app -> helper -> ring");
+}
+
+#[test]
+fn git_patch_keeps_the_production_edge_alongside_a_git_dev_alias() {
+    let root = scratch_workspace();
+    fs::write(
+        root.0.join("Cargo.toml"),
+        r#"
+            [workspace]
+            members = ["app"]
+            [patch.crates-io]
+            helper = { git = "https://example.org/production" }
+        "#,
+    )
+    .unwrap();
+    fs::create_dir(root.0.join("app")).unwrap();
+    fs::write(
+        root.0.join("app/Cargo.toml"),
+        r#"
+            [package]
+            name = "app"
+            version = "1.0.0"
+            [dependencies]
+            helper = "1"
+            [dev-dependencies]
+            other = { package = "helper", git = "https://example.org/dev" }
+        "#,
+    )
+    .unwrap();
+    let lock = r#"
+        [[package]]
+        name = "app"
+        version = "1.0.0"
+        dependencies = [
+            "helper 1.0.0 (git+https://example.org/production)",
+            "helper 1.0.0 (git+https://example.org/dev)",
+        ]
+        [[package]]
+        name = "helper"
+        version = "1.0.0"
+        source = "git+https://example.org/production#abc"
+        dependencies = ["ring"]
+        [[package]]
+        name = "helper"
+        version = "1.0.0"
+        source = "git+https://example.org/dev#def"
+        [[package]]
+        name = "ring"
+        version = "0.17.0"
+    "#;
+    assert_banned(&root.0, lock, false, "app -> helper -> ring");
+
+    // A dev alias from another registry doesn't disprove the crates.io patch.
+    let manifest = root.0.join("app/Cargo.toml");
+    let mut text = fs::read_to_string(&manifest).unwrap();
+    text.push_str("published = { package = 'helper', version = '1', registry = 'other' }\n");
+    fs::write(manifest, text).unwrap();
+    let mut mixed = lock.replace(
+        "dependencies = [\n",
+        "dependencies = [\n            \"helper 1.0.0 (registry+https://example.org/index)\",\n",
+    );
+    mixed.push_str(
+        r#"
+        [[package]]
+        name = "helper"
+        version = "1.0.0"
+        source = "registry+https://example.org/index"
+        "#,
+    );
+    assert_banned(&root.0, &mixed, false, "app -> helper -> ring");
+}
+
+#[test]
+fn versionless_path_dependency_excludes_a_different_version_registry_dev_alias() {
+    let root = scratch_workspace();
+    fs::write(root.0.join("Cargo.toml"), "[workspace]\nmembers = ['app']").unwrap();
+    fs::create_dir(root.0.join("app")).unwrap();
+    fs::write(
+        root.0.join("app/Cargo.toml"),
+        r#"
+            [package]
+            name = "app"
+            version = "1.0.0"
+            [dependencies]
+            helper = { path = "../../helper" }
+            [dev-dependencies]
+            published = { package = "helper", version = "2" }
+        "#,
+    )
+    .unwrap();
+    let lock = r#"
+        [[package]]
+        name = "app"
+        version = "1.0.0"
+        dependencies = ["helper 1.0.0", "helper 2.0.0"]
+        [[package]]
+        name = "helper"
+        version = "1.0.0"
+        [[package]]
+        name = "helper"
+        version = "2.0.0"
+        source = "registry+https://example.org/index"
+        dependencies = ["ring"]
+        [[package]]
+        name = "ring"
+        version = "0.17.0"
+    "#;
+    let graph = workspace_graph(&root.0, lock, false);
+    let app = PackageKey::local("app".into(), "1.0.0".into());
+    let local = PackageKey::local("helper".into(), "1.0.0".into());
+    assert_eq!(graph[&app], BTreeSet::from([local]));
     check_app(&root.0, lock, false);
     assert_banned(&root.0, lock, true, "app -> helper -> ring");
 }
