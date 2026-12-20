@@ -42,7 +42,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::fast::{grow_wiped, known, put, wipe_free, HOLD_MAX};
 use crate::h1::{at, span, NameGroups};
-use crate::hub::{Call, Wire, HIGH_WATER, RESET_PROTOCOL, RESET_TIMEOUT};
+use crate::hub::{Call, Event, Wire, HIGH_WATER, RESET_PROTOCOL, RESET_TIMEOUT};
 use crate::settings::Settings;
 use crate::{h1, invalid, target, wire};
 use crate::{Put, WireOutput};
@@ -324,20 +324,32 @@ impl Told<'_> {
 /// One atomic SDK backlog per deferred record so a smaller answer can take a prefix.
 #[derive(Default)]
 struct Events {
-    owed: VecDeque<Backlog>,
+    owed: VecDeque<Event>,
+    wrote: bool,
     full: bool,
 }
 
 impl Events {
     fn tell(&mut self, out: &mut impl Put, t: &Told<'_>, groups: &mut NameGroups) {
         if self.owed.is_empty() && t.fits_before_control(out) && put_told(out, t, groups).is_ok() {
+            self.wrote = true;
             return;
         }
         let mut record = Backlog::new();
         if put_told(&mut record, t, groups).is_err() {
             self.full = true;
         } else {
-            self.owed.push_back(record);
+            let stream = match *t {
+                Told::Head { stream, .. }
+                | Told::Body { stream, .. }
+                | Told::Trailers { stream, .. }
+                | Told::End(stream)
+                | Told::Reset { stream, .. } => stream,
+            };
+            self.owed.push_back(Event::Raw {
+                stream,
+                records: record,
+            });
         }
     }
 
@@ -347,8 +359,7 @@ impl Events {
         let mut progressed = false;
         while let Some(record) = self.owed.front() {
             let needs_tail = self.owed.len() > 1 || control;
-            if (needs_tail && !out.fits_before_control(record.len())) || out.append(record).is_err()
-            {
+            if (needs_tail && !record.fits_before_control(out)) || record.write_one(out).is_err() {
                 if !progressed {
                     return Err(Fail::failed_because(
                         F_LIMIT,
@@ -725,6 +736,8 @@ pub(crate) struct Dial {
     pub(crate) v10: bool,
     /// Records owed to the engine that no answer had room for.
     events: Events,
+    /// The previous answer deferred wire output for lack of space.
+    wire_pending: bool,
     /// End marks this session states itself.
     ends: Vec<WireEnd>,
     /// The encoded request head, the body pieces being told: kept while the conn is active, wiped.
@@ -754,6 +767,7 @@ impl Dial {
             no_new_told: false,
             v10: false,
             events: Events::default(),
+            wire_pending: false,
             ends: Vec::new(),
             buf: Vec::new(),
             acc: Vec::new(),
@@ -768,7 +782,7 @@ impl Dial {
     /// What the fast path still owes, for the hub when hyper's connection takes the conn: the records no
     /// answer had room for, its own end marks, and the output state of each request whose bytes are still
     /// in the pipe (their labels are named for those streams).
-    pub(crate) fn hand_over(&mut self) -> (VecDeque<Backlog>, Vec<WireEnd>, Vec<(u64, Wire)>) {
+    pub(crate) fn hand_over(&mut self) -> (VecDeque<Event>, Vec<WireEnd>, Vec<(u64, Wire)>) {
         (
             std::mem::take(&mut self.events.owed),
             std::mem::take(&mut self.ends),
@@ -887,6 +901,7 @@ impl Dial {
             }
             piece::RESET | piece::REFUSE => {
                 known(self.highest, stream)?;
+                self.events.owed.retain(|event| event.stream() != stream);
                 if let Some((_, wire)) = self.reqs.iter_mut().find(|(id, _)| *id == stream) {
                     wire.cancelled = true;
                 }
@@ -1489,12 +1504,17 @@ impl Dial {
         // While a record was waiting, `tell` queued every new record behind it. We now know whether
         // the last record also needs room for a deadline, a close or a retry of pending wire output.
         if deferred {
-            let control =
-                self.over || self.ex.is_some() || !self.reqs.is_empty() || !self.ends.is_empty();
+            // MemIo may own an unwritten WIRE_END even after Leaving retired its request.
+            let control = self.over
+                || self.ex.is_some()
+                || !self.reqs.is_empty()
+                || !self.ends.is_empty()
+                || !mio.is_settled();
             self.events.drain(out, control)?;
         }
+        let progressed = std::mem::take(&mut self.events.wrote) || deferred;
         let waiting = !self.events.owed.is_empty();
-        let mut wire = WireOutput { out, reserve: true };
+        let mut wire = WireOutput::new(out);
         let left = {
             let mut leaving = Leaving {
                 reqs: &mut self.reqs,
@@ -1534,6 +1554,11 @@ impl Dial {
                 break;
             }
         }
+        wire.check_retry(
+            &mut self.wire_pending,
+            left.full || ends_left,
+            call == Call::Ingest && !progressed && !waiting,
+        )?;
         let unfinished = waiting || left.full || ends_left;
         wire.reserve = unfinished || self.ex.is_some();
         if call == Call::Ingest

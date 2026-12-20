@@ -62,58 +62,6 @@ use crate::{invalid, target, wire};
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(30);
 const KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The far end's HTTP/2 frames, as far as a GOAWAY: whether one has come in whole.
-///
-/// hyper learns of a GOAWAY only when its client task is next polled, and nothing polls it until the next
-/// request is handed to it: its `SendRequest::is_closed` stays false through the ingest that carried the
-/// GOAWAY, and the request after it opens a stream that hyper then drops unsent. The contract says
-/// NO_NEW_STREAMS with that ingest and STREAM_BUSY for the next head, so the session reads the frame heads
-/// of what it feeds h2 (nine bytes each; the payloads are skipped) and knows of a GOAWAY as h2 does: once
-/// its last byte is in.
-#[derive(Default)]
-struct GoAwayWatch {
-    /// The frame head being read, and how much of it is in.
-    head: [u8; 9],
-    have: usize,
-    /// Payload bytes of the current frame still to skip.
-    skip: usize,
-    /// The current frame is a GOAWAY.
-    goaway: bool,
-    /// A whole GOAWAY came in.
-    seen: bool,
-}
-
-/// HTTP/2's GOAWAY frame type.
-const GOAWAY: u8 = 0x7;
-
-impl GoAwayWatch {
-    /// The far end's next bytes; `true` once a whole GOAWAY is among the bytes fed so far.
-    fn feed(&mut self, mut bytes: &[u8]) -> bool {
-        while !self.seen && !bytes.is_empty() {
-            if self.have < self.head.len() {
-                let n = (self.head.len() - self.have).min(bytes.len());
-                self.head[self.have..self.have + n].copy_from_slice(&bytes[..n]);
-                self.have += n;
-                bytes = &bytes[n..];
-                if self.have < self.head.len() {
-                    break;
-                }
-                self.skip =
-                    u32::from_be_bytes([0, self.head[0], self.head[1], self.head[2]]) as usize;
-                self.goaway = self.head[3] == GOAWAY;
-            }
-            let n = self.skip.min(bytes.len());
-            self.skip -= n;
-            bytes = &bytes[n..];
-            if self.skip == 0 {
-                self.seen = self.goaway;
-                self.have = 0;
-            }
-        }
-        self.seen
-    }
-}
-
 /// One dialled connection.
 pub struct ClientSession {
     mio: MemIo,
@@ -126,8 +74,8 @@ pub struct ClientSession {
     hyper: bool,
     /// The HTTP/1.1 keep-alive fast path (SR6): it serves the conn while no hyper connection is up.
     dial: Dial,
-    /// HTTP/2: the far end's frames, read as far as a GOAWAY.
-    goaway: GoAwayWatch,
+    /// HTTP/2 send credit and GOAWAY, observed as frames arrive.
+    frames: crate::hub::Frames,
 }
 
 /// Spawns hyper's HTTP/1.1 client connection for the conn: its handshake hands the sender to the hub.
@@ -433,7 +381,7 @@ impl ClientSession {
             settings,
             hyper: h2 || hyper_only,
             dial,
-            goaway: GoAwayWatch::default(),
+            frames: crate::hub::Frames::default(),
         })
     }
 
@@ -476,12 +424,10 @@ impl ClientSession {
         if !self.hyper {
             return self.dial.ingest(now, bytes, &mut self.mio, out);
         }
-        // A GOAWAY is the far end taking no new stream: said with this ingest's answer, and every head
-        // after it is STREAM_BUSY, without waiting for hyper to find out on the next request.
-        if self.h2 && !self.goaway.seen && self.goaway.feed(bytes) {
-            self.hub.lock().no_new = true;
-        }
         self.mio.feed(bytes);
+        if self.h2 {
+            self.frames.feed(bytes, &mut self.hub.lock(), true);
+        }
         finish(&mut self.mio, &self.hub, out, now, Call::Ingest)
     }
 
@@ -704,7 +650,10 @@ impl ClientSession {
                 .headers
                 .get_all(http::header::CONNECTION)
                 .iter()
-                .any(|v| crate::h1::has_token(v.as_bytes(), "keep-alive"))
+                .any(|v| {
+                    crate::h1::has_token(v.as_bytes(), "keep-alive")
+                        || crate::h1::has_token(v.as_bytes(), "close")
+                })
         {
             head.headers
                 .try_append(

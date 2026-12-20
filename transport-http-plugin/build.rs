@@ -190,6 +190,8 @@ fn parse_manifest_deps(manifest: &str, include_dev: bool) -> BTreeSet<String> {
     let mut deps = BTreeSet::new();
     let mut section = DepSection::Other;
     let mut pending_subtable: Option<String> = None;
+    // Properties of a dotted dependency may be interleaved and package may come last.
+    let mut dotted = BTreeMap::new();
 
     for raw_line in manifest.lines() {
         let line = raw_line.split('#').next().unwrap_or("").trim();
@@ -197,6 +199,7 @@ fn parse_manifest_deps(manifest: &str, include_dev: bool) -> BTreeSet<String> {
             continue;
         }
         if line.starts_with('[') {
+            deps.extend(std::mem::take(&mut dotted).into_values());
             if let Some(sub) = pending_subtable.take() {
                 deps.insert(sub);
             }
@@ -214,6 +217,14 @@ fn parse_manifest_deps(manifest: &str, include_dev: bool) -> BTreeSet<String> {
             }
             DepSection::Table => {
                 if let Some((key, val)) = line.split_once('=') {
+                    if let Some((name, property)) = key.split_once('.') {
+                        let name = name.trim().trim_matches(['"', '\'']);
+                        let package = dotted.entry(name).or_insert_with(|| name.to_owned());
+                        if property.trim().trim_matches(['"', '\'']) == "package" {
+                            val.trim().trim_matches(['"', '\'']).clone_into(package);
+                        }
+                        continue;
+                    }
                     let key_name = key.trim().trim_matches('"').trim_matches('\'');
                     if key_name.is_empty() {
                         continue;
@@ -225,6 +236,7 @@ fn parse_manifest_deps(manifest: &str, include_dev: bool) -> BTreeSet<String> {
             }
         }
     }
+    deps.extend(dotted.into_values());
     if let Some(sub) = pending_subtable {
         deps.insert(sub);
     }

@@ -131,6 +131,30 @@ impl<T: Sink + RecordPut<Full = Full>> Put for T {}
 struct WireOutput<'a, W> {
     out: &'a mut W,
     reserve: bool,
+    wrote: bool,
+}
+
+impl<'a, W> WireOutput<'a, W> {
+    fn new(out: &'a mut W) -> Self {
+        Self {
+            out,
+            reserve: true,
+            wrote: false,
+        }
+    }
+
+    /// A fresh wire record can wait for a new answer. If a retry has the entire
+    /// answer available and still cannot write anything, another wake cannot help.
+    fn check_retry(&self, pending: &mut bool, blocked: bool, fresh_room: bool) -> Result<(), Fail> {
+        let retry = std::mem::replace(pending, blocked);
+        if retry && blocked && fresh_room && !self.wrote {
+            return Err(Fail::failed_because(
+                busbar_plugin_sdk::fail::failed::F_LIMIT,
+                "the answer cannot fit the first deferred wire record and control",
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl<W: Put> RecordPut for WireOutput<'_, W> {
@@ -146,7 +170,9 @@ impl<W: Put> RecordPut for WireOutput<'_, W> {
                 return Err(Full);
             }
         }
-        self.out.put_parts(tag, parts)
+        self.out.put_parts(tag, parts)?;
+        self.wrote = true;
+        Ok(())
     }
 }
 

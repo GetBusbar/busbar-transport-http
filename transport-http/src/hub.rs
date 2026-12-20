@@ -16,6 +16,9 @@
 //! STREAM_FULL, so an event told during an `emit` waits for the next `ingest` or `timer`, and `finish` asks
 //! for that call with a WAKE_AT for "now".
 
+mod flow;
+pub(crate) use flow::Frames;
+
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::pin::{pin, Pin};
@@ -116,7 +119,7 @@ pub(crate) enum Event {
     Writable(u64),
     /// Records the dial's fast path owed the engine when hyper's connection took the conn (SR6): written
     /// as they are, first.
-    Raw(Backlog),
+    Raw { stream: u64, records: Backlog },
 }
 
 impl Event {
@@ -127,9 +130,25 @@ impl Event {
             | Event::Body { stream, .. }
             | Event::Joined { stream, .. }
             | Event::Trailers { stream, .. }
-            | Event::Reset { stream, .. } => *stream,
-            Event::End(stream) | Event::Writable(stream) => *stream,
-            Event::Raw(_) => 0,
+            | Event::Reset { stream, .. }
+            | Event::Raw { stream, .. }
+            | Event::End(stream)
+            | Event::Writable(stream) => *stream,
+        }
+    }
+
+    /// Whether one successful write will still leave body bytes queued.
+    pub(crate) fn has_suffix(&self) -> bool {
+        matches!(self, Event::Body { bytes, .. } if bytes.len() > PIECE)
+    }
+
+    /// Requeue only the suffix after a successful write.
+    pub(crate) fn advance(self, events: &mut VecDeque<Event>) {
+        if let Event::Body { stream, mut bytes } = self {
+            if bytes.len() > PIECE {
+                bytes.advance(PIECE);
+                events.push_front(Event::Body { stream, bytes });
+            }
         }
     }
 
@@ -151,7 +170,7 @@ impl Event {
             }
             Event::End(_) | Event::Writable(_) => HeadBuf::room(8),
             Event::Reset { .. } => HeadBuf::room(16),
-            Event::Raw(records) => Some(records.len()),
+            Event::Raw { records, .. } => Some(records.len()),
         };
         need.is_some_and(|bytes| out.fits_before_control(bytes))
     }
@@ -178,7 +197,7 @@ impl Event {
                 flags,
             } => w.reset(*stream, *code, *flags),
             Event::Writable(stream) => w.writable(*stream),
-            Event::Raw(records) => w.append(records),
+            Event::Raw { records, .. } => w.append(records),
         }
     }
 }
@@ -432,6 +451,8 @@ struct Stream {
     live: u32,
     /// HTTP/2 dial only: the reverse of State::wires, assigned when hyper sends the request.
     wire_id: Option<u32>,
+    /// Remaining HTTP/2 stream credit, including any SETTINGS reduction.
+    send_window: i64,
     /// Its output on the wire.
     wire: Wire,
     /// A multiplexing session: inbound body bytes the engine's reader took and the far end's window has not
@@ -516,6 +537,7 @@ impl Streams {
 pub(crate) struct State {
     events: VecDeque<Event>,
     streams: Streams,
+    send: flow::SendWindows,
     /// DATA taken during the current synchronous hyper poll, until the next body poll or
     /// the executor takes ownership of the blocked send. MemIo polls one task at a time.
     sending: Option<u64>,
@@ -533,6 +555,8 @@ pub(crate) struct State {
     /// stream of each one that was, until its output ends.
     submitted: VecDeque<u64>,
     wires: BTreeMap<u32, u64>,
+    /// The previous answer deferred wire output for lack of space.
+    wire_pending: bool,
     /// End marks this session states itself (a stream whose message never reached the serializer, or whose
     /// serializer finished before the engine's END piece): written in the next answer.
     ends: Vec<WireEnd>,
@@ -587,16 +611,11 @@ impl State {
         highest: u64,
         no_new: bool,
         no_new_told: bool,
-        events: VecDeque<Backlog>,
+        events: VecDeque<Event>,
         ends: Vec<WireEnd>,
         wires: Vec<(u64, Wire)>,
     ) {
-        self.adopt(
-            highest,
-            events.into_iter().map(Event::Raw).collect(),
-            ends,
-            wires,
-        );
+        self.adopt(highest, events, ends, wires);
         self.no_new |= no_new;
         self.no_new_told |= no_new_told;
     }
@@ -687,6 +706,7 @@ impl State {
                 quiet: false,
                 live,
                 wire_id: None,
+                send_window: self.send.open(id),
                 wire: Wire::default(),
                 credit: 0,
                 reader: None,
@@ -1158,6 +1178,7 @@ impl Hub {
             state: Mutex::new(State {
                 events: VecDeque::new(),
                 streams: Streams::default(),
+                send: flow::SendWindows::default(),
                 sending: None,
                 next: FIRST_STREAM,
                 highest: 0,
@@ -1166,6 +1187,7 @@ impl Hub {
                 order: VecDeque::new(),
                 submitted: VecDeque::new(),
                 wires: BTreeMap::new(),
+                wire_pending: false,
                 ends: Vec::new(),
                 over: false,
                 recording: true,
@@ -1516,6 +1538,8 @@ impl Drop for OutData {
             return;
         };
         let mut st = hub.lock();
+        // Discarded bytes did not consume connection credit. A different stream can use it.
+        st.add_connection_credit(self.bytes.len() as i64);
         // A live dial exchange reports the peer's own reset code and retry flags.
         let report = st.h2_server || st.streams.get(&id).is_some_and(|s| s.exchanged);
         hub.sender_failed(&mut st, id, report);
@@ -1653,6 +1677,7 @@ impl Body for OutBody {
         let State {
             streams,
             events,
+            send,
             sending,
             h2,
             ..
@@ -1680,7 +1705,22 @@ impl Body for OutBody {
             register_waker(&mut q.waker, cx.waker());
             return Poll::Pending;
         }
-        if let Some(chunk) = q.pop() {
+        if let Some(mut chunk) = q.pop() {
+            if *h2 {
+                let available = send.connection.min(s.send_window).max(0) as usize;
+                if available == 0 {
+                    // Keep the body pollable. RESET wakes it and returns the requested
+                    // h2 error even if the peer never grants another byte.
+                    q.first = Some(chunk);
+                    register_waker(&mut q.waker, cx.waker());
+                    return Poll::Pending;
+                }
+                if chunk.len() > available {
+                    q.first = Some(chunk.split_off(available));
+                }
+                send.connection -= chunk.len() as i64;
+                s.send_window -= chunk.len() as i64;
+            }
             q.queued -= chunk.len();
             q.taken += chunk.len() as u64;
             if q.full && q.queued <= LOW_WATER {
@@ -1779,19 +1819,18 @@ pub(crate) fn finish(
         session.put(out)?;
     }
     let mut st = hub.lock();
+    let mut progressed = false;
     if call == Call::Ingest {
         let control = st.over
             || ran == Ran::Closed
             || !st.ends.is_empty()
             || mio.next_wake().is_some()
             || !mio.is_settled();
-        let mut progressed = false;
-        while let Some(mut event) = st.events.pop_front() {
+        while let Some(event) = st.events.pop_front() {
             if matches!(&event, Event::Body { bytes, .. } if bytes.is_empty()) {
                 continue;
             }
-            let more = !st.events.is_empty()
-                || matches!(&event, Event::Body { bytes, .. } if bytes.len() > PIECE);
+            let more = !st.events.is_empty() || event.has_suffix();
             if ((control || more) && !event.fits_before_control(out))
                 || event.write_one(out).is_err()
             {
@@ -1805,20 +1844,16 @@ pub(crate) fn finish(
                 break;
             }
             progressed = true;
-            match &mut event {
-                Event::Head { stream, .. } | Event::Request { stream, .. } => st.told(*stream),
-                Event::Body { bytes, .. } if bytes.len() > PIECE => {
-                    bytes.advance(PIECE);
-                    st.events.push_front(event);
-                }
-                _ => {}
+            if let Event::Head { stream, .. } | Event::Request { stream, .. } = &event {
+                st.told(*stream);
             }
+            event.advance(&mut st.events);
         }
     }
     // The bytes first, then the end marks: an end mark this session states itself names a stream none of
     // whose bytes are still inside the plugin, so it may follow any part.
     let waiting = !st.events.is_empty();
-    let mut wire = WireOutput { out, reserve: true };
+    let mut wire = WireOutput::new(out);
     let left = {
         let mut leaving = Leaving {
             st: &mut st,
@@ -1870,6 +1905,11 @@ pub(crate) fn finish(
             break;
         }
     }
+    wire.check_retry(
+        &mut st.wire_pending,
+        left.full || ends_left,
+        call == Call::Ingest && !progressed && !waiting,
+    )?;
     // A dial whose far end takes no new stream says so once, where events may be told.
     let unfinished = waiting || left.full || ends_left;
     if call == Call::Ingest

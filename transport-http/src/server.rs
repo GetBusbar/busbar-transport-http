@@ -54,7 +54,7 @@ use crate::{h1, invalid, wire, Put};
 /// v1.5.5's HTTP/1 header-read bound (`hardened_conn_builder`).
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// The streams an HTTP/2 conn may have open at once: hyper's own server default, stated here once.
-const CONCURRENT_STREAMS: u32 = 200;
+pub(crate) const CONCURRENT_STREAMS: u32 = 200;
 /// The most unread bytes kept for an upgrade, excluding the request head.
 const RAW_MAX: usize = 64 * 1024;
 /// What an HTTP/2 connection opens with (RFC 9113 §3.4).
@@ -73,6 +73,9 @@ pub struct ServerSession {
     multiplex: bool,
     /// TLS selected HTTP/1.1, including before the first request arrives.
     http1_only: bool,
+    /// Remaining HTTP/2 preface, or None once the first bytes select HTTP/1.
+    preface: Option<&'static [u8]>,
+    frames: crate::hub::Frames,
     /// Only bytes after the first head are kept, while it might ask to upgrade.
     raw: Option<UpgradeCapture>,
     /// Capture overflow remains a limit failure until capture is no longer relevant.
@@ -741,6 +744,8 @@ impl ServerSession {
             tls,
             multiplex,
             http1_only,
+            preface: (!http1_only).then_some(H2_PREFACE),
+            frames: crate::hub::Frames::default(),
             raw: if multiplex {
                 None
             } else {
@@ -1059,6 +1064,17 @@ impl ServerSession {
         }
         if !fed {
             self.mio.feed(bytes);
+            if let Some(preface) = self.preface {
+                let n = preface.len().min(bytes.len());
+                if self.fast.highest != 0 || preface[..n] != bytes[..n] {
+                    self.preface = None;
+                } else {
+                    self.preface = Some(&preface[n..]);
+                    if n < bytes.len() {
+                        self.frames.feed(&bytes[n..], &mut self.hub.lock(), false);
+                    }
+                }
+            }
             if eof && !bytes.is_empty() {
                 self.mio.feed(&[]);
             }
