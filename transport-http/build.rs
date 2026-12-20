@@ -96,7 +96,8 @@ fn main() {
             .unwrap_or_else(|e| panic!("read {}: {e}", lock_path.display()));
         let root = lock_path.parent().expect("workspace lockfile directory");
         let graph = workspace_graph(root, &lock_text, include_dev);
-        check_lockfile_graph(&pkg_name, &direct_deps, &graph);
+        let version = env::var("CARGO_PKG_VERSION").expect("CARGO_PKG_VERSION");
+        check_lockfile_graph(&PackageKey::local(pkg_name, version), &graph);
     }
 
     let src_dir = manifest_dir.join("src");
@@ -195,12 +196,15 @@ fn unquote(token: &str) -> String {
 struct Dependency {
     package: Option<String>,
     inherited: bool,
+    version: Option<String>,
+    dev: bool,
 }
 
 impl Dependency {
     fn property(&mut self, key: &str, value: &str) {
         match key {
             "package" => self.package = Some(unquote(value)),
+            "version" => self.version = Some(unquote(value)),
             "workspace" => self.inherited = value.trim() == "true",
             _ => {}
         }
@@ -307,7 +311,7 @@ fn visit_manifest(manifest: &str, mut visit: impl FnMut(&[String], &str)) {
 
 /// Include the target and kind in the key so aliases on distinct edges
 /// cannot overwrite one another.
-fn declarations(manifest: &str, include_dev: bool, workspace: bool) -> Vec<(String, Dependency)> {
+fn declarations(manifest: &str, workspace: bool) -> Vec<(String, Dependency)> {
     let mut deps = BTreeMap::<Vec<String>, Dependency>::new();
     visit_manifest(manifest, |path, value| {
         let edge = match path {
@@ -319,16 +323,19 @@ fn declarations(manifest: &str, include_dev: bool, workspace: bool) -> Vec<(Stri
         let [kind, _, properties @ ..] = edge else {
             return;
         };
-        match kind.as_str() {
-            "dependencies" | "build-dependencies" | "build_dependencies" => {}
-            "dev-dependencies" | "dev_dependencies" if include_dev => {}
+        let dev = match kind.as_str() {
+            "dependencies" | "build-dependencies" | "build_dependencies" => false,
+            "dev-dependencies" | "dev_dependencies" if !workspace => true,
             _ => return,
-        }
+        };
         let dep = deps
             .entry(path[..path.len() - properties.len()].to_vec())
             .or_default();
-        if let [property] = properties {
-            dep.property(property, value);
+        dep.dev = dev;
+        match properties {
+            [] if value.starts_with(['\'', '"']) => dep.property("version", value),
+            [property] => dep.property(property, value),
+            _ => {}
         }
     });
     deps.into_iter()
@@ -336,80 +343,135 @@ fn declarations(manifest: &str, include_dev: bool, workspace: bool) -> Vec<(Stri
         .collect()
 }
 
-fn workspace_aliases(workspace: &str) -> BTreeMap<String, String> {
-    declarations(workspace, false, true)
+fn workspace_dependencies(workspace: &str) -> BTreeMap<String, Dependency> {
+    declarations(workspace, true).into_iter().collect()
+}
+
+fn resolved_declarations(
+    manifest: &str,
+    workspace: &BTreeMap<String, Dependency>,
+) -> Vec<Dependency> {
+    declarations(manifest, false)
         .into_iter()
-        .filter_map(|(name, dep)| dep.package.map(|package| (name, package)))
+        .map(|(name, mut dep)| {
+            if dep.inherited {
+                if let Some(shared) = workspace.get(&name) {
+                    dep.package.clone_from(&shared.package);
+                    dep.version.clone_from(&shared.version);
+                }
+            }
+            dep.package.get_or_insert(name);
+            dep
+        })
         .collect()
 }
 
 fn resolved_deps(
     manifest: &str,
     include_dev: bool,
-    aliases: &BTreeMap<String, String>,
+    workspace: &BTreeMap<String, Dependency>,
 ) -> BTreeSet<String> {
-    declarations(manifest, include_dev, false)
+    resolved_declarations(manifest, workspace)
         .into_iter()
-        .map(|(name, dep)| {
-            if dep.inherited {
-                aliases.get(&name).cloned().unwrap_or(name)
-            } else {
-                dep.package.unwrap_or(name)
-            }
-        })
+        .filter(|dep| include_dev || !dep.dev)
+        .filter_map(|dep| dep.package)
         .collect()
 }
 
 fn parse_manifest_deps(manifest: &str, include_dev: bool) -> BTreeSet<String> {
-    let aliases = workspace_aliases(include_str!("../Cargo.toml"));
-    resolved_deps(manifest, include_dev, &aliases)
+    let workspace = workspace_dependencies(include_str!("../Cargo.toml"));
+    resolved_deps(manifest, include_dev, &workspace)
 }
 
-type DependencyGraph = BTreeMap<String, BTreeSet<String>>;
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct PackageKey {
+    name: String,
+    version: String,
+    source: Option<String>,
+}
 
-fn parse_lockfile_adj(lock_text: &str, dev_only: &DependencyGraph) -> DependencyGraph {
-    let mut adj = DependencyGraph::new();
+impl PackageKey {
+    fn local(name: String, version: String) -> Self {
+        Self {
+            name,
+            version,
+            source: None,
+        }
+    }
+}
+
+type DependencyGraph = BTreeMap<PackageKey, BTreeSet<PackageKey>>;
+
+/// Cargo omits the version for unique names and the source for unique
+/// name/version pairs. Resolve against all records, including leaf packages.
+fn resolve_locked<'a>(item: &str, index: &BTreeMap<&str, Vec<&'a PackageKey>>) -> &'a PackageKey {
+    let mut parts = item.split_whitespace();
+    let name = parts.next().expect("locked dependency name");
+    let version = parts.next();
+    let source = parts.next().map(|s| s.trim_matches(['(', ')']));
+    let candidates: Vec<_> = index[name]
+        .iter()
+        .copied()
+        .filter(|key| version.is_none_or(|v| v == key.version))
+        .collect();
+    if source.is_none() && candidates.len() == 1 {
+        return candidates[0];
+    }
+    // Path packages have no suffix. Cargo may omit a git source's precise hash.
+    candidates
+        .into_iter()
+        .find(|key| match (key.source.as_deref(), source) {
+            (None, None) => true,
+            (Some(id), Some(s)) => id == s || id.split_once('#').is_some_and(|(base, _)| base == s),
+            _ => false,
+        })
+        .unwrap_or_else(|| panic!("unresolved lockfile dependency: {item}"))
+}
+
+fn parse_lockfile_adj(lock_text: &str) -> DependencyGraph {
+    let mut records = Vec::new();
     let lines: Vec<_> = lock_text.lines().map(str::trim).collect();
     for package in lines.split(|line| *line == "[[package]]").skip(1) {
         let field = |key: &str| {
             package
                 .iter()
                 .filter_map(|line| line.split_once('='))
-                .find_map(|(k, v)| (k.trim() == key).then(|| v.trim()))
+                .find_map(|(k, v)| (k.trim() == key).then(|| unquote(v)))
         };
-        let Some(name) = field("name").map(unquote) else {
-            continue;
+        let key = PackageKey {
+            name: field("name").expect("locked package name"),
+            version: field("version").expect("locked package version"),
+            source: field("source"),
         };
-        let Some(start) = package
+        let mut deps = Vec::new();
+        if let Some(start) = package
             .iter()
             .position(|line| line.starts_with("dependencies = ["))
-        else {
-            continue;
-        };
-        // Cargo omits source for path packages. Filter this record before
-        // combining names so a registry or git package keeps all its edges.
-        let excluded = if field("source").is_some() {
-            None
-        } else {
-            dev_only.get(&name)
-        };
-        let edges = adj.entry(name).or_default();
-        for line in &package[start..] {
-            for item in line.split('"').skip(1).step_by(2) {
-                let Some(dep) = item.split_whitespace().next() else {
-                    continue;
-                };
-                if excluded.is_some_and(|deps| deps.contains(dep)) {
-                    continue;
+        {
+            for line in &package[start..] {
+                deps.extend(line.split('"').skip(1).step_by(2));
+                if line.ends_with(']') {
+                    break;
                 }
-                edges.insert(dep.to_owned());
-            }
-            if line.ends_with(']') {
-                break;
             }
         }
+        records.push((key, deps));
     }
-    adj
+
+    let mut index = BTreeMap::<&str, Vec<&PackageKey>>::new();
+    for (key, _) in &records {
+        index.entry(&key.name).or_default().push(key);
+    }
+    records
+        .iter()
+        .map(|(key, deps)| {
+            let edges = deps
+                .iter()
+                .map(|item| resolve_locked(item, &index).clone())
+                .collect();
+            (key.clone(), edges)
+        })
+        .collect()
 }
 
 /// This workspace lists literal paths. Split the array only outside strings,
@@ -433,80 +495,165 @@ fn workspace_members(manifest: &str) -> Vec<String> {
     members
 }
 
-fn package_name(manifest: &str) -> Option<String> {
+fn member_key(manifest: &str, workspace_version: Option<&str>) -> PackageKey {
     let mut name = None;
+    let mut version = None;
     visit_manifest(manifest, |path, value| {
         if path == ["package", "name"] {
             name = Some(unquote(value));
+        } else if path == ["package", "version"] && value.starts_with(['\'', '"']) {
+            version = Some(unquote(value));
+        } else if path == ["package", "version", "workspace"] && value == "true" {
+            let inherited = workspace_version.expect("workspace.package.version");
+            version = Some(inherited.to_owned());
         }
     });
-    name
+    PackageKey::local(
+        name.expect("member package name"),
+        version.unwrap_or_else(|| "0.0.0".into()),
+    )
+}
+
+/// Only rule out a production declaration when its numeric requirements
+/// exclude this locked version. Keep edges with uncertain prerelease ordering.
+fn permits_version(requirement: Option<&str>, version: &str) -> bool {
+    let Some(requirement) = requirement else {
+        return true;
+    };
+    let numbers = |s: &str| {
+        s.split(['-', '+'])
+            .next()
+            .unwrap()
+            .split('.')
+            .map(str::parse::<u64>)
+            .collect::<Result<Vec<_>, _>>()
+    };
+    let Ok(locked) = numbers(version) else {
+        return true;
+    };
+    requirement.split(',').all(|constraint| {
+        let constraint = constraint.trim();
+        let value = constraint.trim_start_matches(['=', '>', '<', '^', '~']);
+        let op = &constraint[..constraint.len() - value.len()];
+        let value = value.trim();
+        let prefix = [".*", ".x", ".X"]
+            .into_iter()
+            .find_map(|suffix| value.strip_suffix(suffix))
+            .unwrap_or(value);
+        let Ok(required) = numbers(prefix) else {
+            return true;
+        };
+        let Some(actual) = locked.get(..required.len()) else {
+            return true;
+        };
+        let required = required.as_slice();
+        if actual == required && (version.contains('-') || prefix.contains('-')) {
+            return true;
+        }
+        match op {
+            "=" => actual == required,
+            ">" => actual > required,
+            ">=" => actual >= required,
+            "<" => actual < required,
+            "<=" => actual <= required,
+            "" if prefix != value => actual == required,
+            "~" => {
+                let fixed = required.len().min(2);
+                actual >= required && actual[..fixed] == required[..fixed]
+            }
+            "" | "^" => {
+                let fixed = required
+                    .iter()
+                    .position(|&n| n != 0)
+                    .map_or(required.len(), |i| i + 1);
+                actual >= required && actual[..fixed] == required[..fixed]
+            }
+            _ => true,
+        }
+    })
 }
 
 /// Cargo.lock merges dependency kinds for workspace packages. Subtract only edges
 /// declared exclusively for development, keeping shared normal/build edges and
 /// the locked graph of external packages intact.
 fn workspace_graph(root: &Path, lock: &str, include_dev: bool) -> DependencyGraph {
-    let mut dev_only = DependencyGraph::new();
+    let mut graph = parse_lockfile_adj(lock);
     if include_dev {
-        return parse_lockfile_adj(lock, &dev_only);
+        return graph;
     }
     let manifest = root.join("Cargo.toml");
     println!("cargo:rerun-if-changed={}", manifest.display());
     let workspace = fs::read_to_string(&manifest)
         .unwrap_or_else(|e| panic!("read {}: {e}", manifest.display()));
-    let aliases = workspace_aliases(&workspace);
+    let mut workspace_version = None;
+    visit_manifest(&workspace, |path, value| {
+        if path == ["workspace", "package", "version"] {
+            workspace_version = Some(unquote(value));
+        }
+    });
+    let shared = workspace_dependencies(&workspace);
     for member in workspace_members(&workspace) {
         let path = root.join(member).join("Cargo.toml");
         println!("cargo:rerun-if-changed={}", path.display());
         let text =
             fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-        let name = package_name(&text)
-            .unwrap_or_else(|| panic!("missing package name in {}", path.display()));
-        let production = resolved_deps(&text, false, &aliases);
-        let mut all = resolved_deps(&text, true, &aliases);
-        all.retain(|dep| !production.contains(dep));
-        dev_only.insert(name, all);
+        let key = member_key(&text, workspace_version.as_deref());
+        // A source-less lock record may also be an external path dependency.
+        // Only the member's exact local key owns these declarations.
+        let Some(edges) = graph.get_mut(&key) else {
+            continue;
+        };
+        let declarations = resolved_declarations(&text, &shared);
+        edges.retain(|edge| {
+            let mut dev = false;
+            for dep in &declarations {
+                if dep.package.as_deref() == Some(edge.name.as_str())
+                    && permits_version(dep.version.as_deref(), &edge.version)
+                {
+                    if !dep.dev {
+                        return true;
+                    }
+                    dev = true;
+                }
+            }
+            !dev
+        });
     }
-    parse_lockfile_adj(lock, &dev_only)
+    graph
 }
 
 #[cfg(test)]
 #[path = "../transport-http/tests/support/dependency_cases.rs"]
 mod dependency_cases;
 
-fn check_lockfile_graph(pkg_name: &str, direct_deps: &BTreeSet<String>, adj: &DependencyGraph) {
-    let mut visited = BTreeSet::new();
-    let mut parent: BTreeMap<String, String> = BTreeMap::new();
-    let mut queue = VecDeque::new();
-
-    for dep in direct_deps {
-        if visited.insert(dep.clone()) {
-            parent.insert(dep.clone(), pkg_name.to_owned());
-            queue.push_back(dep.clone());
-        }
-    }
+fn check_lockfile_graph(root: &PackageKey, adj: &DependencyGraph) {
+    assert!(
+        adj.contains_key(root),
+        "missing root package in Cargo.lock: {root:?}"
+    );
+    let mut visited = BTreeSet::from([root]);
+    let mut parent = BTreeMap::<&PackageKey, &PackageKey>::new();
+    let mut queue = VecDeque::from([root]);
 
     while let Some(cur) = queue.pop_front() {
-        if is_banned(&cur) {
-            let mut chain = vec![cur.clone()];
-            let mut node = cur.as_str();
-            while let Some(prev) = parent.get(node) {
-                chain.push(prev.clone());
-                node = prev.as_str();
+        if is_banned(&cur.name) {
+            let mut chain = vec![cur.name.as_str()];
+            let mut node = cur;
+            while let Some(&prev) = parent.get(node) {
+                chain.push(prev.name.as_str());
+                node = prev;
             }
             chain.reverse();
             panic!(
-                "ZERO-SHADOW-CRYPTO COMPILE GATE FAILURE: banned crate '{cur}' reachable via {}",
+                "ZERO-SHADOW-CRYPTO COMPILE GATE FAILURE: banned crate '{}' reachable via {}",
+                cur.name,
                 chain.join(" -> ")
             );
         }
-        if let Some(neighbors) = adj.get(&cur) {
-            for next in neighbors {
-                if visited.insert(next.clone()) {
-                    parent.insert(next.clone(), cur.clone());
-                    queue.push_back(next.clone());
-                }
+        for next in &adj[cur] {
+            if visited.insert(next) {
+                parent.insert(next, cur);
+                queue.push_back(next);
             }
         }
     }
