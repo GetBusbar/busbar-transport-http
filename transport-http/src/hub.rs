@@ -43,7 +43,7 @@ use busbar_plugin_sdk::typed::Full;
 use bytes::{Buf, Bytes};
 use http::HeaderMap;
 use http_body::{Body, Frame, SizeHint};
-use hyper::client::conn::{http1, http2};
+use hyper::client::conn::http1;
 
 use crate::wire;
 use crate::{Put, WireOutput};
@@ -470,7 +470,7 @@ pub(crate) enum Sender {
     /// HTTP/1.1: one exchange holds it at a time.
     H1(http1::SendRequest<OutBody>),
     /// HTTP/2: every exchange has its own clone.
-    H2(http2::SendRequest<OutBody>),
+    H2(crate::client::H2Sender),
 }
 
 impl Sender {
@@ -595,6 +595,8 @@ pub(crate) struct State {
     pub(crate) h2: bool,
     /// An accepted conn speaks HTTP/2, known when its first request arrives.
     pub(crate) h2_server: bool,
+    /// Last complete incoming header block offered to the HTTP/2 service.
+    pub(crate) request_wire: u32,
     /// HTTP/1: the streams whose message hyper has not started to encode, in the order it will.
     order: VecDeque<u64>,
     /// HTTP/2 dial: the exchanges handed to hyper and not yet given a wire stream, in order; and the wire
@@ -1240,6 +1242,7 @@ impl Hub {
                 highest: 0,
                 h2: false,
                 h2_server: false,
+                request_wire: 0,
                 order: VecDeque::new(),
                 submitted: VecDeque::new(),
                 wires: BTreeMap::new(),
@@ -1987,7 +1990,9 @@ pub(crate) fn finish(
     let notice = st
         .notice
         .write(&mut wire, call, announce, control, !progressed && !pending)?;
-    let unfinished = pending || notice;
+    // EOF can wake more exchanges than fit in this run. Their resets and
+    // wire ends must precede CLOSE, even when the pipe itself is empty.
+    let unfinished = pending || notice || ran == Ran::BudgetLeft;
     let over = st.over;
     drop(st);
     drop(discarded);

@@ -131,36 +131,6 @@ fn find_lockfile(start: &Path) -> Option<PathBuf> {
     None
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum DepSection {
-    Other,
-    Table,
-    Subtable,
-}
-
-fn classify_section(header: &str, include_dev: bool) -> (DepSection, Option<String>) {
-    let trimmed = header.trim();
-    if !trimmed.starts_with('[') || !trimmed.ends_with(']') || trimmed.starts_with("[[") {
-        return (DepSection::Other, None);
-    }
-    let inner = &trimmed[1..trimmed.len() - 1];
-    let dependency_table = |table: &str| {
-        let kind = table.rsplit('.').next().unwrap_or("").trim();
-        matches!(kind, "dependencies" | "build-dependencies")
-            || (include_dev && kind == "dev-dependencies")
-    };
-    if dependency_table(inner) {
-        return (DepSection::Table, None);
-    }
-    if let Some((table, sub)) = inner.rsplit_once('.') {
-        let name = sub.trim().trim_matches('"').trim_matches('\'');
-        if dependency_table(table) && !name.is_empty() {
-            return (DepSection::Subtable, Some(name.to_owned()));
-        }
-    }
-    (DepSection::Other, None)
-}
-
 fn extract_quoted_value(text: &str, key: &str) -> Option<String> {
     let mut rest = text;
     while let Some(pos) = rest.find(key) {
@@ -206,50 +176,82 @@ impl Dependency {
     }
 }
 
-/// Keep the local name until all properties have been read. The same name
-/// can mean different packages in different target or dependency tables.
-fn declarations(manifest: &str, include_dev: bool, workspace: bool) -> Vec<(String, Dependency)> {
-    let mut deps = Vec::new();
-    let mut table = BTreeMap::<String, Dependency>::new();
-    let mut section = DepSection::Other;
-    let mut subtable = None;
-    for raw_line in manifest.lines() {
-        let line = raw_line.split('#').next().unwrap_or("").trim();
-        if line.starts_with('[') {
-            deps.extend(std::mem::take(&mut table));
-            let root =
-                line.starts_with("[workspace.dependencies.") || line == "[workspace.dependencies]";
-            (section, subtable) = if workspace == root {
-                classify_section(line, include_dev)
-            } else {
-                (DepSection::Other, None)
-            };
-            if let Some(name) = &subtable {
-                table.entry(name.clone()).or_default();
+/// Split on TOML punctuation outside quoted strings and nested values.
+/// Comments also start inside arrays, before we join their physical lines.
+fn split_toml(text: &str, separator: char) -> impl Iterator<Item = &str> {
+    let mut quote = None;
+    let mut escaped = false;
+    let mut depth = 0usize;
+    text.split(move |ch| {
+        if escaped {
+            escaped = false;
+        } else if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            } else if q == '"' && ch == '\\' {
+                escaped = true;
             }
-            continue;
+        } else if ch == separator && (depth == 0 || ch == '#') {
+            return true;
+        } else {
+            match ch {
+                '"' | '\'' => quote = Some(ch),
+                '[' | '{' => depth += 1,
+                ']' | '}' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
         }
-        let Some((key, value)) = line.split_once('=') else {
+        false
+    })
+}
+
+/// Resolve section headers and dotted assignments to the same full path.
+/// Include the target and kind in the key so aliases on distinct edges
+/// cannot overwrite one another.
+fn declarations(manifest: &str, include_dev: bool, workspace: bool) -> Vec<(String, Dependency)> {
+    let text = manifest
+        .lines()
+        .map(|line| split_toml(line, '#').next().unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut table = Vec::new();
+    let mut deps = BTreeMap::<Vec<&str>, Dependency>::new();
+    for line in split_toml(&text, '\n').map(str::trim) {
+        let header = line.strip_prefix('[').and_then(|s| s.strip_suffix(']'));
+        let (path, value) = if let Some(header) = header {
+            table = split_toml(header, '.').map(unquote).collect();
+            (table.clone(), "")
+        } else {
+            let mut assignment = split_toml(line, '=');
+            let Some((key, value)) = assignment.next().zip(assignment.next()) else {
+                continue;
+            };
+            let mut path = table.clone();
+            path.extend(split_toml(key, '.').map(unquote));
+            (path, value.trim())
+        };
+        let edge = match path.as_slice() {
+            ["workspace", rest @ ..] if workspace => rest,
+            ["target", _, rest @ ..] if !workspace => rest,
+            _ if !workspace => path.as_slice(),
+            _ => continue,
+        };
+        let [kind, _, properties @ ..] = edge else {
             continue;
         };
-        if let Some(name) = &subtable {
-            table
-                .get_mut(name)
-                .expect("dependency subtable")
-                .property(key, value);
-        } else if section == DepSection::Table {
-            let (name, property) = key
-                .split_once('.')
-                .map_or((key, None), |(k, p)| (k, Some(p)));
-            let dep = table.entry(unquote(name).to_owned()).or_default();
-            if let Some(property) = property {
-                dep.property(property, value);
-            } else if let Some(fields) = value
-                .trim()
-                .strip_prefix('{')
-                .and_then(|v| v.strip_suffix('}'))
-            {
-                for field in fields.split(',') {
+        if !(matches!(*kind, "dependencies" | "build-dependencies")
+            || include_dev && *kind == "dev-dependencies")
+        {
+            continue;
+        }
+        let dep = deps
+            .entry(path[..path.len() - properties.len()].to_vec())
+            .or_default();
+        if let [property] = properties {
+            dep.property(property, value);
+        } else if properties.is_empty() {
+            if let Some(fields) = value.strip_prefix('{').and_then(|v| v.strip_suffix('}')) {
+                for field in split_toml(fields, ',') {
                     if let Some((key, val)) = field.split_once('=') {
                         dep.property(key, val);
                     }
@@ -257,8 +259,9 @@ fn declarations(manifest: &str, include_dev: bool, workspace: bool) -> Vec<(Stri
             }
         }
     }
-    deps.extend(table);
-    deps
+    deps.into_iter()
+        .map(|(path, dep)| (path.last().expect("dependency name").to_string(), dep))
+        .collect()
 }
 
 fn workspace_aliases(workspace: &str) -> BTreeMap<String, String> {

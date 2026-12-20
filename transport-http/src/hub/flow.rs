@@ -12,6 +12,9 @@ use std::task::{Poll, Waker};
 use super::{State, Stream, RESET_PROTOCOL};
 
 const DEFAULT_WINDOW: i64 = 65_535;
+const HEADERS: u8 = 1;
+const CONTINUATION: u8 = 9;
+const END_HEADERS: u8 = 4;
 const SETTINGS: u8 = 4;
 const GOAWAY: u8 = 7;
 const WINDOW_UPDATE: u8 = 8;
@@ -197,7 +200,15 @@ pub(crate) struct Frames {
 }
 
 impl Frames {
-    pub(crate) fn feed(&mut self, mut bytes: &[u8], state: &mut State, client: bool) {
+    /// On a server stop at each completed request header block. Return
+    /// the length through that block so the reader can yield to Accept.
+    pub(crate) fn feed(
+        &mut self,
+        mut bytes: &[u8],
+        state: &mut State,
+        client: bool,
+    ) -> Option<usize> {
+        let len = bytes.len();
         while !bytes.is_empty() {
             if self.have < self.head.len() {
                 let n = (self.head.len() - self.have).min(bytes.len());
@@ -205,7 +216,7 @@ impl Frames {
                 self.have += n;
                 bytes = &bytes[n..];
                 if self.have < self.head.len() {
-                    return;
+                    return None;
                 }
                 self.left =
                     u32::from_be_bytes([0, self.head[0], self.head[1], self.head[2]]) as usize;
@@ -223,7 +234,7 @@ impl Frames {
             }
             self.left -= payload.len();
             if self.left != 0 {
-                return;
+                return None;
             }
             let [_, _, _, _, _, a, b, c, d] = self.head;
             let stream = u32::from_be_bytes([a, b, c, d]) & 0x7fff_ffff;
@@ -260,7 +271,16 @@ impl Frames {
             self.used = 0;
             self.initial = None;
             self.concurrent = None;
+            if !client
+                && matches!(kind, HEADERS | CONTINUATION)
+                && self.head[4] & END_HEADERS != 0
+                && u64::from(stream) > state.highest
+            {
+                state.request_wire = stream;
+                return Some(len - bytes.len());
+            }
         }
+        None
     }
 
     fn settings(&mut self, mut bytes: &[u8]) {

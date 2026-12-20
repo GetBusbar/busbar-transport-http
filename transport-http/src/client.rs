@@ -31,9 +31,9 @@
 //! value on a labelled connection: they mark its place, which leaves as WIRE_SEALED.
 
 use std::future::Future;
-use std::pin::pin;
-use std::sync::Arc;
-use std::task::Poll;
+use std::pin::{pin, Pin};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use busbar_plugin_sdk::fail::{failed::F_LIMIT, refused, Fail};
@@ -76,6 +76,84 @@ pub struct ClientSession {
     dial: Dial,
     /// HTTP/2 send credit and GOAWAY, observed as frames arrive.
     frames: crate::hub::Frames,
+}
+
+type Task = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// During handshake hyper spawns the h2 connection driver and returns
+/// its request dispatcher. Keep those two together. All subsequent tasks
+/// (body pipes and response futures) use the ordinary stream executor.
+#[derive(Clone)]
+struct DialExec {
+    handshake: Weak<Mutex<Option<Task>>>,
+    streams: crate::hub::H2Exec,
+}
+
+impl<F: Future<Output = ()> + Send + 'static> hyper::rt::Executor<F> for DialExec {
+    fn execute(&self, task: F) {
+        if let Some(slot) = self.handshake.upgrade() {
+            *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(Box::pin(task));
+        } else {
+            hyper::rt::Executor::execute(&self.streams, task);
+        }
+    }
+}
+
+struct H2Connection {
+    dispatch: Option<Task>,
+    driver: Option<Task>,
+}
+
+impl H2Connection {
+    fn poll(&mut self, cx: &mut Context<'_>, hub: &Hub) -> Poll<()> {
+        if let Some(dispatch) = &mut self.dispatch {
+            if dispatch.as_mut().poll(cx).is_ready() {
+                self.dispatch = None;
+                handshaken(hub, None);
+            }
+        }
+        if let Some(driver) = &mut self.driver {
+            if driver.as_mut().poll(cx).is_ready() {
+                // Dropping the driver signals EOF to the dispatcher.
+                self.driver = None;
+            }
+        }
+        if self.dispatch.is_none() && self.driver.is_none() {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct H2Sender {
+    sender: http2::SendRequest<OutBody>,
+    connection: Weak<Mutex<H2Connection>>,
+    waker: Waker,
+}
+
+impl H2Sender {
+    pub(crate) fn is_closed(&self) -> bool {
+        self.sender.is_closed()
+    }
+
+    /// Never yield to the engine between assigning a wire ID and writing
+    /// HEADERS. A SETTINGS reduction in that gap can park the request in
+    /// h2's pending-open queue, where even RESET preserves its HEADERS.
+    /// MemIo writes synchronously. Use the connection's own waker so that
+    /// later IO still wakes it after this exchange has gone away.
+    fn dispatch(&self, hub: &Hub) {
+        if let Some(connection) = self.connection.upgrade() {
+            let mut conn = connection.lock().unwrap_or_else(PoisonError::into_inner);
+            if conn
+                .poll(&mut Context::from_waker(&self.waker), hub)
+                .is_ready()
+            {
+                self.waker.wake_by_ref();
+            }
+        }
+    }
 }
 
 /// Spawns hyper's HTTP/1.1 client connection for the conn: its handshake hands the sender to the hub.
@@ -202,7 +280,8 @@ async fn run(
         Sender::H2(mut sender) => {
             // Handed to hyper in this order: the label sink is told the wire stream of each, in order.
             hub.lock().next_request(id);
-            let sent = sender.send_request(req);
+            let sent = sender.sender.send_request(req);
+            sender.dispatch(hub);
             match head_limit {
                 Some(sleep) => within(hub, id, sleep, sent)
                     .await
@@ -360,7 +439,12 @@ impl ClientSession {
         let dial = Dial::new(mio.io(), mio.labels());
         if h2 {
             let io = crate::hub::DialIo::new(mio.io(), hub.clone());
-            let (exec, timer) = (crate::hub::H2Exec(hub.clone()), mio.timer());
+            let timer = mio.timer();
+            let driver = Arc::new(Mutex::new(None));
+            let exec = DialExec {
+                handshake: Arc::downgrade(&driver),
+                streams: crate::hub::H2Exec(hub.clone()),
+            };
             let sink = Arc::new(Sink { hub: hub.clone() });
             let task_hub = hub.clone();
             // hyper labels an HTTP/2 request by its wire stream, which is not the number the engine knows.
@@ -379,10 +463,33 @@ impl ClientSession {
                     .keep_alive_interval(KEEP_ALIVE_INTERVAL)
                     .keep_alive_timeout(KEEP_ALIVE_TIMEOUT);
                 if let Ok((sender, conn)) = b.handshake::<_, OutBody>(io).await {
-                    handshaken(&task_hub, Some(Sender::H2(sender)));
-                    let _ = conn.await;
+                    let io = driver.lock().unwrap_or_else(PoisonError::into_inner).take();
+                    drop(driver);
+                    let connection = Arc::new(Mutex::new(H2Connection {
+                        dispatch: Some(Box::pin(async move {
+                            let _ = conn.await;
+                        })),
+                        driver: io,
+                    }));
+                    let mut sender = Some(sender);
+                    std::future::poll_fn(|cx| {
+                        if let Some(sender) = sender.take() {
+                            let sender = H2Sender {
+                                sender,
+                                connection: Arc::downgrade(&connection),
+                                waker: cx.waker().clone(),
+                            };
+                            handshaken(&task_hub, Some(Sender::H2(sender)));
+                        }
+                        connection
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .poll(cx, &task_hub)
+                    })
+                    .await;
+                } else {
+                    handshaken(&task_hub, None);
                 }
-                handshaken(&task_hub, None);
             });
         } else if hyper_only {
             spawn_h1(&mut mio, &hub);
@@ -446,7 +553,7 @@ impl ClientSession {
         }
         self.mio.feed(bytes);
         if self.h2 {
-            self.frames.feed(bytes, &mut self.hub.lock(), true);
+            let _ = self.frames.feed(bytes, &mut self.hub.lock(), true);
         }
         finish(&mut self.mio, &self.hub, out, now, Call::Ingest)
     }

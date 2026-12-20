@@ -73,9 +73,6 @@ pub struct ServerSession {
     multiplex: bool,
     /// TLS selected HTTP/1.1, including before the first request arrives.
     http1_only: bool,
-    /// Remaining HTTP/2 preface, or None once the first bytes select HTTP/1.
-    preface: Option<&'static [u8]>,
-    frames: crate::hub::Frames,
     /// Only bytes after the first head are kept, while it might ask to upgrade.
     raw: Option<UpgradeCapture>,
     /// Capture overflow remains a limit failure until capture is no longer relevant.
@@ -290,6 +287,14 @@ fn serve(mio: &mut MemIo, hub: &Arc<Hub>, tls: bool, multiplex: bool, http1_only
                 // server's own preface the conn is closed without a GOAWAY, which §3.4 allows.
                 Protocol::BadPreface => break 'served,
                 Protocol::Http2 => {
+                    io.h2 = Some(H2Read {
+                        hub: task_hub.clone(),
+                        preface: H2_PREFACE.len() - io.len,
+                        frames: crate::hub::Frames::default(),
+                        bytes: vec![0; 8192].into_boxed_slice(),
+                        unread: 0..0,
+                        yield_head: false,
+                    });
                     let mut builder = hyper::server::conn::http2::Builder::new(exec);
                     builder
                         .labels(sink)
@@ -344,11 +349,68 @@ enum Protocol {
     BadPreface,
 }
 
+/// Hyper moves a CONNECT's RecvStream into its upgrade machinery, leaving
+/// no wire ID on Incoming. Give h2 one new header block at a time so the
+/// service always sees the exact ID, including skipped and rejected streams.
+/// The bounded lookahead is wiped as it leaves, just like the MemIo pipe.
+struct H2Read {
+    hub: Arc<Hub>,
+    preface: usize,
+    frames: crate::hub::Frames,
+    bytes: Box<[u8]>,
+    unread: std::ops::Range<usize>,
+    yield_head: bool,
+}
+
+impl H2Read {
+    fn poll_read(
+        &mut self,
+        io: &mut MemStream,
+        cx: &mut Context<'_>,
+        mut buf: hyper::rt::ReadBufCursor<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        if std::mem::take(&mut self.yield_head) {
+            // poll_accept drains input until Pending before calling the service.
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        if self.unread.is_empty() {
+            let mut read = hyper::rt::ReadBuf::new(&mut self.bytes);
+            std::task::ready!(Pin::new(io).poll_read(cx, read.unfilled()))?;
+            self.unread = 0..read.filled().len();
+        }
+        let start = self.unread.start;
+        let n = self.unread.len().min(buf.remaining());
+        let skip = self.preface.min(n);
+        self.preface -= skip;
+        let frames = &self.bytes[start + skip..start + n];
+        let take = match self.frames.feed(frames, &mut self.hub.lock(), false) {
+            Some(end) => {
+                self.yield_head = true;
+                skip + end
+            }
+            None => n,
+        };
+        let bytes = &mut self.bytes[start..start + take];
+        buf.put_slice(bytes);
+        bytes.zeroize();
+        self.unread.start += take;
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl Drop for H2Read {
+    fn drop(&mut self) {
+        self.bytes[self.unread.clone()].zeroize();
+    }
+}
+
 /// The conn's byte pipe for hyper, with the bytes read to choose its protocol put back in front of it. Those
 /// bytes (a request line's start may carry a credential) sit in one block of their own that never moves, and
 /// are wiped once hyper has read them and when the pipe goes.
 struct Replayed {
     io: MemStream,
+    h2: Option<H2Read>,
     /// The first bytes, read by [`Replayed::poll_protocol`] only (`None`: none were read to choose).
     first: Option<Box<[u8; H2_PREFACE.len()]>>,
     /// How many of `first` hyper has read back.
@@ -361,6 +423,7 @@ impl Replayed {
     fn new(io: MemStream) -> Replayed {
         Replayed {
             io,
+            h2: None,
             first: None,
             at: 0,
             len: 0,
@@ -434,6 +497,9 @@ impl hyper::rt::Read for Replayed {
                 }
                 return Poll::Ready(Ok(()));
             }
+        }
+        if let Some(h2) = &mut this.h2 {
+            return h2.poll_read(&mut this.io, cx, buf);
         }
         Pin::new(&mut this.io).poll_read(cx, buf)
     }
@@ -541,15 +607,16 @@ impl hyper::service::Service<Request<Incoming>> for Accept {
             let mut st = self.hub.lock();
             let asks = served.upgrade.is_some();
             // One speaker when a body follows: the task that reads it.
-            let id = match wire_stream {
-                Some(wire) => {
+            let id = match parts.version {
+                http::Version::HTTP_2 => {
+                    let wire = wire_stream.unwrap_or(st.request_wire);
                     st.h2 = true;
                     st.h2_server = true;
                     let id = u64::from(wire);
                     st.open_at(id, None, Some(served), u32::from(!end));
                     id
                 }
-                None => st.open(None, Some(served), u32::from(!end)),
+                _ => st.open(None, Some(served), u32::from(!end)),
             };
             if !asks || id != FIRST_STREAM {
                 st.recording = false;
@@ -744,8 +811,6 @@ impl ServerSession {
             tls,
             multiplex,
             http1_only,
-            preface: (!http1_only).then_some(H2_PREFACE),
-            frames: crate::hub::Frames::default(),
             raw: if multiplex {
                 None
             } else {
@@ -1064,17 +1129,6 @@ impl ServerSession {
         }
         if !fed {
             self.mio.feed(bytes);
-            if let Some(preface) = self.preface {
-                let n = preface.len().min(bytes.len());
-                if self.fast.highest != 0 || preface[..n] != bytes[..n] {
-                    self.preface = None;
-                } else {
-                    self.preface = Some(&preface[n..]);
-                    if n < bytes.len() {
-                        self.frames.feed(&bytes[n..], &mut self.hub.lock(), false);
-                    }
-                }
-            }
             if eof && !bytes.is_empty() {
                 self.mio.feed(&[]);
             }
