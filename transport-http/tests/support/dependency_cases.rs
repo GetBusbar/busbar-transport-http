@@ -336,6 +336,14 @@ fn canonical_git_sources_keep_shared_production_edges() {
             "https://example.org/org/%2E/old/.%2e/temp/%2e%2E/helper.git",
             "https://example.org/org/helper",
         ),
+        (
+            "https://example.org/org/my repo",
+            "https://example.org/org/my%20repo",
+        ),
+        (
+            "https://example.org/café/%20<foo>^`{}",
+            "https://example.org/caf%C3%A9/%20%3Cfoo%3E%5E%60%7B%7D",
+        ),
     ] {
         fs::write(
             root.0.join("app/Cargo.toml"),
@@ -379,6 +387,37 @@ fn canonical_git_sources_keep_shared_production_edges() {
         repo,
         git_repository("https://example.org/Org/..hidden/Helper")
     );
+}
+
+#[test]
+fn git_paths_match_url_serialization_without_decoding_escaped_separators() {
+    for raw in [
+        "https://Example.org:443/a b/雪/\"<>`{}^",
+        "ssh://git@Example.org/a%2Fb/old/../new repo",
+        "file:///tmp/a b/é.git",
+        "https://example.org/a\\b/%20%25",
+    ] {
+        let parsed = url::Url::parse(raw).unwrap();
+        assert_eq!(
+            git_repository(raw),
+            git_repository(parsed.as_str()),
+            "{raw}"
+        );
+    }
+    assert_ne!(
+        git_repository("https://example.org/a%2Fb"),
+        git_repository("https://example.org/a/b")
+    );
+}
+
+#[test]
+fn non_special_git_hosts_keep_case_and_do_not_trigger_github_folding() {
+    for scheme in ["ssh", "git"] {
+        let repo = |host: &str| git_repository(&format!("{scheme}://git@{host}/Org/Repo"));
+        assert_ne!(repo("GitHub.com"), repo("github.com"));
+        assert_ne!(repo("Example.org"), repo("example.org"));
+        assert_eq!(repo("github.com"), "https://git@github.com/org/repo");
+    }
 }
 
 #[test]
@@ -546,6 +585,22 @@ fn git_dependency_patched_to_path_or_registry_survives_a_dev_alias() {
         )
         .unwrap();
         assert_banned(&root.0, &lock, false, "app -> helper -> ring");
+        fs::write(
+            root.0.join("Cargo.toml"),
+            format!(
+                "[workspace]\nmembers = ['app']\n[patch.'https://example.org/my repo']\nhelper = {{ {replacement} }}"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            &manifest,
+            text.replace(
+                "https://github.com/org/helper.git",
+                "https://example.org/my%20repo",
+            ),
+        )
+        .unwrap();
+        assert_banned(&root.0, &lock, false, "app -> helper -> ring");
     }
 }
 
@@ -647,7 +702,7 @@ fn same_version_registry_aliases_keep_only_the_production_index() {
             fs::create_dir(root.0.join(".cargo")).unwrap();
             fs::write(
                 root.0.join(".cargo/config.toml"),
-                "[registries]\ninternal.index = 'https://example.org/index'\nsecond.index = 'sparse+https://second.example.org/'",
+                "[registries]\ninternal.index = 'https://example.org:443/index'\nsecond.index = 'sparse+https://second.example.org:443/'",
             )
             .unwrap();
         }
@@ -691,6 +746,135 @@ fn same_version_registry_aliases_keep_only_the_production_index() {
             assert_banned(&root.0, &lock, true, "app -> helper -> ring");
         }
     }
+}
+
+#[test]
+fn registry_indexes_remove_only_the_schemes_default_port() {
+    for (scheme, port) in [("http", 80), ("https", 443), ("sparse+https", 443)] {
+        let bare = format!("{scheme}://example.org/index");
+        let index = registry_index(&bare);
+        assert_eq!(
+            index,
+            registry_index(&format!("{scheme}://example.org:{port}/index/"))
+        );
+        assert_ne!(
+            index,
+            registry_index(&format!("{scheme}://example.org:8443/index"))
+        );
+    }
+}
+
+#[test]
+fn registry_override_shared_with_dev_survives_missing_or_inapplicable_patch_metadata() {
+    let root = scratch_workspace();
+    fs::create_dir(root.0.join("app")).unwrap();
+    fs::create_dir(root.0.join(".cargo")).unwrap();
+    fs::write(
+        root.0.join("app/Cargo.toml"),
+        r#"
+            [package]
+            name = "app"
+            version = "1.0.0"
+            [dependencies]
+            helper = "1"
+            [dev-dependencies]
+            other = { package = "helper", version = "1", registry = "corp" }
+            newer = { package = "helper", version = "2" }
+        "#,
+    )
+    .unwrap();
+    let lock = r#"
+        [[package]]
+        name = "app"
+        version = "1.0.0"
+        dependencies = ["helper 1.0.0", "helper 2.0.0"]
+        [[package]]
+        name = "helper"
+        version = "1.0.0"
+        source = "registry+https://corp.example.org/index"
+        dependencies = ["ring"]
+        [[package]]
+        name = "helper"
+        version = "2.0.0"
+        source = "registry+https://github.com/rust-lang/crates.io-index"
+        [[package]]
+        name = "ring"
+        version = "0.17.0"
+    "#;
+    let patch = "[patch.crates-io]\nhelper = { version = '1', registry = 'corp' }";
+    for (config, workspace) in [
+        (patch, ""),
+        ("", ""), // An override supplied via --config is invisible to the gate.
+        (
+            "",
+            "[patch.crates-io]\nhelper = { git = 'https://example.org/unused' }",
+        ),
+    ] {
+        fs::write(
+            root.0.join(".cargo/config.toml"),
+            format!("[registries.corp]\nindex = 'https://corp.example.org/index'\n{config}"),
+        )
+        .unwrap();
+        fs::write(
+            root.0.join("Cargo.toml"),
+            format!("[workspace]\nmembers = ['app']\n{workspace}"),
+        )
+        .unwrap();
+        assert_banned(&root.0, lock, false, "app -> helper -> ring");
+    }
+}
+
+#[test]
+fn compatible_registry_resolution_excludes_a_different_version_dev_path() {
+    let root = scratch_workspace();
+    fs::write(root.0.join("Cargo.toml"), "[workspace]\nmembers = ['app']").unwrap();
+    fs::create_dir(root.0.join("app")).unwrap();
+    fs::create_dir(root.0.join("older")).unwrap();
+    fs::write(
+        root.0.join("older/Cargo.toml"),
+        "[package]\nname = 'helper'\nversion = '1.1.0'",
+    )
+    .unwrap();
+    fs::write(
+        root.0.join("app/Cargo.toml"),
+        r#"
+            [package]
+            name = "app"
+            version = "1.0.0"
+            [build-dependencies]
+            helper = "1"
+            [dev-dependencies]
+            old = { package = "helper", path = "../older" }
+        "#,
+    )
+    .unwrap();
+    let lock = r#"
+        [[package]]
+        name = "app"
+        version = "1.0.0"
+        dependencies = ["helper 1.1.0", "helper 1.2.0"]
+        [[package]]
+        name = "helper"
+        version = "1.1.0"
+        dependencies = ["ring"]
+        [[package]]
+        name = "helper"
+        version = "1.2.0"
+        source = "registry+https://github.com/rust-lang/crates.io-index"
+        [[package]]
+        name = "ring"
+        version = "0.17.0"
+    "#;
+    check_app(&root.0, lock, false);
+    assert_banned(&root.0, lock, true, "app -> helper -> ring");
+    // An explicit override still claims the path alongside a registry edge.
+    fs::create_dir(root.0.join(".cargo")).unwrap();
+    fs::write(
+        root.0.join(".cargo/config.toml"),
+        "[patch.crates-io]\nhelper = { path = 'older' }",
+    )
+    .unwrap();
+    assert_banned(&root.0, lock, false, "app -> helper -> ring");
 }
 
 #[test]
