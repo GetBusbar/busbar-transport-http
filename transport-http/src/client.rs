@@ -141,9 +141,10 @@ impl H2Sender {
     /// Never yield to the engine between assigning a wire ID and writing
     /// HEADERS. A SETTINGS reduction in that gap can park the request in
     /// h2's pending-open queue, where even RESET preserves its HEADERS.
-    /// MemIo writes synchronously. Use the connection's own waker so that
-    /// later IO still wakes it after this exchange has gone away.
-    fn dispatch(&self, hub: &Hub) {
+    /// Also flush sendable DATA at the end of a full run. MemIo writes
+    /// synchronously. Use the connection's own waker so that later IO
+    /// still wakes it after the exchange has gone away.
+    pub(crate) fn dispatch(&self, hub: &Hub) {
         if let Some(connection) = self.connection.upgrade() {
             let mut conn = connection.lock().unwrap_or_else(PoisonError::into_inner);
             if conn

@@ -176,89 +176,131 @@ impl Dependency {
     }
 }
 
-/// Split on TOML punctuation outside quoted strings and nested values.
-/// Comments also start inside arrays, before we join their physical lines.
-fn split_toml(text: &str, separator: char) -> impl Iterator<Item = &str> {
-    let mut quote = None;
-    let mut escaped = false;
-    let mut depth = 0usize;
-    text.split(move |ch| {
-        if escaped {
-            escaped = false;
-        } else if let Some(q) = quote {
-            if ch == q {
-                quote = None;
-            } else if q == '"' && ch == '\\' {
-                escaped = true;
+/// Skip one basic or literal string, including multiline delimiters. A run
+/// of four or five closing quotes includes one or two final content quotes.
+fn string_len(bytes: &[u8]) -> usize {
+    let quote = bytes[0];
+    let multiline = bytes.starts_with(&[quote; 3]);
+    let mut i = if multiline { 3 } else { 1 };
+    while i < bytes.len() {
+        if quote == b'"' && bytes[i] == b'\\' {
+            i += 2;
+        } else if bytes[i] == quote {
+            if !multiline {
+                return i + 1;
             }
-        } else if ch == separator && (depth == 0 || ch == '#') {
-            return true;
+            let start = i;
+            while bytes.get(i) == Some(&quote) {
+                i += 1;
+            }
+            if i - start >= 3 {
+                return i;
+            }
         } else {
+            i += 1;
+        }
+    }
+    panic!("unterminated TOML string in manifest")
+}
+
+/// Split at unquoted punctuation. For '#' return the non-comment spans
+/// of the whole document, retaining newlines even inside nested values.
+fn split_toml(text: &str, separator: u8) -> impl Iterator<Item = &str> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    std::iter::from_fn(move || {
+        let start = i;
+        let mut depth = 0usize;
+        while i < bytes.len() {
+            let ch = bytes[i];
+            if ch == separator && (depth == 0 || ch == b'#') {
+                let part = &text[start..i];
+                i += 1;
+                if ch == b'#' {
+                    while i < bytes.len() && bytes[i] != b'\n' {
+                        i += 1;
+                    }
+                }
+                return Some(part);
+            }
             match ch {
-                '"' | '\'' => quote = Some(ch),
-                '[' | '{' => depth += 1,
-                ']' | '}' => depth = depth.saturating_sub(1),
+                b'"' | b'\'' => {
+                    i += string_len(&bytes[i..]);
+                    continue;
+                }
+                b'[' | b'{' => depth += 1,
+                b']' | b'}' => depth = depth.saturating_sub(1),
                 _ => {}
             }
+            i += 1;
         }
-        false
+        (start < i).then(|| &text[start..i])
     })
 }
 
-/// Resolve section headers and dotted assignments to the same full path.
+/// Inline tables introduce the same paths as dotted keys and sections.
+/// Visit the table itself too: a dependency can have only a version or
+/// features, without a package rename or workspace flag.
+fn assignment<'a>(
+    field: &'a str,
+    path: &mut Vec<&'a str>,
+    visit: &mut impl FnMut(&[&'a str], &'a str),
+) {
+    let mut parts = split_toml(field, b'=');
+    let Some((key, value)) = parts.next().zip(parts.next()) else {
+        return;
+    };
+    let prefix = path.len();
+    path.extend(split_toml(key, b'.').map(unquote));
+    let value = value.trim();
+    visit(path, value);
+    if let Some(fields) = value.strip_prefix('{').and_then(|v| v.strip_suffix('}')) {
+        for entry in split_toml(fields, b',') {
+            assignment(entry, path, visit);
+        }
+    }
+    path.truncate(prefix);
+}
+
+fn visit_manifest<'a>(text: &'a str, mut visit: impl FnMut(&[&'a str], &'a str)) {
+    let mut table = Vec::new();
+    for line in split_toml(text, b'\n').map(str::trim) {
+        if let Some(header) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            table = split_toml(header, b'.').map(unquote).collect();
+            visit(&table, "");
+        } else {
+            assignment(line, &mut table, &mut visit);
+        }
+    }
+}
+
 /// Include the target and kind in the key so aliases on distinct edges
 /// cannot overwrite one another.
 fn declarations(manifest: &str, include_dev: bool, workspace: bool) -> Vec<(String, Dependency)> {
-    let text = manifest
-        .lines()
-        .map(|line| split_toml(line, '#').next().unwrap_or_default())
-        .collect::<Vec<_>>()
-        .join("\n");
-    let mut table = Vec::new();
+    let text: String = split_toml(manifest, b'#').collect();
     let mut deps = BTreeMap::<Vec<&str>, Dependency>::new();
-    for line in split_toml(&text, '\n').map(str::trim) {
-        let header = line.strip_prefix('[').and_then(|s| s.strip_suffix(']'));
-        let (path, value) = if let Some(header) = header {
-            table = split_toml(header, '.').map(unquote).collect();
-            (table.clone(), "")
-        } else {
-            let mut assignment = split_toml(line, '=');
-            let Some((key, value)) = assignment.next().zip(assignment.next()) else {
-                continue;
-            };
-            let mut path = table.clone();
-            path.extend(split_toml(key, '.').map(unquote));
-            (path, value.trim())
-        };
-        let edge = match path.as_slice() {
+    visit_manifest(&text, |path, value| {
+        let edge = match path {
             ["workspace", rest @ ..] if workspace => rest,
             ["target", _, rest @ ..] if !workspace => rest,
-            _ if !workspace => path.as_slice(),
-            _ => continue,
+            _ if !workspace => path,
+            _ => return,
         };
         let [kind, _, properties @ ..] = edge else {
-            continue;
+            return;
         };
-        if !(matches!(*kind, "dependencies" | "build-dependencies")
-            || include_dev && *kind == "dev-dependencies")
-        {
-            continue;
+        match *kind {
+            "dependencies" | "build-dependencies" | "build_dependencies" => {}
+            "dev-dependencies" | "dev_dependencies" if include_dev => {}
+            _ => return,
         }
         let dep = deps
             .entry(path[..path.len() - properties.len()].to_vec())
             .or_default();
         if let [property] = properties {
             dep.property(property, value);
-        } else if properties.is_empty() {
-            if let Some(fields) = value.strip_prefix('{').and_then(|v| v.strip_suffix('}')) {
-                for field in split_toml(fields, ',') {
-                    if let Some((key, val)) = field.split_once('=') {
-                        dep.property(key, val);
-                    }
-                }
-            }
         }
-    }
+    });
     deps.into_iter()
         .map(|(path, dep)| (path.last().expect("dependency name").to_string(), dep))
         .collect()

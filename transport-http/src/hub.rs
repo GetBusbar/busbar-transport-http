@@ -11,7 +11,7 @@
 //! behalf: no hold, no release, no table of answers. The one duty (rule L8) is hyper's own behaviour made
 //! sure of here: the unit that completes a message is produced only once the engine's END piece has arrived.
 //!
-//! Every task runs inside `MemIo::run`, which only the trait methods call, so the events a task tells are
+//! Tasks run synchronously inside the session's trait methods, so the events a task tells are
 //! written into that same call's answer. An `emit` answer carries no STREAM_* record but STREAM_OPENED and
 //! STREAM_FULL, so an event told during an `emit` waits for the next `ingest` or `timer`, and `finish` asks
 //! for that call with a WAKE_AT for "now".
@@ -1883,6 +1883,20 @@ pub(crate) fn finish(
     // A newly produced event gets one chance to defer. On retry the first record must fit.
     let deferred = call == Call::Ingest && !hub.lock().events.is_empty();
     let ran = mio.run(now, RUN_BUDGET);
+    if ran == Ran::BudgetLeft {
+        // A burst of newly writable uploads can leave the connection driver
+        // behind the poll limit. Once h2 accepts final DATA after an early
+        // response, neither half has a handle left to reset it. Drain those
+        // frames before the next ingest can reduce the window. The driver's
+        // label callbacks take the hub lock, so release it before polling.
+        let sender = match &hub.lock().sender {
+            Some(Sender::H2(sender)) => Some(sender.clone()),
+            _ => None,
+        };
+        if let Some(sender) = sender {
+            sender.dispatch(hub);
+        }
+    }
     if let Call::Begin(session) = call {
         session.put(out)?;
     }
