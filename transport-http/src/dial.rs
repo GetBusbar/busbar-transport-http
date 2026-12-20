@@ -1037,7 +1037,11 @@ impl Dial {
             let name = at(head, lines[first].name);
             for i in self.groups.members(first) {
                 let other = &lines[i];
-                buf.extend(name.iter().map(u8::to_ascii_lowercase));
+                if name.iter().any(u8::is_ascii_uppercase) {
+                    buf.extend(name.iter().map(u8::to_ascii_lowercase));
+                } else {
+                    buf.extend_from_slice(name);
+                }
                 buf.extend_from_slice(b": ");
                 if other.sealed != 0 {
                     marks.push((buf.len(), other.sealed));
@@ -1394,13 +1398,16 @@ impl Dial {
             Some(late) => late.buffered(*at, total) - *at,
             None => total - *at,
         };
+        let mut direct: Option<(usize, usize)> = None;
         let r = match &mut ex.phase {
             Phase::Body(Dec::Length(rem)) => {
                 let n = usize::try_from(*rem).map_or(avail, |r| r.min(avail));
-                grow_wiped(&mut self.acc, n);
-                self.acc.extend_from_slice(&self.rbuf[*at..*at + n]);
+                let start = *at;
                 *at += n;
                 *rem -= n as u64;
+                if n > 0 {
+                    direct = Some((start, start + n));
+                }
                 if *rem == 0 {
                     Ok(true)
                 } else if eof {
@@ -1410,9 +1417,11 @@ impl Dial {
                 }
             }
             Phase::Body(Dec::Eof) => {
-                grow_wiped(&mut self.acc, avail);
-                self.acc.extend_from_slice(&self.rbuf[*at..*at + avail]);
+                let start = *at;
                 *at += avail;
+                if avail > 0 {
+                    direct = Some((start, start + avail));
+                }
                 Ok(eof)
             }
             Phase::Body(Dec::Chunked(ck)) => {
@@ -1420,22 +1429,36 @@ impl Dial {
             }
             Phase::Head { .. } => Ok(false),
         };
-        // The body read so far.
-        let mut acc = std::mem::take(&mut self.acc);
-        for piece in acc.chunks(PIECE) {
-            self.tell(
-                out,
-                &Told::Body {
-                    stream: ex.id,
-                    bytes: piece,
-                },
-            );
+        if let Some((start, end)) = direct {
+            debug_assert!(self.acc.is_empty());
+            for piece in self.rbuf[start..end].chunks(PIECE) {
+                self.events.tell(
+                    out,
+                    &Told::Body {
+                        stream: ex.id,
+                        bytes: piece,
+                    },
+                    &mut self.groups,
+                );
+            }
+        } else if !self.acc.is_empty() {
+            // Chunked decoding accumulated decoded bytes in self.acc.
+            let mut acc = std::mem::take(&mut self.acc);
+            for piece in acc.chunks(PIECE) {
+                self.tell(
+                    out,
+                    &Told::Body {
+                        stream: ex.id,
+                        bytes: piece,
+                    },
+                );
+            }
+            // Only the bytes held are wiped (every byte ever held was wiped so), not the whole capacity, which
+            // stays at the largest read the conn has seen.
+            acc.as_mut_slice().zeroize();
+            acc.clear();
+            self.acc = acc;
         }
-        // Only the bytes held are wiped (every byte ever held was wiped so), not the whole capacity, which
-        // stays at the largest read the conn has seen.
-        acc.as_mut_slice().zeroize();
-        acc.clear();
-        self.acc = acc;
         match r {
             Err(()) => Outcome::Fail,
             Ok(false) => Outcome::More,
