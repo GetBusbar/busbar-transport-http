@@ -193,32 +193,75 @@ fn unquote(token: &str) -> String {
     decoded
 }
 
-// Compare repository identities without losing the precise source on PackageKey.
-fn git_repository(source: &str) -> &str {
+// Patch keys identify a repository, independent of the selected Git ref.
+// Keep the original locked source (including its precise hash) on PackageKey.
+fn git_repository(source: &str) -> String {
     let url = source.strip_prefix("git+").unwrap_or(source);
     let url = url.split_once(['?', '#']).map_or(url, |(base, _)| base);
-    let url = url.trim_end_matches('/');
-    url.strip_suffix(".git").unwrap_or(url)
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_owned();
+    };
+    let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let (user, host_port) = authority.split_at(authority.rfind('@').map_or(0, |i| i + 1));
+    let (host, port) = host_port
+        .rsplit_once(':')
+        .and_then(|(host, port)| port.parse::<u16>().ok().map(|port| (host, Some(port))))
+        .unwrap_or((host_port, None));
+    let scheme = scheme.to_ascii_lowercase();
+    let host = host.to_ascii_lowercase();
+    let github = host == "github.com" && !scheme.contains('+');
+    let port = match (scheme.as_str(), port) {
+        ("http", Some(80)) | ("https", Some(443)) | (_, None) => String::new(),
+        (_, Some(443)) if github => String::new(),
+        (_, Some(port)) => format!(":{port}"),
+    };
+    let scheme = if github { "https" } else { scheme.as_str() };
+    let mut path = path.trim_end_matches('/').to_owned();
+    if github {
+        path.make_ascii_lowercase();
+    }
+    let path = path.strip_suffix(".git").unwrap_or(&path);
+    format!("{scheme}://{user}{host}{port}{path}")
+}
+
+// Cargo.lock encodes selectors as URL query pairs, while the manifest
+// contains the literal ref. Neither the ref kind nor its value is case-folded.
+fn locked_git_ref(source: &str) -> Option<(String, String)> {
+    let url = source.split('#').next()?;
+    let (_, query) = url.split_once('?')?;
+    query.split('&').find_map(|pair| {
+        let (kind, value) = pair.split_once('=')?;
+        let kind = match kind {
+            "branch" | "ref" => "branch",
+            "tag" | "rev" => kind,
+            _ => return None,
+        };
+        let mut bytes = value.bytes();
+        let mut decoded = Vec::with_capacity(value.len());
+        while let Some(byte) = bytes.next() {
+            decoded.push(match byte {
+                b'+' => b' ',
+                b'%' => {
+                    let high = char::from(bytes.next()?).to_digit(16)?;
+                    let low = char::from(bytes.next()?).to_digit(16)?;
+                    (high * 16 + low) as u8
+                }
+                _ => byte,
+            });
+        }
+        Some((kind.to_owned(), String::from_utf8(decoded).ok()?))
+    })
 }
 
 #[derive(Clone, Default, Eq, PartialEq)]
 enum SourceKind {
-    Path,
+    Path {
+        dir: PathBuf,
+        version: Option<String>,
+    },
     Git(String),
     #[default]
     Registry,
-}
-
-impl SourceKind {
-    fn matches_locked(&self, edge: &PackageKey) -> bool {
-        match edge.source.as_deref() {
-            None => *self == Self::Path,
-            Some(id) if id.starts_with("git+") => {
-                matches!(self, Self::Git(repo) if repo == git_repository(id))
-            }
-            Some(_) => *self == Self::Registry,
-        }
-    }
 }
 
 type Patches = BTreeMap<(String, String), Dependency>;
@@ -229,20 +272,58 @@ struct Dependency {
     inherited: bool,
     version: Option<String>,
     source: SourceKind,
+    git_ref: Option<(String, String)>,
     registry: Option<String>,
     dev: bool,
 }
 
 impl Dependency {
+    fn matches_locked(&self, edge: &PackageKey) -> bool {
+        match (&self.source, edge.source.as_deref()) {
+            (SourceKind::Path { version, .. }, None) => {
+                version.as_ref().is_none_or(|v| v == &edge.version)
+            }
+            (SourceKind::Git(repo), Some(id)) if id.starts_with("git+") => {
+                *repo == git_repository(id) && self.git_ref == locked_git_ref(id)
+            }
+            (SourceKind::Registry, _) => edge.is_registry(),
+            _ => false,
+        }
+    }
+
     fn matches_package(&self, edge: &PackageKey) -> bool {
         self.package.as_deref() == Some(edge.name.as_str())
             && permits_version(self.version.as_deref(), &edge.version)
     }
 
+    // Cargo.lock omits paths. Check the exact package version in addition
+    // to any requirement on the patch. An unknown version must not disprove
+    // a production edge, e.g. for a patch inheriting from another workspace.
+    fn resolve_path_patch(
+        &mut self,
+        root: &Path,
+        members: &[String],
+        workspace_version: Option<&str>,
+    ) {
+        let SourceKind::Path { dir, version } = &mut self.source else {
+            return;
+        };
+        let dir = root.join(dir);
+        let path = dir.join("Cargo.toml");
+        println!("cargo:rerun-if-changed={}", path.display());
+        let Ok(text) = fs::read_to_string(path) else {
+            return;
+        };
+        let inherited = workspace_version.filter(|_| members.iter().any(|m| root.join(m) == dir));
+        *version = local_package(&text, inherited)
+            .filter(|key| self.package.as_ref() == Some(&key.name))
+            .map(|key| key.version);
+    }
+
     fn patched_by(&self, upstream: &str) -> bool {
         match &self.source {
-            SourceKind::Path => false,
-            SourceKind::Git(repo) => repo == git_repository(upstream),
+            SourceKind::Path { .. } => false,
+            SourceKind::Git(repo) => *repo == git_repository(upstream),
             SourceKind::Registry => match self.registry.as_deref() {
                 // A named registry's index URL may be configured outside the workspace.
                 Some(name) => upstream == name || upstream.contains("://"),
@@ -258,7 +339,7 @@ impl Dependency {
         if !self.matches_package(edge) {
             return false;
         }
-        if self.source.matches_locked(edge) {
+        if self.matches_locked(edge) {
             return true;
         }
         // Without a known replacement or a registry record, conservatively
@@ -269,7 +350,7 @@ impl Dependency {
             if patch.package != self.package || !self.patched_by(upstream) {
                 continue;
             }
-            if patch.matches_package(edge) && patch.source.matches_locked(edge) {
+            if patch.matches_package(edge) && patch.matches_locked(edge) {
                 return true;
             }
             fallback = false;
@@ -281,8 +362,14 @@ impl Dependency {
         match key {
             "package" => self.package = Some(unquote(value)),
             "version" => self.version = Some(unquote(value)),
-            "path" => self.source = SourceKind::Path,
-            "git" => self.source = SourceKind::Git(git_repository(&unquote(value)).to_owned()),
+            "path" => {
+                self.source = SourceKind::Path {
+                    dir: unquote(value).into(),
+                    version: None,
+                }
+            }
+            "git" => self.source = SourceKind::Git(git_repository(&unquote(value))),
+            "branch" | "tag" | "rev" => self.git_ref = Some((key.to_owned(), unquote(value))),
             "registry" => self.registry = Some(unquote(value)),
             "workspace" => self.inherited = value.trim() == "true",
             _ => {}
@@ -438,6 +525,7 @@ fn resolved_declarations(
                     dep.package.clone_from(&shared.package);
                     dep.version.clone_from(&shared.version);
                     dep.source.clone_from(&shared.source);
+                    dep.git_ref.clone_from(&shared.git_ref);
                     dep.registry.clone_from(&shared.registry);
                 }
             }
@@ -472,6 +560,12 @@ struct PackageKey {
 }
 
 impl PackageKey {
+    fn is_registry(&self) -> bool {
+        self.source
+            .as_ref()
+            .is_some_and(|id| !id.starts_with("git+"))
+    }
+
     fn local(name: String, version: String) -> Self {
         Self {
             name,
@@ -580,23 +674,23 @@ fn workspace_members(manifest: &str) -> Vec<String> {
     members
 }
 
-fn member_key(manifest: &str, workspace_version: Option<&str>) -> PackageKey {
+fn local_package(manifest: &str, workspace_version: Option<&str>) -> Option<PackageKey> {
     let mut name = None;
-    let mut version = None;
+    let mut version = Some("0.0.0".to_owned());
     visit_manifest(manifest, |path, value| {
         if path == ["package", "name"] {
             name = Some(unquote(value));
         } else if path == ["package", "version"] && value.starts_with(['\'', '"']) {
             version = Some(unquote(value));
         } else if path == ["package", "version", "workspace"] && value == "true" {
-            let inherited = workspace_version.expect("workspace.package.version");
-            version = Some(inherited.to_owned());
+            version = workspace_version.map(str::to_owned);
         }
     });
-    PackageKey::local(
-        name.expect("member package name"),
-        version.unwrap_or_else(|| "0.0.0".into()),
-    )
+    Some(PackageKey::local(name?, version?))
+}
+
+fn member_key(manifest: &str, workspace_version: Option<&str>) -> PackageKey {
+    local_package(manifest, workspace_version).expect("member package name and version")
 }
 
 fn version_parts(version: &str) -> (&str, &str) {
@@ -720,8 +814,12 @@ fn workspace_graph(root: &Path, lock: &str, include_dev: bool) -> DependencyGrap
             }
         }
     });
+    let members = workspace_members(&workspace);
+    for patch in patches.values_mut() {
+        patch.resolve_path_patch(root, &members, workspace_version.as_deref());
+    }
     let shared = workspace_dependencies(&workspace);
-    for member in workspace_members(&workspace) {
+    for member in members {
         let path = root.join(member).join("Cargo.toml");
         println!("cargo:rerun-if-changed={}", path.display());
         let text =
@@ -735,7 +833,7 @@ fn workspace_graph(root: &Path, lock: &str, include_dev: bool) -> DependencyGrap
         let declarations = resolved_declarations(&text, &shared);
         let registry_edges: BTreeSet<_> = edges
             .iter()
-            .filter(|edge| SourceKind::Registry.matches_locked(edge))
+            .filter(|edge| edge.is_registry())
             .map(|edge| (&edge.name, &edge.version))
             .collect();
         let keep = |edge: &&PackageKey| {
