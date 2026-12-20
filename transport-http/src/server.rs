@@ -214,7 +214,7 @@ fn tail_after(tail: u32, bytes: &[u8]) -> u32 {
 /// written ([`Replayed::poll_protocol`]). First bytes that are still the preface's start when HEADER_READ_TIMEOUT
 /// has passed close the conn the same way.
 fn serve(mio: &mut MemIo, hub: &Arc<Hub>, tls: bool, multiplex: bool, http1_only: bool) {
-    let (io, exec, timer) = (mio.io(), mio.executor(), mio.timer());
+    let (io, exec, timer) = (mio.io(), crate::hub::H2Exec(hub.clone()), mio.timer());
     // The conn's own end of the pipe, to shut it however hyper ended (CLOSE then follows the last byte).
     let mut pipe = mio.io();
     let sink = Arc::new(Sink { hub: hub.clone() });
@@ -593,6 +593,9 @@ pub(crate) async fn pump(
     if credit {
         body.manual_flow_control();
     }
+    // Cleartext HTTP/2 has no engine-managed credit, but its reader still owns a
+    // stream handle that must be released promptly for a local cancellation.
+    let watch_reset = !credit && body.wire_stream().is_some();
     // Bytes handed to the engine and not yet credited back.
     let mut owed: u64 = 0;
     loop {
@@ -609,6 +612,9 @@ pub(crate) async fn pump(
                         }
                     }
                 }
+            }
+            if watch_reset && !hub.exchange_alive(id, cx.waker()) {
+                return Poll::Ready(None);
             }
             Pin::new(&mut body).poll_frame(cx).map(Some)
         })
@@ -956,9 +962,17 @@ impl ServerSession {
         // A request the fast path takes asks no upgrade: nothing is kept for one.
         self.raw = None;
         self.raw_overflow = false;
+        self.fast.take(
+            bytes,
+            req,
+            self.tls,
+            call != Call::Ingest,
+            !self.mio.is_settled(),
+            out,
+        )?;
+        // take already attempted the fresh records. Retry the suffix on the next call.
         self.fast
-            .take(bytes, req, self.tls, call != Call::Ingest, out)?;
-        self.fast.finish(&mut self.mio, out, now, call)
+            .finish_output(&mut self.mio, out, now, call, false)
     }
 
     /// The end of a fast `emit`: when its message became whole and bytes wait, they are read in this call,
@@ -1291,10 +1305,10 @@ impl ServerSession {
     /// HEAD: send the response head to hyper. `Some(protocol)` = a 101 on the conn's first request, which
     /// asked to upgrade: nothing is sent, the conn is handed over. `whole`: the head is the whole message.
     ///
-    /// RULE L8 ON HTTP/1.1. A head that is complete by itself (204, 304, an answer to HEAD, a stated length
+    /// RULE L8. A head that is complete by itself (204, 304, an answer to HEAD, a stated length
     /// of 0) would let the caller treat the answer as complete before the engine's END piece. Unless the
-    /// engine said the head is the whole message, such a head is kept until END. On HTTP/2 the frame with
-    /// END_STREAM is produced only when the body ends, which is END: nothing is kept.
+    /// engine said the head is the whole message, such a head is kept until END. On HTTP/2 a length of zero alone
+    /// still permits trailers, but HEAD, 204 and 304 complete with the headers.
     fn head(&mut self, stream: u64, whole: bool, bytes: &[u8]) -> Result<Option<String>, Fail> {
         let mut st = self.hub.lock();
         st.known(stream)?;
@@ -1356,21 +1370,17 @@ impl ServerSession {
                 let bytes = v.as_bytes();
                 !bytes.is_empty() && bytes.iter().all(|byte| *byte == b'0')
             });
-        let complete_alone = bodiless(status) || served.head_method || empty;
+        let complete_alone = bodiless(status) || served.head_method || (!h2 && empty);
         let mut resp = Response::new(OutBody::new(self.hub.clone(), stream, true));
         *resp.status_mut() = status;
         *resp.headers_mut() = head.headers;
         if whole {
             st.body(stream, OutQueue::empty());
-        } else if complete_alone && !h2 {
+        } else if complete_alone {
             // Kept until END; the body pieces of such a message are counted and dropped in `Hub::queue`.
             st.body(stream, OutQueue::empty());
             st.hold(stream, resp);
             return Ok(None);
-        } else if h2 && (bodiless(status) || served.head_method) {
-            // HTTP/2 writes no DATA for a message that has no content (RFC 9113 §8.1.1): its body pieces
-            // are counted and dropped, as on HTTP/1.1, and END_STREAM still waits for the engine's END.
-            st.body(stream, OutQueue::bodiless());
         } else {
             st.body(stream, OutQueue::new(None));
         }

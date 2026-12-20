@@ -393,7 +393,7 @@ impl ClientSession {
         hub.lock().h2 = h2;
         let dial = Dial::new(mio.io(), mio.labels());
         if h2 {
-            let (io, exec, timer) = (mio.io(), mio.executor(), mio.timer());
+            let (io, exec, timer) = (mio.io(), crate::hub::H2Exec(hub.clone()), mio.timer());
             let sink = Arc::new(Sink { hub: hub.clone() });
             let task_hub = hub.clone();
             // hyper labels an HTTP/2 request by its wire stream, which is not the number the engine knows.
@@ -525,26 +525,13 @@ impl ClientSession {
             if pieces & !piece::TOGETHER != 0 {
                 return Err(invalid("RESET, REFUSE, CONSUMED and CLOSE each come alone"));
             }
-            // A body piece that travels with the head and is over the ceiling is refused before the
-            // exchange opens: once it is open, a failed answer would never name it to the engine.
-            if pieces & (piece::HEAD | piece::BODY) == piece::HEAD | piece::BODY
-                && blobs
-                    .get(1)
-                    .is_some_and(|body| body.len() as u64 > self.settings.body_max)
-            {
-                return Err(Fail::failed_because(
-                    F_LIMIT,
-                    "the request body is over limits.request_body_max_bytes",
-                ));
-            }
             let mut blobs = blobs.iter().copied();
             let mut next = || {
                 blobs
                     .next()
                     .ok_or_else(|| invalid("a piece that carries bytes has no entry"))
             };
-            let head = (pieces & piece::HEAD != 0).then(&mut next).transpose()?;
-            if head.is_some() {
+            if pieces & piece::HEAD != 0 {
                 if stream != 0 {
                     return Err(invalid(
                         "a request head opens a stream: it comes on stream 0",
@@ -557,8 +544,15 @@ impl ClientSession {
                     return Ok(());
                 }
             }
+            let head = (pieces & piece::HEAD != 0).then(&mut next).transpose()?;
             // Resolve every remaining blob and validate trailers before opening or queuing bytes.
             let body = (pieces & piece::BODY != 0).then(&mut next).transpose()?;
+            if head.is_some() && body.is_some_and(|b| b.len() as u64 > self.settings.body_max) {
+                return Err(Fail::failed_because(
+                    F_LIMIT,
+                    "the request body is over limits.request_body_max_bytes",
+                ));
+            }
             let trailers = (pieces & piece::TRAILERS != 0)
                 .then(|| wire::read_pairs(next()?))
                 .transpose()?;
@@ -702,6 +696,23 @@ impl ClientSession {
             }
         }
 
+        // Hyper learns the peer version from each response. Seed the first request after
+        // handover with the version and keep-alive decision the fast path already learned.
+        let v10 = self.dial.v10;
+        if v10
+            && !head
+                .headers
+                .get_all(http::header::CONNECTION)
+                .iter()
+                .any(|v| crate::h1::has_token(v.as_bytes(), "keep-alive"))
+        {
+            head.headers
+                .try_append(
+                    http::header::CONNECTION,
+                    HeaderValue::from_static("keep-alive"),
+                )
+                .map_err(|_| invalid("too many HTTP header fields"))?;
+        }
         let open = self.h2 && !whole && !ended && head.body_len.is_none();
         let id = {
             let mut st = self.hub.lock();
@@ -733,6 +744,9 @@ impl ClientSession {
         }
         if self.h2 {
             *req.version_mut() = http::Version::HTTP_2;
+        } else if v10 {
+            *req.version_mut() = http::Version::HTTP_10;
+            self.dial.v10 = false;
         }
         #[cfg(test)]
         crate::hub::cost::spawned();

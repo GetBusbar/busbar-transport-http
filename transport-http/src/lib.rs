@@ -127,7 +127,7 @@ pub(crate) trait Put: Sink + RecordPut<Full = Full> {
 }
 impl<T: Sink + RecordPut<Full = Full>> Put for T {}
 
-/// Keep the same control slot free while MemIo flushes parts and end marks after deferred events.
+/// Keep a control slot free as MemIo flushes parts and end marks, including on the first write.
 struct WireOutput<'a, W> {
     out: &'a mut W,
     reserve: bool,

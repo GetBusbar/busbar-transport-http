@@ -94,7 +94,9 @@ fn main() {
         println!("cargo:rerun-if-changed={}", lock_path.display());
         let lock_text = fs::read_to_string(&lock_path)
             .unwrap_or_else(|e| panic!("read {}: {e}", lock_path.display()));
-        check_lockfile_graph(&pkg_name, &direct_deps, &lock_text);
+        let root = lock_path.parent().expect("workspace lockfile directory");
+        let graph = workspace_graph(root, &lock_text, include_dev);
+        check_lockfile_graph(&pkg_name, &direct_deps, &graph);
     }
 
     let src_dir = manifest_dir.join("src");
@@ -142,45 +144,18 @@ fn classify_section(header: &str, include_dev: bool) -> (DepSection, Option<Stri
         return (DepSection::Other, None);
     }
     let inner = &trimmed[1..trimmed.len() - 1];
-    let is_dev_table = inner == "dev-dependencies" || inner.ends_with(".dev-dependencies");
-    let is_norm_table = inner == "dependencies"
-        || inner == "build-dependencies"
-        || inner.ends_with(".dependencies")
-        || inner.ends_with(".build-dependencies");
-    if is_norm_table || (include_dev && is_dev_table) {
+    let dependency_table = |table: &str| {
+        let kind = table.rsplit('.').next().unwrap_or("").trim();
+        matches!(kind, "dependencies" | "build-dependencies")
+            || (include_dev && kind == "dev-dependencies")
+    };
+    if dependency_table(inner) {
         return (DepSection::Table, None);
     }
-    for prefix in ["dev-dependencies.", ".dev-dependencies."] {
-        if let Some(sub) = if prefix.starts_with('.') {
-            inner.rsplit_once(prefix).map(|(_, s)| s)
-        } else {
-            inner.strip_prefix(prefix)
-        } {
-            if !include_dev {
-                return (DepSection::Other, None);
-            }
-            let name = sub.trim().trim_matches('"').trim_matches('\'');
-            if !name.is_empty() && !name.contains('.') {
-                return (DepSection::Subtable, Some(name.to_owned()));
-            }
-            return (DepSection::Other, None);
-        }
-    }
-    for prefix in [
-        "dependencies.",
-        "build-dependencies.",
-        ".dependencies.",
-        ".build-dependencies.",
-    ] {
-        if let Some(sub) = if prefix.starts_with('.') {
-            inner.rsplit_once(prefix).map(|(_, s)| s)
-        } else {
-            inner.strip_prefix(prefix)
-        } {
-            let name = sub.trim().trim_matches('"').trim_matches('\'');
-            if !name.is_empty() && !name.contains('.') {
-                return (DepSection::Subtable, Some(name.to_owned()));
-            }
+    if let Some((table, sub)) = inner.rsplit_once('.') {
+        let name = sub.trim().trim_matches('"').trim_matches('\'');
+        if dependency_table(table) && !name.is_empty() {
+            return (DepSection::Subtable, Some(name.to_owned()));
         }
     }
     (DepSection::Other, None)
@@ -303,8 +278,68 @@ fn parse_lockfile_adj(lock_text: &str) -> BTreeMap<String, BTreeSet<String>> {
     adj
 }
 
-fn check_lockfile_graph(pkg_name: &str, direct_deps: &BTreeSet<String>, lock_text: &str) {
-    let adj = parse_lockfile_adj(lock_text);
+/// Cargo.lock merges dependency kinds for workspace packages. Subtract only edges
+/// declared exclusively for development, keeping shared normal/build edges and
+/// the locked graph of external packages intact.
+fn workspace_graph(
+    root: &Path,
+    lock: &str,
+    include_dev: bool,
+) -> BTreeMap<String, BTreeSet<String>> {
+    let mut graph = parse_lockfile_adj(lock);
+    if include_dev {
+        return graph;
+    }
+    let manifest = root.join("Cargo.toml");
+    println!("cargo:rerun-if-changed={}", manifest.display());
+    let workspace = fs::read_to_string(&manifest)
+        .unwrap_or_else(|e| panic!("read {}: {e}", manifest.display()));
+    // This workspace lists literal member paths, one or more per line.
+    let mut in_members = false;
+    for raw in workspace.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if !in_members {
+            if !line
+                .split_once('=')
+                .is_some_and(|(key, _)| key.trim() == "members")
+            {
+                continue;
+            }
+            in_members = true;
+        }
+        for member in line.split('"').skip(1).step_by(2) {
+            let path = root.join(member).join("Cargo.toml");
+            println!("cargo:rerun-if-changed={}", path.display());
+            let text = fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+            let name = text
+                .lines()
+                .map(|line| line.split('#').next().unwrap_or("").trim())
+                .find_map(|line| extract_quoted_value(line, "name"))
+                .unwrap_or_else(|| panic!("missing package name in {}", path.display()));
+            if let Some(edges) = graph.get_mut(&name) {
+                let production = parse_manifest_deps(&text, false);
+                for dev_only in parse_manifest_deps(&text, true).difference(&production) {
+                    edges.remove(dev_only);
+                }
+            }
+        }
+        if line.contains(']') {
+            break;
+        }
+    }
+    graph
+}
+
+#[cfg(test)]
+#[path = "../transport-http/tests/support/dependency_cases.rs"]
+mod dependency_cases;
+
+fn check_lockfile_graph(
+    pkg_name: &str,
+    direct_deps: &BTreeSet<String>,
+    adj: &BTreeMap<String, BTreeSet<String>>,
+) {
     let mut visited = BTreeSet::new();
     let mut parent: BTreeMap<String, String> = BTreeMap::new();
     let mut queue = VecDeque::new();
