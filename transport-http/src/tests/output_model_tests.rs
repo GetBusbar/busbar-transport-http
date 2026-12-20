@@ -1229,3 +1229,147 @@ fn held_h2_final_data_keeps_one_waker_and_wakes_the_latest_task_on_end() {
         Poll::Ready(None)
     ));
 }
+
+fn zero_window_server() -> Served {
+    let mut s = Served::begin("h2");
+    let mut opening = H2_OPENING.to_vec();
+    opening.extend(h2_frame(4, 0, 0, &[0, 4, 0, 0, 0, 0]));
+    opening.extend(h2_get(1));
+    s.ingest(&opening);
+    s
+}
+
+#[test]
+fn engine_reset_interrupts_an_h2_sender_waiting_for_capacity() {
+    let mut s = zero_window_server();
+    s.emit(
+        1,
+        piece::HEAD | piece::BODY,
+        0,
+        &[status(200, &[]).as_bytes(), b"cut"],
+    );
+    assert!(frame_payloads(s.host.wire(), 0, 1).is_empty());
+    s.emit(1, piece::RESET, 0, &[]);
+    assert_eq!(
+        frame_payloads(s.host.wire(), 3, 1),
+        [8u32.to_be_bytes().to_vec()]
+    );
+    assert_eq!(s.host.ending(1).unwrap().how, END_FAILED);
+    s.ingest(&h2_frame(8, 0, 1, &32u32.to_be_bytes()));
+    assert!(frame_payloads(s.host.wire(), 0, 1).is_empty());
+    assert_eq!(s.session.streams(), 0);
+}
+
+#[test]
+fn peer_reset_while_final_h2_data_waits_fails_once_and_releases_the_stream() {
+    let mut s = zero_window_server();
+    s.emit(
+        1,
+        piece::HEAD | piece::BODY | piece::END,
+        0,
+        &[status(200, &[]).as_bytes(), b"last"],
+    );
+    assert!(s.host.ending(1).is_none());
+    let mut answer = s
+        .ingest(&h2_reset(1, h2::Reason::CANCEL))
+        .as_bytes()
+        .to_vec();
+    answer.extend_from_slice(s.timer().as_bytes());
+    assert_eq!(
+        Answer::new(&answer)
+            .filter(|r| matches!(r, Ok(Rec::Reset(r)) if r.stream == 1))
+            .count(),
+        1
+    );
+    assert_eq!(s.host.ending(1).unwrap().how, END_FAILED);
+    assert_eq!(s.session.streams(), 0);
+}
+
+#[test]
+fn window_update_releases_uncancelled_final_h2_data() {
+    let mut s = zero_window_server();
+    s.emit(
+        1,
+        piece::HEAD | piece::BODY | piece::END,
+        0,
+        &[status(200, &[]).as_bytes(), b"last"],
+    );
+    s.ingest(&h2_frame(8, 0, 1, &32u32.to_be_bytes()));
+    s.timer();
+    assert_eq!(frame_payloads(s.host.wire(), 0, 1), [b"last".to_vec()]);
+    assert_eq!(s.host.ending(1).unwrap().how, END_FLUSH);
+    assert_eq!(s.session.streams(), 0);
+}
+
+#[test]
+fn a_reset_before_h2_response_headers_preserves_the_wire_reason() {
+    for (code, reason) in [(0, 8u32), (7, 7)] {
+        let mut s = zero_window_server();
+        s.emit(1, piece::RESET, code, &[]);
+        assert_eq!(
+            frame_payloads(s.host.wire(), 3, 1),
+            [reason.to_be_bytes().to_vec()]
+        );
+        assert_eq!(s.session.streams(), 0);
+    }
+}
+
+#[test]
+fn h2_bodiless_headers_wait_for_end_and_close_without_data() {
+    for (request, code) in [(h2_head(1), 200), (h2_get(1), 204), (h2_get(1), 304)] {
+        let mut s = Served::begin("h2");
+        let mut opening = H2_OPENING.to_vec();
+        opening.extend(request);
+        s.ingest(&opening);
+        s.emit(1, piece::HEAD, 0, &[status(code, &[]).as_bytes()]);
+        s.emit(1, piece::BODY, 0, &[b"discard"]);
+        assert!(frame_payloads(s.host.wire(), 1, 1).is_empty());
+        let offset = s.host.wire().len();
+        s.emit(1, piece::END, 0, &[]);
+        let headers = &s.host.wire()[offset..];
+        assert_eq!(headers[3], 1);
+        assert_eq!(headers[4] & 1, 1);
+        assert!(frame_payloads(headers, 0, 1).is_empty());
+        assert_eq!(s.host.ending(1).unwrap().arg, END_NO_BODY);
+    }
+}
+
+#[test]
+fn reset_overtakes_a_length_complete_end_still_behind_wire_bytes() {
+    use busbar_plugin_sdk::records::Fixed;
+    for hyper in [false, true] {
+        let mut s = ServerSession::begin("", false, 1, &mut Reply::new()).unwrap();
+        if hyper {
+            s = s.hyper_only();
+        }
+        s.ingest(2, HEALTHZ, &mut Reply::new()).unwrap();
+        let head = status(200, &[("content-length", "3")]);
+        let mut room = [0; 40];
+        s.emit(
+            3,
+            1,
+            piece::HEAD | piece::BODY,
+            (0, 0),
+            &[head.as_bytes(), b"abc"],
+            &mut Fixed::new(&mut room),
+        )
+        .unwrap();
+        let mut out = Reply::new();
+        s.emit(4, 1, piece::RESET, (0, 0), &[], &mut out).unwrap();
+        s.timer(5, &mut out).unwrap();
+        let mut payload = Vec::new();
+        let mut endings = Vec::new();
+        for rec in Answer::new(out.as_bytes()) {
+            match rec.unwrap() {
+                Rec::Part(p, bytes) if p.class == WIRE_PAYLOAD => payload.extend_from_slice(bytes),
+                Rec::End(end) => {
+                    assert_eq!(payload, b"abc");
+                    endings.push((end.stream, end.how));
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(endings, [(1, END_FAILED)]);
+        assert_eq!(s.streams(), 0);
+    }
+}

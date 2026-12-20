@@ -1499,3 +1499,108 @@ fn whole_request_content_length_fast_path_rejects_duplicate_mismatched_and_malfo
         );
     }
 }
+
+#[test]
+fn fresh_body_records_leave_room_to_retry_the_end() {
+    for hyper in [false, true] {
+        let mut s = open_get(hyper);
+        s.ingest(
+            3,
+            b"HTTP/1.1 200 OK\r\ncontent-length: 32768\r\n\r\n",
+            &mut Reply::new(),
+        )
+        .unwrap();
+        let mut room = vec![0; 32_816];
+        let mut out = Fixed::new(&mut room);
+        s.ingest(4, &vec![b'x'; 32_768], &mut out).unwrap();
+        let mut answer = records(out.as_bytes());
+        assert_eq!(answer.last().unwrap().0, tag::WAKE_AT);
+        let mut tail = Fixed::new(&mut room);
+        s.timer(5, &mut tail).unwrap();
+        answer.extend(records(tail.as_bytes()));
+        assert_eq!(answer.last().unwrap().0, tag::STREAM_END);
+        assert_eq!(
+            answer
+                .iter()
+                .filter(|(t, _)| *t == tag::STREAM_BODY)
+                .map(|(_, b)| b.len() - 16)
+                .sum::<usize>(),
+            32_768
+        );
+    }
+}
+
+#[test]
+fn busy_and_stream_zero_checks_precede_the_coemitted_body_limit() {
+    for hyper in [false, true] {
+        let settings = Settings {
+            body_max: 1,
+            ..Settings::default()
+        };
+        let mut out = Reply::new();
+        let mut s = if hyper {
+            ClientSession::begin_hyper_only("", false, settings, 1, &mut out)
+        } else {
+            ClientSession::begin("", false, settings, 1, &mut out)
+        }
+        .unwrap();
+        let next = req("POST", "/next");
+        let oversized = |id| emit(id, HEAD | BODY | END, 0, &[&next, b"xx"]);
+        let err = call_into(&mut s, 2, &oversized(0), &mut Reply::new()).unwrap_err();
+        assert_eq!(err.code(), busbar_plugin_sdk::fail::failed::F_LIMIT);
+        call_into(&mut s, 3, &whole(&req("GET", "/")), &mut Reply::new()).unwrap();
+        let mut answer = Reply::new();
+        call_into(&mut s, 4, &oversized(0), &mut answer).unwrap();
+        assert_eq!(records(answer.as_bytes()), [(tag::STREAM_BUSY, Vec::new())]);
+        let err = call_into(&mut s, 5, &oversized(1), &mut Reply::new()).unwrap_err();
+        assert_eq!(err.code(), busbar_plugin_sdk::fail::refused::R_INVALID);
+    }
+}
+
+#[test]
+fn http10_keep_alive_survives_handover_to_hyper() {
+    let get = req("GET", "/first");
+    let next = post("/stream", 2);
+    golden(
+        "HTTP/1.0 handover",
+        &[
+            (2, whole(&get)),
+            (
+                3,
+                ingest(b"HTTP/1.0 200 OK\r\nconnection: keep-alive\r\ncontent-length: 0\r\n\r\n"),
+            ),
+            (4, emit(0, HEAD, 0, &[&next])),
+            (5, emit(2, BODY | END, 0, &[b"ok"])),
+            (6, ingest(OK)),
+            (7, whole(&get)),
+        ],
+    );
+}
+
+#[test]
+fn fresh_request_wire_parts_leave_room_for_the_deadline() {
+    let get = whole(&req("GET", "/"));
+    for hyper in [false, true] {
+        let begin = || {
+            let mut out = Reply::new();
+            if hyper {
+                ClientSession::begin_hyper_only("", false, Settings::default(), 1, &mut out)
+            } else {
+                ClientSession::begin("", false, Settings::default(), 1, &mut out)
+            }
+            .unwrap()
+        };
+        let mut full = Reply::new();
+        call_into(&mut begin(), 2, &get, &mut full).unwrap();
+        let mut room = vec![0; full.as_bytes().len() - 16];
+        let mut out = Fixed::new(&mut room);
+        let mut s = begin();
+        call_into(&mut s, 2, &get, &mut out).unwrap();
+        let mut answer = records(out.as_bytes());
+        assert_eq!(answer.pop().unwrap().0, tag::WAKE_AT);
+        let mut retry = Reply::new();
+        s.timer(2, &mut retry).unwrap();
+        answer.extend(records(retry.as_bytes()));
+        assert_eq!(answer, records(full.as_bytes()));
+    }
+}
