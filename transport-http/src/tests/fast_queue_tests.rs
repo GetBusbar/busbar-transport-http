@@ -44,3 +44,110 @@ fn deferred_large_request_drains_every_piece_before_end() {
         ]
     );
 }
+
+#[test]
+fn request_head_record_size_matches_encoded_bytes() {
+    use busbar_plugin_sdk::records::Reply;
+    use busbar_plugin_sdk::typed::transport::Sink;
+
+    let cases: &[&[u8]] = &[
+        b"GET / HTTP/1.1\r\nHost: example.test\r\n\r\n",
+        b"POST /v1/chat/completions?stream=1 HTTP/1.1\r\n\
+          Host: api.example.test\r\n\
+          Content-Type: application/json\r\n\
+          X-Custom: one\r\n\
+          x-custom: two\r\n\
+          Content-Length: 4\r\n\r\n\
+          body",
+    ];
+    let mut groups = crate::h1::NameGroups::default();
+    for &raw in cases {
+        let req = crate::h1::parse_request(raw).expect("fast-path request");
+        for tls in [false, true] {
+            let mut out = Reply::new();
+            out.head_with(1, req.body(raw).is_empty(), |n| {
+                req.write(raw, tls, &mut groups, n)
+            })
+            .unwrap();
+            assert_eq!(req.head_record_size(raw), Some(out.len()));
+        }
+    }
+
+    let with_host = http::Request::builder()
+        .method("POST")
+        .uri("/v1/chat/completions?a=1")
+        .header("host", "api.example.test")
+        .header("content-type", "application/json")
+        .header("x-custom", "v1")
+        .header("x-custom", "v2")
+        .body(())
+        .unwrap()
+        .into_parts()
+        .0;
+    let without_host = http::Request::builder()
+        .method("GET")
+        .uri("/no-host")
+        .header("accept", "*/*")
+        .body(())
+        .unwrap()
+        .into_parts()
+        .0;
+    for parts in [&with_host, &without_host] {
+        for tls in [false, true] {
+            let mut out = Reply::new();
+            out.head_with(1, false, |n| crate::wire::write_request_head(n, parts, tls))
+                .unwrap();
+            assert_eq!(
+                crate::wire::request_head_record_size(parts, tls),
+                Some(out.len())
+            );
+        }
+    }
+}
+
+#[test]
+fn chunk_size_and_push_u64_match_fmt() {
+    for n in [
+        0u64,
+        1,
+        9,
+        10,
+        15,
+        16,
+        255,
+        256,
+        4095,
+        65535,
+        1_000_000,
+        u64::MAX,
+    ] {
+        let mut got = Vec::new();
+        crate::h1::push_u64(&mut got, n);
+        assert_eq!(got, format!("{n}").as_bytes());
+    }
+    for n in [0usize, 1, 15, 16, 255, 256, 4096, 65535, usize::MAX] {
+        let mut got = Vec::new();
+        crate::h1::chunk_size(&mut got, n);
+        assert_eq!(got, format!("{n:X}\r\n").as_bytes());
+    }
+}
+
+#[test]
+fn name_groups_swar_hash_preserves_order_and_bit_collisions() {
+    let names: &[&[u8]] = &[
+        b"Content-Type",
+        b"X-A^B",
+        b"content-type",
+        b"x-a~b",
+        b"X-A~B",
+        b"x-long-header-name-0123456789",
+        b"X-LONG-HEADER-NAME-0123456789",
+    ];
+    let mut groups = crate::h1::NameGroups::default();
+    groups.build(names.len(), |i| names[i]);
+    let actual: Vec<Vec<usize>> = groups
+        .firsts()
+        .map(|first| groups.members(first).collect())
+        .collect();
+    assert_eq!(actual, vec![vec![0, 2], vec![1], vec![3, 4], vec![5, 6]]);
+}
