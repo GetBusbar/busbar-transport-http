@@ -296,7 +296,7 @@ fn git_patch_keeps_the_production_edge_alongside_a_git_dev_alias() {
                     [workspace]
                     members = ["app"]
                     [workspace.dependencies]
-                    helper = {{ git = "https://example.org/{upstream}.git" }}
+                    helper = {{ git = "https://example.org/{upstream}.git", branch = "stable" }}
                     [patch."https://example.org/upstream"]
                     helper = {{ git = "https://example.org/production.git", branch = "stable" }}
                     [patch."https://example.org/unrelated"]
@@ -307,6 +307,135 @@ fn git_patch_keeps_the_production_edge_alongside_a_git_dev_alias() {
         .unwrap();
         check_app(&root.0, &dev_only, false);
         assert_banned(&root.0, lock, false, "app -> helper -> ring");
+    }
+}
+
+#[test]
+fn canonical_git_sources_keep_shared_production_edges() {
+    let root = scratch_workspace();
+    fs::write(root.0.join("Cargo.toml"), "[workspace]\nmembers = ['app']").unwrap();
+    fs::create_dir(root.0.join("app")).unwrap();
+    for (declared, locked) in [
+        (
+            "HTTP://GitHub.com:80/Org/Helper.GIT/",
+            "https://github.com/org/helper",
+        ),
+        (
+            "HTTPS://Example.ORG:443/Org/Helper.git/",
+            "https://example.org/Org/Helper",
+        ),
+    ] {
+        fs::write(
+            root.0.join("app/Cargo.toml"),
+            format!(
+                r#"
+                    [package]
+                    name = "app"
+                    version = "1.0.0"
+                    [dependencies]
+                    helper = {{ git = "{declared}" }}
+                    [dev-dependencies]
+                    helper = {{ git = "{locked}", features = ["test"] }}
+                "#
+            ),
+        )
+        .unwrap();
+        let lock = format!(
+            r#"
+                [[package]]
+                name = "app"
+                version = "1.0.0"
+                dependencies = ["helper"]
+                [[package]]
+                name = "helper"
+                version = "1.0.0"
+                source = "git+{locked}#abc"
+                dependencies = ["ring"]
+                [[package]]
+                name = "ring"
+                version = "0.17.0"
+            "#
+        );
+        assert_banned(&root.0, &lock, false, "app -> helper -> ring");
+    }
+    let repo = git_repository("https://example.org/Org/Helper");
+    assert_ne!(repo, git_repository("https://example.org/org/helper"));
+    assert_ne!(repo, git_repository("https://example.org:8443/Org/Helper"));
+    assert_ne!(repo, git_repository("http://example.org/Org/Helper"));
+}
+
+#[test]
+fn git_refs_distinguish_same_version_aliases_and_patch_destinations() {
+    let root = scratch_workspace();
+    fs::create_dir(root.0.join("app")).unwrap();
+    let repo = "https://github.com/org/helper";
+    let app = PackageKey::local("app".into(), "1.0.0".into());
+    for (selector, query, dev) in [
+        (
+            "branch = 'release/X',",
+            "?branch=release%2FX",
+            "branch=release%2Fx",
+        ),
+        ("tag = 'stable',", "?tag=stable", "tag=next"),
+        ("rev = 'abc',", "?rev=abc", "rev=def"),
+        ("tag = 'stable',", "?tag=stable", "branch=stable"),
+        ("", "", "branch=stable"),
+    ] {
+        let (kind, value) = dev.split_once('=').unwrap();
+        let value = value.replace("%2F", "/");
+        fs::write(
+            root.0.join("app/Cargo.toml"),
+            format!(
+                r#"
+                    [package]
+                    name = "app"
+                    version = "1.0.0"
+                    [dependencies]
+                    helper.workspace = true
+                    [dev-dependencies]
+                    other = {{ package = "helper", git = "{repo}", {kind} = "{value}" }}
+                "#
+            ),
+        )
+        .unwrap();
+        let lock = format!(
+            r#"
+                [[package]]
+                name = "app"
+                version = "1.0.0"
+                dependencies = ["helper 1.0.0 (git+{repo}{query})", "helper 1.0.0 (git+{repo}?{dev})"]
+                [[package]]
+                name = "helper"
+                version = "1.0.0"
+                source = "git+{repo}{query}#abc"
+                [[package]]
+                name = "helper"
+                version = "1.0.0"
+                source = "git+{repo}?{dev}#def"
+                dependencies = ["ring"]
+                [[package]]
+                name = "ring"
+                version = "0.17.0"
+            "#
+        );
+        for prefix in ["", "helper = '1'\n[patch.crates-io]\n"] {
+            fs::write(
+                root.0.join("Cargo.toml"),
+                format!(
+                    "[workspace]\nmembers = ['app']\n[workspace.dependencies]\n\
+                     {prefix}helper = {{ {selector} git = '{repo}' }}"
+                ),
+            )
+            .unwrap();
+            let graph = workspace_graph(&root.0, &lock, false);
+            let expected = format!("git+{repo}{query}#abc");
+            assert_eq!(graph[&app].len(), 1, "{selector} vs {dev}");
+            assert_eq!(
+                graph[&app].first().unwrap().source.as_ref(),
+                Some(&expected)
+            );
+            assert_banned(&root.0, &lock, true, "app -> helper -> ring");
+        }
     }
 }
 
@@ -328,7 +457,7 @@ fn git_dependency_patched_to_path_or_registry_survives_a_dev_alias() {
                 r#"
                     [workspace]
                     members = ["app"]
-                    [patch."https://example.org/helper"]
+                    [patch."https://github.com/org/helper"]
                     patched = {{ package = "helper", {replacement} }}
                 "#
             ),
@@ -342,7 +471,7 @@ fn git_dependency_patched_to_path_or_registry_survives_a_dev_alias() {
                     name = "app"
                     version = "1.0.0"
                     [dependencies]
-                    helper = {{ git = "https://example.org/helper.git" }}
+                    helper = {{ git = "https://github.com/org/helper.git", tag = "v1" }}
                     [dev-dependencies]
                     other = {{ package = "helper", {alias} }}
                 "#
@@ -369,6 +498,36 @@ fn git_dependency_patched_to_path_or_registry_survives_a_dev_alias() {
                 version = "0.17.0"
             "#
         );
+        assert_banned(&root.0, &lock, false, "app -> helper -> ring");
+        if source.is_empty() {
+            // The lock has no path suffix. Resolve the patch relative to the
+            // workspace root, then distinguish the dev alias by exact version.
+            fs::create_dir_all(root.0.join("vendor/helper")).unwrap();
+            fs::write(
+                root.0.join("vendor/helper/Cargo.toml"),
+                "[package]\nname = 'helper'\nversion = '1.0.0'",
+            )
+            .unwrap();
+            let dev_only = lock.replace("dependencies = [\"ring\"]", "").replace(
+                "version = \"2.0.0\"",
+                "version = \"2.0.0\"\ndependencies = [\"ring\"]",
+            );
+            for dev_lock in [dev_only.replace("2.0.0", "1.1.0"), dev_only] {
+                check_app(&root.0, &dev_lock, false);
+                assert_banned(&root.0, &dev_lock, true, "app -> helper -> ring");
+            }
+            assert_banned(&root.0, &lock, false, "app -> helper -> ring");
+        }
+        let manifest = root.0.join("app/Cargo.toml");
+        let text = fs::read_to_string(&manifest).unwrap();
+        fs::write(
+            &manifest,
+            text.replace(
+                "https://github.com/org/helper.git",
+                "http://GitHub.com:80/Org/Helper.git/",
+            ),
+        )
+        .unwrap();
         assert_banned(&root.0, &lock, false, "app -> helper -> ring");
     }
 }
