@@ -1604,3 +1604,100 @@ fn fresh_request_wire_parts_leave_room_for_the_deadline() {
         assert_eq!(answer, records(full.as_bytes()));
     }
 }
+
+#[test]
+fn cancellation_retracts_deferred_responses_even_after_handover() {
+    for cancel in [RESET, REFUSE] {
+        for handover in [false, true] {
+            let mut s = open_get(false);
+            s.ingest(3, TRAILED, &mut Fixed::new(&mut [0; 16])).unwrap();
+            if handover {
+                let next = post("/stream", 2);
+                call_into(&mut s, 4, &emit(0, HEAD, 0, &[&next]), &mut Reply::new()).unwrap();
+            }
+            let mut out = Reply::new();
+            s.emit(5, 1, cancel, (500, 0), &[], &mut out).unwrap();
+            s.timer(6, &mut out).unwrap();
+            assert!(records(out.as_bytes())
+                .iter()
+                .all(|(t, _)| *t == tag::WAKE_AT));
+        }
+    }
+}
+
+#[test]
+fn http10_handover_respects_explicit_close_in_a_connection_list() {
+    let mut s = open_get(false);
+    s.ingest(
+        3,
+        b"HTTP/1.0 200 OK\r\nconnection: keep-alive\r\ncontent-length: 0\r\n\r\n",
+        &mut Reply::new(),
+    )
+    .unwrap();
+    let next = head(&[
+        P::Method("POST"),
+        P::Path("/stream"),
+        P::Authority("peer.test"),
+        P::Line("connection", "custom, ClOsE"),
+        P::BodyLen(2),
+    ]);
+    let mut out = Reply::new();
+    call_into(&mut s, 4, &emit(0, HEAD, 0, &[&next]), &mut out).unwrap();
+    s.emit(5, 2, BODY | END, (0, 0), &[b"ok"], &mut out)
+        .unwrap();
+    let wire = crate::common::written(&records(out.as_bytes()));
+    let request = String::from_utf8(wire).unwrap().to_ascii_lowercase();
+    assert!(
+        request.starts_with("post /stream http/1.0\r\n"),
+        "{request}"
+    );
+    assert!(request.contains("connection: custom, close\r\n"));
+    assert!(!request.contains("keep-alive"), "{request}");
+}
+
+#[test]
+fn deferred_request_end_keeps_its_control_slot_after_request_retirement() {
+    let get = whole(&req("GET", "/"));
+    let mut s = ClientSession::begin("", false, Settings::default(), 1, &mut Reply::new()).unwrap();
+    let mut full = Reply::new();
+    call_into(&mut s, 2, &get, &mut full).unwrap();
+    let mut room = vec![0; full.as_bytes().len() - 24];
+    let mut s = ClientSession::begin("", false, Settings::default(), 1, &mut Reply::new()).unwrap();
+    let mut out = Fixed::new(&mut room);
+    call_into(&mut s, 2, &get, &mut out).unwrap();
+    assert!(!records(out.as_bytes()).iter().any(|r| r.0 == tag::WIRE_END));
+    s.ingest(
+        3,
+        b"HTTP/1.1 204 No Content\r\n\r\n",
+        &mut Fixed::new(&mut [0; 16]),
+    )
+    .unwrap();
+    // A status-only head fits exactly, but the pending MemIo end still needs a wake.
+    let mut room = [0; 40];
+    let mut retry = Fixed::new(&mut room);
+    let err = s.timer(4, &mut retry).unwrap_err();
+    assert_eq!(err.code(), busbar_plugin_sdk::fail::failed::F_LIMIT);
+    assert!(retry.as_bytes().is_empty());
+    let mut out = Reply::new();
+    s.timer(5, &mut out).unwrap();
+    let tags: Vec<_> = records(out.as_bytes()).iter().map(|r| r.0).collect();
+    assert_eq!(tags, [tag::STREAM_HEAD, tag::WIRE_END]);
+}
+
+#[test]
+fn request_wire_retry_requires_room_for_the_deadline() {
+    for hyper in [false, true] {
+        let mut out = Reply::new();
+        let mut s = if hyper {
+            ClientSession::begin_hyper_only("", false, Settings::default(), 1, &mut out)
+        } else {
+            ClientSession::begin("", false, Settings::default(), 1, &mut out)
+        }
+        .unwrap();
+        let get = whole(&req("GET", "/"));
+        call_into(&mut s, 2, &get, &mut Fixed::new(&mut [0; 32])).unwrap();
+        let mut room = [0; 32];
+        let err = s.timer(3, &mut Fixed::new(&mut room)).unwrap_err();
+        assert_eq!(err.code(), busbar_plugin_sdk::fail::failed::F_LIMIT);
+    }
+}

@@ -36,3 +36,22 @@ fn plugin_graph_respects_the_logic_crates_dev_edges() {
         assert!(graph["hyper"].contains("h2"));
     }
 }
+
+#[test]
+fn dotted_dependency_properties_belong_to_the_package() {
+    let manifest = r#"
+        [dependencies]
+        bytes.workspace = true
+        "alias" . version = "1"
+        "alias".package = "actual"
+        [target.'cfg(unix)'.build-dependencies]
+        'builder'.workspace = true
+        [dev-dependencies]
+        url.workspace = true
+        bytes.features = ["std"]
+    "#;
+    let mut expected = BTreeSet::from(["actual".into(), "builder".into(), "bytes".into()]);
+    assert_eq!(parse_manifest_deps(manifest, false), expected);
+    expected.insert("url".into());
+    assert_eq!(parse_manifest_deps(manifest, true), expected);
+}

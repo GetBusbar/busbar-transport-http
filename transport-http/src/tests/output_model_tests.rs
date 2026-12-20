@@ -1373,3 +1373,120 @@ fn reset_overtakes_a_length_complete_end_still_behind_wire_bytes() {
         assert_eq!(s.streams(), 0);
     }
 }
+
+#[test]
+fn reset_discards_the_unsent_suffix_of_final_h2_data() {
+    let mut s = Served::begin("h2");
+    let mut opening = H2_OPENING.to_vec();
+    opening.extend(h2_frame(4, 0, 0, &[0, 4, 0, 0, 0, 1]));
+    opening.extend(h2_get(1));
+    for part in opening.chunks(5) {
+        s.ingest(part);
+    }
+    s.emit(
+        1,
+        piece::HEAD | piece::BODY | piece::END,
+        0,
+        &[status(200, &[]).as_bytes(), b"last"],
+    );
+    assert_eq!(frame_payloads(s.host.wire(), 0, 1), [b"l".to_vec()]);
+    assert!(s.host.ending(1).is_none());
+    s.emit(1, piece::RESET, 7, &[]);
+    s.ingest(&h2_frame(8, 0, 1, &32u32.to_be_bytes()));
+    s.timer();
+    assert_eq!(frame_payloads(s.host.wire(), 0, 1), [b"l".to_vec()]);
+    assert_eq!(
+        frame_payloads(s.host.wire(), 3, 1),
+        [7u32.to_be_bytes().to_vec()]
+    );
+    assert_eq!(s.host.ending(1).unwrap().how, END_FAILED);
+    assert_eq!(s.session.streams(), 0);
+}
+
+#[test]
+fn refusal_while_h2_data_waits_for_credit_preserves_internal_error() {
+    use busbar_plugin_sdk::kinds::transport::transport::E_REFUSE_HEAD_SENT;
+
+    let mut s = zero_window_server();
+    s.emit(
+        1,
+        piece::HEAD | piece::BODY,
+        0,
+        &[status(200, &[]).as_bytes(), b"cut"],
+    );
+    s.emit(1, piece::REFUSE, 500 | E_REFUSE_HEAD_SENT, &[b"fault"]);
+    assert_eq!(
+        frame_payloads(s.host.wire(), 3, 1),
+        [u32::from(h2::Reason::INTERNAL_ERROR).to_be_bytes().to_vec()]
+    );
+    assert_eq!(s.host.ending(1).unwrap().how, END_FAILED);
+    assert_eq!(s.session.streams(), 0);
+}
+
+#[test]
+fn idle_preserves_the_deferred_end_of_a_length_complete_response() {
+    use busbar_plugin_sdk::records::Fixed;
+
+    let mut s = ServerSession::begin("", false, 1, &mut Reply::new()).unwrap();
+    s.ingest(2, HEALTHZ, &mut Reply::new()).unwrap();
+    let head = status(200, &[("content-length", "3")]);
+    s.emit(
+        3,
+        1,
+        piece::HEAD | piece::BODY,
+        (0, 0),
+        &[head.as_bytes(), b"abc"],
+        &mut Reply::new(),
+    )
+    .unwrap();
+    let mut room = [0; 16];
+    s.emit(4, 1, piece::END, (0, 0), &[], &mut Fixed::new(&mut room))
+        .unwrap();
+    s.emit(5, 0, piece::IDLE, (0, 0), &[], &mut Reply::new())
+        .unwrap();
+    let mut out = Reply::new();
+    s.timer(6, &mut out).unwrap();
+    s.timer(7, &mut out).unwrap();
+    let ends: Vec<_> = Answer::new(out.as_bytes())
+        .filter_map(|r| match r.unwrap() {
+            Rec::End(end) => Some((end.stream, end.how)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ends, [(1, END_FLUSH)]);
+}
+
+#[test]
+fn a_wire_retry_too_small_for_the_first_part_and_wake_cannot_spin() {
+    use busbar_plugin_sdk::records::Fixed;
+
+    for hyper in [false, true] {
+        let mut s = ServerSession::begin("", false, 1, &mut Reply::new()).unwrap();
+        if hyper {
+            s = s.hyper_only();
+        }
+        s.ingest(2, HEALTHZ, &mut Reply::new()).unwrap();
+        let head = status(200, &[("content-length", "3")]);
+        s.emit(
+            3,
+            1,
+            piece::HEAD,
+            (0, 0),
+            &[head.as_bytes()],
+            &mut Reply::new(),
+        )
+        .unwrap();
+        let mut room = [0; 32];
+        s.emit(
+            4,
+            1,
+            piece::BODY | piece::END,
+            (0, 0),
+            &[b"abc"],
+            &mut Fixed::new(&mut room),
+        )
+        .unwrap();
+        let err = s.timer(5, &mut Fixed::new(&mut room)).unwrap_err();
+        assert_eq!(err.code(), busbar_plugin_sdk::fail::failed::F_LIMIT);
+    }
+}
