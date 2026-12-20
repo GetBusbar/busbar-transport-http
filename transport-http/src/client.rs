@@ -102,6 +102,9 @@ fn handshaken(hub: &Hub, sender: Option<Sender>) {
     let waiters = {
         let mut st = hub.lock();
         st.over |= sender.is_none();
+        if st.over {
+            st.wake_open();
+        }
         st.sender = sender;
         std::mem::take(&mut st.waiters)
     };
@@ -280,15 +283,30 @@ async fn exchange(
     req: Request<OutBody>,
     timer: MemTimer,
     limit: Duration,
-    credit: bool,
+    h2: bool,
     open: bool,
 ) {
     let (hub, id) = (&*live.hub, live.id);
     let mut sleep = timer.sleep(limit);
+    if h2 {
+        // The head deadline includes time queued for a peer stream slot.
+        // Check it before admission even if SETTINGS arrived on the same tick.
+        let admitted = std::future::poll_fn(|cx| {
+            if sleep.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(Err(RESET_TIMEOUT));
+            }
+            hub.lock().admit(id, cx.waker())
+        })
+        .await;
+        if let Err(code) = admitted {
+            hub.lock().exchanged(id, Some((code, RESET_NOT_PROCESSED)));
+            return;
+        }
+    }
     let done = if open {
-        Some(run(hub, id, req, credit, Some(&mut sleep)).await)
+        Some(run(hub, id, req, h2, Some(&mut sleep)).await)
     } else {
-        within(hub, id, &mut sleep, run(hub, id, req, credit, None)).await
+        within(hub, id, &mut sleep, run(hub, id, req, h2, None)).await
     };
     let (reset, pending_credit) = match done {
         Some(Ok(pending)) => (None, pending),
@@ -341,7 +359,8 @@ impl ClientSession {
         hub.lock().h2 = h2;
         let dial = Dial::new(mio.io(), mio.labels());
         if h2 {
-            let (io, exec, timer) = (mio.io(), crate::hub::H2Exec(hub.clone()), mio.timer());
+            let io = crate::hub::DialIo::new(mio.io(), hub.clone());
+            let (exec, timer) = (crate::hub::H2Exec(hub.clone()), mio.timer());
             let sink = Arc::new(Sink { hub: hub.clone() });
             let task_hub = hub.clone();
             // hyper labels an HTTP/2 request by its wire stream, which is not the number the engine knows.
@@ -352,6 +371,7 @@ impl ClientSession {
                 let mut b = http2::Builder::new(exec);
                 // `adaptive_window(false)` first: `adaptive_window(true)` after the sizes would reset both.
                 b.timer(timer)
+                    .initial_max_send_streams(crate::hub::INITIAL_STREAMS)
                     .labels(sink)
                     .adaptive_window(false)
                     .initial_stream_window_size(H2_SESSION.stream_window)
@@ -394,7 +414,7 @@ impl ClientSession {
         self.hub.lock().adopt_dial(
             self.dial.highest,
             self.dial.no_new,
-            self.dial.no_new_told,
+            self.dial.notice,
             events,
             ends,
             wires,

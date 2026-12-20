@@ -186,61 +186,108 @@ fn extract_quoted_value(text: &str, key: &str) -> Option<String> {
     None
 }
 
-fn parse_manifest_deps(manifest: &str, include_dev: bool) -> BTreeSet<String> {
-    let mut deps = BTreeSet::new();
-    let mut section = DepSection::Other;
-    let mut pending_subtable: Option<String> = None;
-    // Properties of a dotted dependency may be interleaved and package may come last.
-    let mut dotted = BTreeMap::new();
+fn unquote(key: &str) -> &str {
+    key.trim().trim_matches(['"', '\''])
+}
 
+#[derive(Default)]
+struct Dependency {
+    package: Option<String>,
+    inherited: bool,
+}
+
+impl Dependency {
+    fn property(&mut self, key: &str, value: &str) {
+        match unquote(key) {
+            "package" => self.package = Some(unquote(value).to_owned()),
+            "workspace" => self.inherited = value.trim() == "true",
+            _ => {}
+        }
+    }
+}
+
+/// Keep the local name until all properties have been read. The same name
+/// can mean different packages in different target or dependency tables.
+fn declarations(manifest: &str, include_dev: bool, workspace: bool) -> Vec<(String, Dependency)> {
+    let mut deps = Vec::new();
+    let mut table = BTreeMap::<String, Dependency>::new();
+    let mut section = DepSection::Other;
+    let mut subtable = None;
     for raw_line in manifest.lines() {
         let line = raw_line.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
-        }
         if line.starts_with('[') {
-            deps.extend(std::mem::take(&mut dotted).into_values());
-            if let Some(sub) = pending_subtable.take() {
-                deps.insert(sub);
+            deps.extend(std::mem::take(&mut table));
+            let root =
+                line.starts_with("[workspace.dependencies.") || line == "[workspace.dependencies]";
+            (section, subtable) = if workspace == root {
+                classify_section(line, include_dev)
+            } else {
+                (DepSection::Other, None)
+            };
+            if let Some(name) = &subtable {
+                table.entry(name.clone()).or_default();
             }
-            let (next_section, sub_name) = classify_section(line, include_dev);
-            section = next_section;
-            pending_subtable = sub_name;
             continue;
         }
-        match section {
-            DepSection::Other => {}
-            DepSection::Subtable => {
-                if let Some(pkg) = extract_quoted_value(line, "package") {
-                    pending_subtable = Some(pkg);
-                }
-            }
-            DepSection::Table => {
-                if let Some((key, val)) = line.split_once('=') {
-                    if let Some((name, property)) = key.split_once('.') {
-                        let name = name.trim().trim_matches(['"', '\'']);
-                        let package = dotted.entry(name).or_insert_with(|| name.to_owned());
-                        if property.trim().trim_matches(['"', '\'']) == "package" {
-                            val.trim().trim_matches(['"', '\'']).clone_into(package);
-                        }
-                        continue;
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if let Some(name) = &subtable {
+            table
+                .get_mut(name)
+                .expect("dependency subtable")
+                .property(key, value);
+        } else if section == DepSection::Table {
+            let (name, property) = key
+                .split_once('.')
+                .map_or((key, None), |(k, p)| (k, Some(p)));
+            let dep = table.entry(unquote(name).to_owned()).or_default();
+            if let Some(property) = property {
+                dep.property(property, value);
+            } else if let Some(fields) = value
+                .trim()
+                .strip_prefix('{')
+                .and_then(|v| v.strip_suffix('}'))
+            {
+                for field in fields.split(',') {
+                    if let Some((key, val)) = field.split_once('=') {
+                        dep.property(key, val);
                     }
-                    let key_name = key.trim().trim_matches('"').trim_matches('\'');
-                    if key_name.is_empty() {
-                        continue;
-                    }
-                    let real_name =
-                        extract_quoted_value(val, "package").unwrap_or_else(|| key_name.to_owned());
-                    deps.insert(real_name);
                 }
             }
         }
     }
-    deps.extend(dotted.into_values());
-    if let Some(sub) = pending_subtable {
-        deps.insert(sub);
-    }
+    deps.extend(table);
     deps
+}
+
+fn workspace_aliases(workspace: &str) -> BTreeMap<String, String> {
+    declarations(workspace, false, true)
+        .into_iter()
+        .filter_map(|(name, dep)| dep.package.map(|package| (name, package)))
+        .collect()
+}
+
+fn resolved_deps(
+    manifest: &str,
+    include_dev: bool,
+    aliases: &BTreeMap<String, String>,
+) -> BTreeSet<String> {
+    declarations(manifest, include_dev, false)
+        .into_iter()
+        .map(|(name, dep)| {
+            if dep.inherited {
+                aliases.get(&name).cloned().unwrap_or(name)
+            } else {
+                dep.package.unwrap_or(name)
+            }
+        })
+        .collect()
+}
+
+fn parse_manifest_deps(manifest: &str, include_dev: bool) -> BTreeSet<String> {
+    let aliases = workspace_aliases(include_str!("../Cargo.toml"));
+    resolved_deps(manifest, include_dev, &aliases)
 }
 
 fn parse_lockfile_adj(lock_text: &str) -> BTreeMap<String, BTreeSet<String>> {
@@ -306,6 +353,7 @@ fn workspace_graph(
     println!("cargo:rerun-if-changed={}", manifest.display());
     let workspace = fs::read_to_string(&manifest)
         .unwrap_or_else(|e| panic!("read {}: {e}", manifest.display()));
+    let aliases = workspace_aliases(&workspace);
     // This workspace lists literal member paths, one or more per line.
     let mut in_members = false;
     for raw in workspace.lines() {
@@ -330,8 +378,8 @@ fn workspace_graph(
                 .find_map(|line| extract_quoted_value(line, "name"))
                 .unwrap_or_else(|| panic!("missing package name in {}", path.display()));
             if let Some(edges) = graph.get_mut(&name) {
-                let production = parse_manifest_deps(&text, false);
-                for dev_only in parse_manifest_deps(&text, true).difference(&production) {
+                let production = resolved_deps(&text, false, &aliases);
+                for dev_only in resolved_deps(&text, true, &aliases).difference(&production) {
                     edges.remove(dev_only);
                 }
             }

@@ -17,7 +17,9 @@
 //! for that call with a WAKE_AT for "now".
 
 mod flow;
-pub(crate) use flow::Frames;
+mod reset;
+pub(crate) use flow::{Frames, INITIAL_STREAMS};
+pub(crate) use reset::DialIo;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
@@ -443,6 +445,8 @@ struct Stream {
     abandoned: bool,
     /// The dialled response is complete, even if its request sender is still blocked.
     exchanged: bool,
+    /// Holds one peer concurrency slot until both halves finish.
+    admitted: bool,
     /// A peer reset has already been reported to the engine.
     reset_reported: bool,
     /// The engine ended the stream itself (reset, refuse): what its tasks tell from then on is dropped.
@@ -534,10 +538,52 @@ impl Streams {
     }
 }
 
+/// A notice deferred for room still precedes CLOSE, even if the exchange
+/// finished between the first attempt and the retry.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum CloseNotice {
+    #[default]
+    Unsent,
+    Pending,
+    Sent,
+}
+
+impl CloseNotice {
+    pub(crate) fn pending(self) -> bool {
+        self == Self::Pending
+    }
+
+    pub(crate) fn write(
+        &mut self,
+        wire: &mut WireOutput<'_, impl Put>,
+        call: Call,
+        announce: bool,
+        control: bool,
+        fresh_room: bool,
+    ) -> Result<bool, Fail> {
+        if call == Call::Ingest && (self.pending() || (*self == Self::Unsent && announce)) {
+            wire.reserve = control;
+            if records::put_no_new_streams(wire).is_ok() {
+                *self = Self::Sent;
+            } else if self.pending() && fresh_room && !wire.wrote {
+                return Err(Fail::failed_because(
+                    F_LIMIT,
+                    "the answer cannot fit the deferred NO_NEW_STREAMS and control",
+                ));
+            } else {
+                *self = Self::Pending;
+            }
+        }
+        Ok(self.pending())
+    }
+}
+
 pub(crate) struct State {
     events: VecDeque<Event>,
     streams: Streams,
     send: flow::SendWindows,
+    opens: flow::Opens,
+    resets: reset::Resets,
     /// DATA taken during the current synchronous hyper poll, until the next body poll or
     /// the executor takes ownership of the blocked send. MemIo polls one task at a time.
     sending: Option<u64>,
@@ -573,7 +619,7 @@ pub(crate) struct State {
     pub(crate) active: u32,
     /// A dial whose far end takes no new stream (GOAWAY, `connection: close`): told once.
     pub(crate) no_new: bool,
-    no_new_told: bool,
+    notice: CloseNotice,
 }
 
 impl State {
@@ -610,14 +656,14 @@ impl State {
         &mut self,
         highest: u64,
         no_new: bool,
-        no_new_told: bool,
+        notice: CloseNotice,
         events: VecDeque<Event>,
         ends: Vec<WireEnd>,
         wires: Vec<(u64, Wire)>,
     ) {
         self.adopt(highest, events, ends, wires);
         self.no_new |= no_new;
-        self.no_new_told |= no_new_told;
+        self.notice = notice;
     }
 
     /// hyper's connection takes the conn from the fast path (SR6): it numbers after the fast path's streams,
@@ -702,6 +748,7 @@ impl State {
                 abort_reason: None,
                 abandoned: false,
                 exchanged: false,
+                admitted: false,
                 reset_reported: false,
                 quiet: false,
                 live,
@@ -972,6 +1019,12 @@ impl State {
         };
         s.quiet = true;
         s.wire.cancelled = true;
+        if let Some(wire) = s.wire_id.filter(|_| reason != h2::Reason::CANCEL) {
+            self.resets
+                .requested
+                .entry(wire)
+                .or_insert(u32::from(reason));
+        }
         if s.served.is_some() || s.held.is_some() {
             s.abort_reason = Some(reason);
         }
@@ -1042,6 +1095,7 @@ impl State {
             }
         }
         self.active = self.active.saturating_sub(1);
+        self.release_open(stream);
         self.settle(stream);
     }
 
@@ -1179,6 +1233,8 @@ impl Hub {
                 events: VecDeque::new(),
                 streams: Streams::default(),
                 send: flow::SendWindows::default(),
+                opens: flow::Opens::default(),
+                resets: reset::Resets::default(),
                 sending: None,
                 next: FIRST_STREAM,
                 highest: 0,
@@ -1196,7 +1252,7 @@ impl Hub {
                 waiters: Vec::new(),
                 active: 0,
                 no_new: false,
-                no_new_told: false,
+                notice: CloseNotice::default(),
             }),
             exec,
             closing: AtomicBool::new(false),
@@ -1395,6 +1451,7 @@ impl Hub {
             return;
         }
         s.wire.finished = true;
+        st.release_open(id);
         if let Some(label) = st.label_of(id, self.translate.load(Ordering::Acquire)) {
             self.labels.end(label, Ended::Failed(0));
         }
@@ -1580,6 +1637,9 @@ impl hyper::serialization::Labels for Sink {
     }
 
     fn span(&self, stream: u64, payload: bool, len: usize) {
+        if self.hub.translate.load(Ordering::Acquire) {
+            self.hub.lock().resets.encoded += len as u64;
+        }
         self.hub.labels.span(stream, payload, len);
     }
 
@@ -1588,17 +1648,22 @@ impl hyper::serialization::Labels for Sink {
     }
 
     fn end(&self, stream: u64, how: hyper::serialization::End) {
-        let how = match how {
+        let mut how = match how {
             hyper::serialization::End::Flush => Ended::Flush,
             hyper::serialization::End::Shutdown => Ended::Shutdown,
             hyper::serialization::End::Failed(code) => Ended::Failed(code),
         };
         {
             let mut st = self.hub.lock();
-            let id = st.named(stream, self.hub.translate.load(Ordering::Acquire));
+            let translate = self.hub.translate.load(Ordering::Acquire);
+            if let (true, Ended::Failed(code)) = (translate, how) {
+                how = Ended::Failed(st.resets.reason(stream as u32, code));
+            }
+            let id = st.named(stream, translate);
             if let Some(s) = st.streams.get_mut(&id) {
                 s.wire.finished = true;
             }
+            st.release_open(id);
         }
         self.hub.labels.end(stream, how);
     }
@@ -1819,9 +1884,15 @@ pub(crate) fn finish(
         session.put(out)?;
     }
     let mut st = hub.lock();
+    if ran != Ran::BudgetLeft {
+        // The driver drained every runnable cancellation. A peer that had
+        // already closed both halves owes no local RST_STREAM.
+        st.resets.requested.clear();
+    }
     let mut progressed = false;
     if call == Call::Ingest {
         let control = st.over
+            || st.notice.pending()
             || ran == Ran::Closed
             || !st.ends.is_empty()
             || mio.next_wake().is_some()
@@ -1910,16 +1981,13 @@ pub(crate) fn finish(
         left.full || ends_left,
         call == Call::Ingest && !progressed && !waiting,
     )?;
-    // A dial whose far end takes no new stream says so once, where events may be told.
-    let unfinished = waiting || left.full || ends_left;
-    if call == Call::Ingest
-        && !st.no_new_told
-        && !st.over
-        && (st.no_new || st.sender.as_ref().is_some_and(Sender::is_closed))
-    {
-        wire.reserve = unfinished || mio.next_wake().is_some();
-        st.no_new_told = records::put_no_new_streams(&mut wire).is_ok();
-    }
+    let pending = waiting || left.full || ends_left;
+    let announce = !st.over && (st.no_new || st.sender.as_ref().is_some_and(Sender::is_closed));
+    let control = pending || st.over || ran == Ran::Closed || mio.next_wake().is_some();
+    let notice = st
+        .notice
+        .write(&mut wire, call, announce, control, !progressed && !pending)?;
+    let unfinished = pending || notice;
     let over = st.over;
     drop(st);
     drop(discarded);

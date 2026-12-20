@@ -731,7 +731,7 @@ pub(crate) struct Dial {
     over: bool,
     /// The far end takes no new stream (an answer said `connection: close`), and whether that was told.
     pub(crate) no_new: bool,
-    pub(crate) no_new_told: bool,
+    pub(crate) notice: crate::hub::CloseNotice,
     /// The far end's last answer was HTTP/1.0 (hyper then writes the next request as HTTP/1.0).
     pub(crate) v10: bool,
     /// Records owed to the engine that no answer had room for.
@@ -764,7 +764,7 @@ impl Dial {
             eof: false,
             over: false,
             no_new: false,
-            no_new_told: false,
+            notice: crate::hub::CloseNotice::default(),
             v10: false,
             events: Events::default(),
             wire_pending: false,
@@ -1506,6 +1506,7 @@ impl Dial {
         if deferred {
             // MemIo may own an unwritten WIRE_END even after Leaving retired its request.
             let control = self.over
+                || self.notice.pending()
                 || self.ex.is_some()
                 || !self.reqs.is_empty()
                 || !self.ends.is_empty()
@@ -1559,16 +1560,15 @@ impl Dial {
             left.full || ends_left,
             call == Call::Ingest && !progressed && !waiting,
         )?;
-        let unfinished = waiting || left.full || ends_left;
-        wire.reserve = unfinished || self.ex.is_some();
-        if call == Call::Ingest
-            && !self.no_new_told
-            && !self.over
-            && self.no_new
-            && records::put_no_new_streams(&mut wire).is_ok()
-        {
-            self.no_new_told = true;
-        }
+        let pending = waiting || left.full || ends_left;
+        let notice = self.notice.write(
+            &mut wire,
+            call,
+            self.no_new && !self.over,
+            pending || self.over || self.ex.is_some(),
+            !progressed && !pending,
+        )?;
+        let unfinished = pending || notice;
         let closed = self.over && !unfinished && left.held == 0;
         match call {
             Call::Goodbye => {

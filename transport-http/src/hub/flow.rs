@@ -6,15 +6,93 @@
 //! Limit what the body releases to the peer's available credit, keeping any suffix
 //! in OutQueue where RESET can still interrupt it. h2 still validates every frame.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::task::{Poll, Waker};
 
-use super::{State, Stream};
+use super::{State, Stream, RESET_PROTOCOL};
 
 const DEFAULT_WINDOW: i64 = 65_535;
 const SETTINGS: u8 = 4;
 const GOAWAY: u8 = 7;
 const WINDOW_UPDATE: u8 = 8;
+const MAX_CONCURRENT_STREAMS: u16 = 3;
 const INITIAL_WINDOW_SIZE: u16 = 4;
+
+/// Match the initial limit passed to hyper until the first peer SETTINGS.
+pub(crate) const INITIAL_STREAMS: usize = 100;
+
+/// Hyper retains a request (including its HEADERS) when h2 assigns a stream
+/// number but cannot open it yet. Keep the queue on our side of send_request
+/// so dropping the exchange always drops a waiting request.
+#[derive(Default)]
+pub(super) struct Opens {
+    limit: Option<usize>,
+    active: usize,
+    waiting: BTreeSet<u64>,
+}
+
+impl State {
+    pub(crate) fn admit(&mut self, id: u64, waker: &Waker) -> Poll<Result<(), u32>> {
+        if self.over || self.no_new {
+            return Poll::Ready(Err(RESET_PROTOCOL));
+        }
+        let Some(s) = self.streams.get_mut(&id).filter(|s| !s.quiet) else {
+            return Poll::Ready(Err(RESET_PROTOCOL));
+        };
+        let opens = &mut self.opens;
+        if opens.active >= opens.limit.unwrap_or(INITIAL_STREAMS)
+            || opens.waiting.first().is_some_and(|&first| first < id)
+        {
+            opens.waiting.insert(id);
+            super::register_waker(&mut s.reader, waker);
+            return Poll::Pending;
+        }
+        opens.waiting.remove(&id);
+        opens.active += 1;
+        s.admitted = true;
+        self.wake_open();
+        Poll::Ready(Ok(()))
+    }
+
+    pub(crate) fn wake_open(&mut self) {
+        if self.over || self.no_new {
+            for id in std::mem::take(&mut self.opens.waiting) {
+                if let Some(w) = self.streams.get_mut(&id).and_then(|s| s.reader.take()) {
+                    w.wake();
+                }
+            }
+        } else if self.opens.active < self.opens.limit.unwrap_or(INITIAL_STREAMS) {
+            if let Some(w) = self
+                .opens
+                .waiting
+                .first()
+                .and_then(|id| self.streams.get_mut(id))
+                .and_then(|s| s.reader.take())
+            {
+                w.wake();
+            }
+        }
+    }
+
+    /// Both halves count until closed. The engine can still owe receive
+    /// credit after that, or finish the request after an early response.
+    pub(super) fn release_open(&mut self, id: u64) {
+        if !self.h2 || self.h2_server {
+            return;
+        }
+        let mut changed = self.opens.waiting.remove(&id);
+        if let Some(s) = self.streams.get_mut(&id) {
+            if s.admitted && s.exchanged && (s.wire.finished || !s.wire.handed || s.wire.ended) {
+                s.admitted = false;
+                self.opens.active -= 1;
+                changed = true;
+            }
+        }
+        if changed {
+            self.wake_open();
+        }
+    }
+}
 
 pub(super) struct SendWindows {
     pub(super) connection: i64,
@@ -105,8 +183,8 @@ impl State {
     }
 }
 
-/// Read only frame headers and the fixed-size fields that affect send credit.
-/// Retain at most one setting across calls and apply it only at the frame boundary.
+/// Read frame headers and the fixed-size fields that affect send credit and admission.
+/// Keep partial settings across calls and apply them only at the frame boundary.
 #[derive(Default)]
 pub(crate) struct Frames {
     head: [u8; 9],
@@ -115,6 +193,7 @@ pub(crate) struct Frames {
     field: [u8; 6],
     used: usize,
     initial: Option<u32>,
+    concurrent: Option<u32>,
 }
 
 impl Frames {
@@ -149,7 +228,18 @@ impl Frames {
             let [_, _, _, _, _, a, b, c, d] = self.head;
             let stream = u32::from_be_bytes([a, b, c, d]) & 0x7fff_ffff;
             match kind {
-                SETTINGS if stream == 0 && self.used == 0 => {
+                SETTINGS if stream == 0 && self.used == 0 && self.head[4] & 1 == 0 => {
+                    if client {
+                        // Omission in the first SETTINGS means unlimited. Later
+                        // omissions and acknowledgements leave the limit alone.
+                        state.opens.limit = Some(
+                            self.concurrent
+                                .map(|n| n as usize)
+                                .or(state.opens.limit)
+                                .unwrap_or(usize::MAX),
+                        );
+                        state.wake_open();
+                    }
                     if let Some(size) = self.initial {
                         state.set_initial_window(i64::from(size));
                     }
@@ -160,12 +250,16 @@ impl Frames {
                     state.window_update(stream, i64::from(delta), client);
                 }
                 // Report GOAWAY on this ingest, before hyper polls the next dial request.
-                GOAWAY if client => state.no_new = true,
+                GOAWAY if client => {
+                    state.no_new = true;
+                    state.wake_open();
+                }
                 _ => {}
             }
             self.have = 0;
             self.used = 0;
             self.initial = None;
+            self.concurrent = None;
         }
     }
 
@@ -177,8 +271,11 @@ impl Frames {
             bytes = &bytes[n..];
             if self.used == self.field.len() {
                 let [hi, lo, a, b, c, d] = self.field;
-                if u16::from_be_bytes([hi, lo]) == INITIAL_WINDOW_SIZE {
-                    self.initial = Some(u32::from_be_bytes([a, b, c, d]));
+                let value = u32::from_be_bytes([a, b, c, d]);
+                match u16::from_be_bytes([hi, lo]) {
+                    INITIAL_WINDOW_SIZE => self.initial = Some(value),
+                    MAX_CONCURRENT_STREAMS => self.concurrent = Some(value),
+                    _ => {}
                 }
                 self.used = 0;
             }
