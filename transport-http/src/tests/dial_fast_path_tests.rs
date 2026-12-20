@@ -1743,3 +1743,34 @@ fn a_blocked_no_new_streams_retries_immediately_even_if_the_exchange_closes() {
         }
     }
 }
+
+#[test]
+fn completed_requests_must_match_their_declared_body_length_before_opening() {
+    for hyper in [false, true] {
+        let mut out = Reply::new();
+        let mut s = if hyper {
+            ClientSession::begin_hyper_only("", false, Settings::default(), 1, &mut out)
+        } else {
+            ClientSession::begin("", false, Settings::default(), 1, &mut out)
+        }
+        .unwrap();
+        let head = post("/p", 2);
+        for request in [
+            whole(&head),
+            emit(0, HEAD, SH_END_STREAM, &[&head]),
+            emit(0, HEAD | BODY | END, 0, &[&head, b"x"]),
+            emit(0, HEAD | BODY | END, 0, &[&head, b"xyz"]),
+        ] {
+            let mut answer = Reply::new();
+            let err = call_into(&mut s, 2, &request, &mut answer).unwrap_err();
+            assert_eq!(err.code(), busbar_plugin_sdk::fail::refused::R_INVALID);
+            assert!(answer.as_bytes().is_empty());
+        }
+        let valid = emit(0, HEAD | BODY | END, 0, &[&head, b"ok"]);
+        let mut answer = Reply::new();
+        call_into(&mut s, 3, &valid, &mut answer).unwrap();
+        assert!(records(answer.as_bytes())
+            .iter()
+            .any(|(tag, _)| *tag == tag::STREAM_OPENED));
+    }
+}
