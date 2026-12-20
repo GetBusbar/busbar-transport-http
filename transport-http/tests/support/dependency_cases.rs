@@ -22,9 +22,7 @@ fn scratch_workspace() -> Scratch {
 
 fn check_app(root: &Path, lock: &str, include_dev: bool) {
     let graph = workspace_graph(root, lock, include_dev);
-    let manifest = fs::read_to_string(root.join("app/Cargo.toml")).unwrap();
-    let direct = parse_manifest_deps(&manifest, include_dev);
-    check_lockfile_graph("app", &direct, &graph);
+    check_lockfile_graph(&PackageKey::local("app".into(), "1.0.0".into()), &graph);
 }
 
 fn assert_banned(root: &Path, lock: &str, include_dev: bool, chain: &str) {
@@ -130,6 +128,23 @@ fn dev_alias_does_not_add_an_older_helpers_dependencies_to_production() {
 }
 
 #[test]
+fn shared_package_requirements_preserve_compatible_production_versions() {
+    for (req, yes, no) in [
+        ("2", "2.4.1", "1.9.9"),
+        ("^0.2", "0.2.7", "0.3.0"),
+        ("=1.2.3", "1.2.3+build", "1.2.4"),
+        ("=2.0.0-rc.1", "2.0.0-rc.1", "1.0.0"),
+        ("~1.2", "1.2.4", "1.3.0"),
+        ("1.*", "1.3.0", "2.0.0"),
+        (">=1.5, <2", "1.6.0", "2.0.0"),
+    ] {
+        assert!(permits_version(Some(req), yes), "{req} should permit {yes}");
+        assert!(!permits_version(Some(req), no), "{req} should exclude {no}");
+    }
+    assert!(permits_version(None, "2.0.0"));
+}
+
+#[test]
 fn transitive_edge_selects_only_the_locked_helper_version() {
     let root = scratch_workspace();
     fs::write(root.0.join("Cargo.toml"), "[workspace]\nmembers = ['app']").unwrap();
@@ -167,7 +182,7 @@ fn transitive_edge_selects_only_the_locked_helper_version() {
 #[test]
 fn leading_bom_preserves_the_first_manifest_table() {
     let member = "\u{feff}[package]\r\nname = 'member'\r\n";
-    assert_eq!(package_name(member).as_deref(), Some("member"));
+    assert_eq!(member_key(member, None).name, "member");
     let root = "\u{feff}[workspace]\nmembers = ['member']";
     assert_eq!(workspace_members(root), ["member"]);
     let deps = "\u{feff}[dependencies]\nring = '0.17'";
@@ -178,12 +193,15 @@ fn leading_bom_preserves_the_first_manifest_table() {
 #[should_panic(expected = "app -> busbar-transport-http -> url -> ring")]
 fn pruning_member_dev_edges_preserves_external_production_paths() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-    // Both url and serde_json are dev-only for the local member. Only url
-    // is also a production dependency of the registry package.
+    // Even the same version can come from a different source.
     let lock = r#"
         [[package]]
-        name = "busbar-transport-http"
+        name = "app"
         version = "1.0.0"
+        dependencies = ["busbar-transport-http 1.6.0 (registry+https://github.com/rust-lang/crates.io-index)"]
+        [[package]]
+        name = "busbar-transport-http"
+        version = "1.6.0"
         source = "registry+https://github.com/rust-lang/crates.io-index"
         dependencies = ["url"]
         [[package]]
@@ -192,12 +210,19 @@ fn pruning_member_dev_edges_preserves_external_production_paths() {
         dependencies = ["url", "serde_json"]
         [[package]]
         name = "url"
+        version = "2.5.0"
         dependencies = ["ring"]
+        [[package]]
+        name = "serde_json"
+        version = "1.0.0"
+        [[package]]
+        name = "ring"
+        version = "0.17.0"
     "#;
     let graph = workspace_graph(root, lock, false);
-    assert!(!graph["busbar-transport-http"].contains("serde_json"));
-    let direct = BTreeSet::from(["busbar-transport-http".into()]);
-    check_lockfile_graph("app", &direct, &graph);
+    let local = PackageKey::local("busbar-transport-http".into(), "1.6.0".into());
+    assert!(graph[&local].is_empty());
+    check_lockfile_graph(&PackageKey::local("app".into(), "1.0.0".into()), &graph);
 }
 
 #[test]
@@ -218,7 +243,7 @@ fn escaped_dependency_names_resolve_before_policy_and_graph_checks() {
 hyper\
               -rustls"""
     "#;
-    let deps = resolved_deps(manifest, false, &workspace_aliases(root));
+    let deps = resolved_deps(manifest, false, &workspace_dependencies(root));
     assert_eq!(
         deps,
         BTreeSet::from([
@@ -271,6 +296,7 @@ fn workspace_graph_uses_only_workspace_members_and_package_names() {
                     name = "wrong"
                     '''
                     "name" = '{name}'
+                    version = "1.0.0"
                     [dependencies]
                     shared = "1"
                     [dev-dependencies]
@@ -284,14 +310,24 @@ fn workspace_graph_uses_only_workspace_members_and_package_names() {
     let lock = r#"
         [[package]]
         name = "first"
+        version = "1.0.0"
         dependencies = ["shared", "ring"]
         [[package]]
         name = "second"
+        version = "1.0.0"
         dependencies = ["shared", "ring"]
+        [[package]]
+        name = "shared"
+        version = "1.0.0"
+        [[package]]
+        name = "ring"
+        version = "0.17.0"
     "#;
     let graph = workspace_graph(&root.0, lock, false);
     for name in ["first", "second"] {
-        assert_eq!(graph[name], BTreeSet::from(["shared".into()]));
+        let key = PackageKey::local(name.into(), "1.0.0".into());
+        let shared = PackageKey::local("shared".into(), "1.0.0".into());
+        assert_eq!(graph[&key], BTreeSet::from([shared]));
     }
 }
 
@@ -319,14 +355,18 @@ fn plugin_graph_respects_the_logic_crates_dev_edges() {
     let lock = fs::read_to_string(root.join("Cargo.lock")).unwrap();
     for dev in [false, true] {
         let graph = workspace_graph(root, &lock, dev);
-        let plugin = &graph["busbar-transport-http-plugin"];
-        assert!(plugin.contains("busbar-transport-http"));
-        let logic = &graph["busbar-transport-http"];
-        assert!(logic.contains("hyper"));
+        let has_edge = |from: &str, to: &str| {
+            graph
+                .iter()
+                .any(|(key, deps)| key.name == from && deps.iter().any(|dep| dep.name == to))
+        };
+        let logic = "busbar-transport-http";
+        assert!(has_edge("busbar-transport-http-plugin", logic));
+        assert!(has_edge(logic, "hyper"));
         for name in ["url", "serde_json"] {
-            assert_eq!(logic.contains(name), dev, "{name}");
+            assert_eq!(has_edge(logic, name), dev, "{name}");
         }
-        assert!(graph["hyper"].contains("h2"));
+        assert!(has_edge("hyper", "h2"));
     }
 }
 
@@ -389,7 +429,7 @@ fn root_dotted_keys_preserve_dependency_kind_and_workspace_aliases() {
     let root = r#"workspace.dependencies.alias.package = "actual""#;
     let member = "dependencies.alias.workspace = true";
     assert_eq!(
-        resolved_deps(member, false, &workspace_aliases(root)),
+        resolved_deps(member, false, &workspace_dependencies(root)),
         BTreeSet::from(["actual".into()])
     );
 }
@@ -429,7 +469,7 @@ fn inline_dependency_containers_resolve_each_edge_and_alias() {
         [package.metadata]
         dependencies = { ignored = "1" }
     "#;
-    let aliases = workspace_aliases(root);
+    let aliases = workspace_dependencies(root);
     let mut expected = BTreeSet::from([
         "ring".into(),
         "sha2".into(),
