@@ -134,6 +134,11 @@ fn shared_package_requirements_preserve_compatible_production_versions() {
         ("^0.2", "0.2.7", "0.3.0"),
         ("=1.2.3", "1.2.3+build", "1.2.4"),
         ("=2.0.0-rc.1", "2.0.0-rc.1", "1.0.0"),
+        (">=1, <2", "1.9.0+build-1", "2.0.0-rc.1"),
+        ("*", "1.2.3", "1.2.3-beta"),
+        (">=1.2.3-alpha, <2", "1.2.3-beta", "1.2.4-beta"),
+        (">=2.0.0-rc.2, <2.0.0", "2.0.0-rc.10", "2.0.0-rc.1"),
+        ("=2.0.0-rc.1", "2.0.0-rc.1+build", "2.0.0"),
         ("~1.2", "1.2.4", "1.3.0"),
         ("1.*", "1.3.0", "2.0.0"),
         (">=1.5, <2", "1.6.0", "2.0.0"),
@@ -142,6 +147,155 @@ fn shared_package_requirements_preserve_compatible_production_versions() {
         assert!(!permits_version(Some(req), no), "{req} should exclude {no}");
     }
     assert!(permits_version(None, "2.0.0"));
+    assert!(permits_version(None, "2.0.0-rc.1"));
+}
+
+#[test]
+fn prerelease_dev_alias_stays_out_of_a_stable_production_range() {
+    let root = scratch_workspace();
+    fs::write(root.0.join("Cargo.toml"), "[workspace]\nmembers = ['app']").unwrap();
+    fs::create_dir(root.0.join("app")).unwrap();
+    fs::write(
+        root.0.join("app/Cargo.toml"),
+        r#"
+            [package]
+            name = "app"
+            version = "1.0.0"
+            [dependencies]
+            helper = ">=1, <2"
+            [dev-dependencies]
+            preview = { package = "helper", version = "=2.0.0-rc.1" }
+        "#,
+    )
+    .unwrap();
+    let lock = r#"
+        [[package]]
+        name = "app"
+        version = "1.0.0"
+        dependencies = ["helper 1.9.0", "helper 2.0.0-rc.1"]
+        [[package]]
+        name = "helper"
+        version = "1.9.0"
+        source = "registry+https://example.org/index"
+        [[package]]
+        name = "helper"
+        version = "2.0.0-rc.1"
+        source = "registry+https://example.org/index"
+        dependencies = ["ring"]
+        [[package]]
+        name = "ring"
+        version = "0.17.0"
+    "#;
+    check_app(&root.0, lock, false);
+    assert_banned(&root.0, lock, true, "app -> helper -> ring");
+}
+
+#[test]
+fn same_version_aliases_keep_only_the_production_source() {
+    let root = scratch_workspace();
+    fs::write(
+        root.0.join("Cargo.toml"),
+        r#"
+            [workspace]
+            members = ["app"]
+            [workspace.dependencies]
+            local = { package = "helper", path = "../helper", version = "1" }
+            remote = { package = "helper", git = "https://example.org/helper" }
+            published = { package = "helper", version = "1" }
+        "#,
+    )
+    .unwrap();
+    fs::create_dir(root.0.join("app")).unwrap();
+    let lock = r#"
+        [[package]]
+        name = "app"
+        version = "1.0.0"
+        dependencies = [
+            "helper 1.0.0",
+            "helper 1.0.0 (git+https://example.org/helper)",
+            "helper 1.0.0 (registry+https://example.org/index)",
+        ]
+        [[package]]
+        name = "helper"
+        version = "1.0.0"
+        [[package]]
+        name = "helper"
+        version = "1.0.0"
+        source = "git+https://example.org/helper#abc"
+        [[package]]
+        name = "helper"
+        version = "1.0.0"
+        source = "registry+https://example.org/index"
+        dependencies = ["ring"]
+        [[package]]
+        name = "ring"
+        version = "0.17.0"
+    "#;
+    let app = PackageKey::local("app".into(), "1.0.0".into());
+    for (prod, dev, other, source) in [
+        ("local", "remote", "published", None),
+        (
+            "remote",
+            "published",
+            "local",
+            Some("git+https://example.org/helper#abc"),
+        ),
+        (
+            "published",
+            "local",
+            "remote",
+            Some("registry+https://example.org/index"),
+        ),
+    ] {
+        fs::write(
+            root.0.join("app/Cargo.toml"),
+            format!(
+                r#"
+                    [package]
+                    name = "app"
+                    version = "1.0.0"
+                    [build-dependencies]
+                    {prod}.workspace = true
+                    [dev-dependencies]
+                    {dev}.workspace = true
+                    {other}.workspace = true
+                "#
+            ),
+        )
+        .unwrap();
+        let graph = workspace_graph(&root.0, lock, false);
+        assert_eq!(graph[&app].len(), 1, "{prod}");
+        assert_eq!(graph[&app].first().unwrap().source.as_deref(), source);
+        if prod == "published" {
+            assert_banned(&root.0, lock, false, "app -> helper -> ring");
+        } else {
+            check_app(&root.0, lock, false);
+        }
+        assert_banned(&root.0, lock, true, "app -> helper -> ring");
+    }
+}
+
+#[test]
+fn unrelated_lock_tables_cannot_supply_package_fields() {
+    let app = PackageKey::local("app".into(), "1.0.0".into());
+    for header in ["[[patch.unused]]", "[metadata]"] {
+        let lock = format!(
+            r#"
+                [[package]]
+                name = "app"
+                version = "1.0.0"
+                {header}
+                name = "unused"
+                version = "2.0.0"
+                source = "git+https://example.org/unused#abc"
+                dependencies = ["app"]
+            "#
+        );
+        let graph = parse_lockfile_adj(&lock);
+        assert_eq!(graph.len(), 1);
+        assert!(graph[&app].is_empty(), "{header}");
+        check_lockfile_graph(&app, &graph);
+    }
 }
 
 #[test]
