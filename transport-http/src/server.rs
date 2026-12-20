@@ -1216,22 +1216,29 @@ impl ServerSession {
                     .next()
                     .ok_or_else(|| invalid("a piece that carries bytes has no entry"))
             };
+            let head = (pieces & piece::HEAD != 0).then(&mut next).transpose()?;
+            let body = (pieces & piece::BODY != 0).then(&mut next).transpose()?;
+            let trailers = (pieces & piece::TRAILERS != 0)
+                .then(|| wire::read_pairs(next()?))
+                .transpose()?;
             // `arg` is the head's flags only when no BODY travels with it (then it is the body's
             // message flags). A head is the whole message when it travels with END and nothing
             // between, or alone under END_STREAM: the engine stating the end with the head, which is
             // its END piece said the older way.
             let whole = pieces == (piece::HEAD | piece::END)
                 || (pieces == piece::HEAD && arg & END_STREAM != 0);
-            if pieces & piece::HEAD != 0 {
-                if let Some(protocol) = self.head(stream, whole, next()?)? {
+            if let Some(head) = head {
+                if let Some(protocol) = self.head(stream, whole, head)? {
                     return self.hand_over(&protocol, out);
                 }
             }
-            if pieces & piece::BODY != 0 && self.hub.queue(stream, next()?, u64::MAX)? {
-                out.full(stream)?;
+            if let Some(body) = body {
+                if self.hub.queue(stream, body, u64::MAX)? {
+                    out.full(stream)?;
+                }
             }
-            if pieces & piece::TRAILERS != 0 {
-                self.hub.trailers(stream, wire::read_pairs(next()?)?)?;
+            if let Some(trailers) = trailers {
+                self.hub.trailers(stream, trailers)?;
             }
             if pieces & piece::END != 0 || whole {
                 self.hub.end(stream)?;
@@ -1311,18 +1318,21 @@ impl ServerSession {
                 .next()
                 .ok_or_else(|| invalid("a piece that carries bytes has no entry"))
         };
+        let head_bytes = (pieces & piece::HEAD != 0).then(&mut next).transpose()?;
+        let body_bytes = (pieces & piece::BODY != 0).then(&mut next).transpose()?;
+        let trailers = (pieces & piece::TRAILERS != 0)
+            .then(|| wire::read_pairs(next()?))
+            .transpose()?;
         let whole = pieces == (piece::HEAD | piece::END)
             || (pieces == piece::HEAD && arg & END_STREAM != 0);
         let mut head: &[u8] = &[];
-        if pieces & piece::HEAD != 0 {
-            let bytes = next()?;
+        if let Some(bytes) = head_bytes {
             if self.fast.head(stream, whole, bytes)? {
                 head = bytes;
             }
         }
         let mut body = None;
-        if pieces & piece::BODY != 0 {
-            let bytes = next()?;
+        if let Some(bytes) = body_bytes {
             let (full, taken) = self.fast.queue(stream, bytes)?;
             if full {
                 out.full(stream)?;
@@ -1331,8 +1341,8 @@ impl ServerSession {
                 body = Some(bytes);
             }
         }
-        if pieces & piece::TRAILERS != 0 {
-            self.fast.trailers(stream, next()?)?;
+        if let Some(trailers) = trailers {
+            self.fast.trailers(stream, trailers)?;
         }
         if pieces & piece::END != 0 || whole {
             self.fast.end(stream)?;
