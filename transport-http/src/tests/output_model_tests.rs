@@ -689,6 +689,116 @@ fn cancelled_or_expired_h2_opens_never_reach_the_peer() {
     }
 }
 
+fn queued_h2_requests(count: usize) -> (Dialled, Vec<u64>) {
+    let mut d = Dialled::begin("h2");
+    d.ingest(&max_streams(0));
+    let head = messages_head(8, 0, None);
+    let ids = (0..count)
+        .map(|_| {
+            d.open(piece::HEAD | piece::END, &[head.as_bytes()], &[8])
+                .unwrap()
+        })
+        .collect();
+    (d, ids)
+}
+
+#[test]
+fn lowering_the_limit_at_a_poll_boundary_keeps_unwritten_heads_cancellable() {
+    let (mut d, ids) = queued_h2_requests(200);
+    // One run admits a burst but runs out of polls between tasks. Hyper can
+    // already have assigned the next wire ID without writing its HEADERS.
+    d.ingest(&max_streams(200));
+    let written = ids
+        .iter()
+        .take_while(|&&id| d.host.ending(id).is_some())
+        .count();
+    assert!(written > 0 && written < ids.len());
+    d.ingest(&max_streams(0));
+    for &id in &ids[written..] {
+        let mut out = Reply::new();
+        d.now += 1;
+        d.session
+            .emit(d.now, id, piece::RESET, (0, 0), &[], &mut out)
+            .unwrap();
+        d.host.answer(out.as_bytes()).unwrap();
+    }
+    d.ingest(&max_streams(200));
+    d.pump();
+    for &id in &ids[written..] {
+        assert_eq!(d.host.ending(id).unwrap().how, END_FAILED);
+    }
+    let next_wire = 2 * written as u32 + 1;
+    assert!(frame_payloads(d.host.wire(), 1, next_wire).is_empty());
+    assert!(frame_payloads(d.host.wire(), 3, next_wire).is_empty());
+}
+
+#[test]
+fn eof_drains_all_queued_h2_exchanges_before_close() {
+    use busbar_plugin_sdk::memio::records::tag;
+    use std::collections::BTreeSet;
+
+    let (mut d, ids) = queued_h2_requests(crate::hub::RUN_BUDGET as usize + 40);
+    let mut resets = BTreeSet::new();
+    let mut out = d.ingest(&[]);
+    for _ in 0..4 {
+        let mut immediate = false;
+        for rec in Answer::new(out.as_bytes()) {
+            match rec.unwrap() {
+                Rec::Reset(r) => {
+                    assert_eq!(r.flags, RESET_NOT_PROCESSED);
+                    assert!(resets.insert(r.stream));
+                }
+                Rec::Other(tag::WAKE_AT, bytes) => {
+                    immediate = crate::common::stream(bytes) == d.now;
+                }
+                Rec::Close(_) => {
+                    assert_eq!(resets, ids.iter().copied().collect());
+                    for id in ids {
+                        assert_eq!(d.host.ending(id).unwrap().how, END_FAILED);
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+        assert!(immediate, "unfinished exchanges need another poll");
+        d.now += 1;
+        out = Reply::new();
+        d.session.timer(d.now, &mut out).unwrap();
+        d.host.answer(out.as_bytes()).unwrap();
+    }
+    panic!("EOF never closed the connection");
+}
+
+#[test]
+fn h2_connect_refusals_use_the_peer_stream_even_across_gaps() {
+    for alpn in ["h2", ""] {
+        let mut s = Served::begin(alpn);
+        let mut opening = H2_OPENING.to_vec();
+        opening.extend(h2_get(1));
+        for id in [3, 9] {
+            opening.extend(h2_frame(1, 4, id, b"\x42\x07CONNECT\x41\x04test"));
+        }
+        let split = opening.len() - 7;
+        let mut heads = Vec::new();
+        for bytes in [&opening[..split], &opening[split..]] {
+            let out = s.ingest(bytes);
+            heads.extend(
+                Answer::new(out.as_bytes()).filter_map(|rec| match rec.unwrap() {
+                    Rec::Head { stream, .. } => Some(stream),
+                    _ => None,
+                }),
+            );
+        }
+        assert_eq!(heads, [1, 3, 9]);
+        for id in [3, 9] {
+            s.emit(id, piece::REFUSE, 403, &[b"denied"]);
+            assert_eq!(s.host.ending(id).unwrap().how, END_FLUSH);
+            assert_eq!(frame_payloads(s.host.wire(), 1, id as u32).len(), 1);
+        }
+    }
+}
+
 #[test]
 fn a_saturated_h2_dial_releases_one_queued_request_per_free_slot() {
     let mut d = Dialled::begin("h2");

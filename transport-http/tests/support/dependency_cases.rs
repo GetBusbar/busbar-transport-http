@@ -79,3 +79,45 @@ fn inherited_aliases_use_lockfile_names_only_on_workspace_edges() {
     let dev_only: Vec<_> = all.difference(&prod).map(String::as_str).collect();
     assert_eq!(dev_only, ["serde_yaml_ng"]);
 }
+
+#[test]
+fn root_dotted_keys_preserve_dependency_kind_and_workspace_aliases() {
+    let manifest = r#"
+        dependencies.serde_yaml.workspace = true
+        build-dependencies.tool.package = "builder"
+        target.'cfg(unix)'.dependencies.tool.package = "runtime"
+        dev-dependencies.tool.package = "test-only"
+        package.metadata.dependencies.ignored = "1"
+    "#;
+    let mut expected = BTreeSet::from(["serde_yaml_ng".into(), "builder".into(), "runtime".into()]);
+    assert_eq!(parse_manifest_deps(manifest, false), expected);
+    expected.insert("test-only".into());
+    assert_eq!(parse_manifest_deps(manifest, true), expected);
+    let root = r#"workspace.dependencies.alias.package = "actual""#;
+    let member = "dependencies.alias.workspace = true";
+    assert_eq!(
+        resolved_deps(member, false, &workspace_aliases(root)),
+        BTreeSet::from(["actual".into()])
+    );
+}
+
+#[test]
+fn inline_tables_keep_aliases_on_both_sides_of_multiline_arrays() {
+    let manifest = r#"
+        [dependencies]
+        foo = { package = "ring", features = [
+            "std", # ] }
+        ] }
+        serde_yaml = { features = [
+            "feature",
+        ], workspace = true }
+        [dev-dependencies]
+        bar = { features = [
+            "std",
+        ], package = "sha2" }
+    "#;
+    let mut expected = BTreeSet::from(["ring".into(), "serde_yaml_ng".into()]);
+    assert_eq!(parse_manifest_deps(manifest, false), expected);
+    expected.insert("sha2".into());
+    assert_eq!(parse_manifest_deps(manifest, true), expected);
+}
