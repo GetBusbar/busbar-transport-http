@@ -2085,3 +2085,49 @@ fn h2_upload_blocked_after_an_early_response_is_cancelled_without_credit() {
     wire.extend(written(&timer_at(&mut s, 7)));
     assert_body_reset(&wire, h2::Reason::CANCEL);
 }
+
+#[test]
+fn server_malformed_trailers_with_a_head_leave_the_response_retryable() {
+    for hyper in [false, true] {
+        let mut s = accepted(1);
+        if hyper {
+            s = s.hyper_only();
+        }
+        assert_eq!(heads(&ingest(&mut s, 2, GET)), [(1, true)]);
+        let head = status(200, &[]);
+        let mut out = Reply::new();
+        let err = s
+            .emit(
+                3,
+                1,
+                E_HEAD | E_BODY | piece::TRAILERS | E_END,
+                (0, 0),
+                &[head.as_bytes(), b"ok", b"bad"],
+                &mut out,
+            )
+            .expect_err("invalid trailers must fail before committing head");
+        assert_eq!(
+            err.code(),
+            busbar_plugin_sdk::fail::refused::R_INVALID,
+            "hyper={hyper}"
+        );
+        assert!(out.as_bytes().is_empty(), "hyper={hyper}");
+
+        let mut retry_out = Reply::new();
+        s.emit(
+            4,
+            1,
+            E_HEAD | E_BODY | E_END,
+            (0, 0),
+            &[head.as_bytes(), b"ok"],
+            &mut retry_out,
+        )
+        .expect("retry after malformed trailers must not conflict");
+        let wire = written(&read(&retry_out));
+        assert!(
+            wire.starts_with(b"HTTP/1.1 200"),
+            "hyper={hyper} wire={:?}",
+            String::from_utf8_lossy(&wire)
+        );
+    }
+}

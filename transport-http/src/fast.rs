@@ -32,7 +32,6 @@ use zeroize::Zeroize;
 
 use crate::h1::{self, BodyLen, Enc, HeadLines, LineSet, Lines, RefusalLines};
 use crate::hub::{Call, Event, Wire, FIRST_STREAM, HIGH_WATER, RESET_CANCEL};
-use crate::wire;
 use crate::{invalid, Put, WireOutput};
 
 /// hyper's bound on the next head's arrival (`server::HEADER_READ_TIMEOUT`), in nanoseconds.
@@ -577,9 +576,8 @@ impl Fast {
     }
 
     /// The TRAILERS piece (`Hub::trailers`).
-    pub(crate) fn trailers(&mut self, stream: u64, pairs: &[u8]) -> Result<(), Fail> {
+    pub(crate) fn trailers(&mut self, stream: u64, trailers: HeaderMap) -> Result<(), Fail> {
         known(self.highest, stream)?;
-        let trailers = wire::read_pairs(pairs)?;
         if let Some(s) = self.this(stream).filter(|s| s.queue) {
             s.trailers = Some(trailers);
         }
