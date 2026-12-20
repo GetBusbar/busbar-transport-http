@@ -193,13 +193,35 @@ fn unquote(token: &str) -> String {
     decoded
 }
 
-#[derive(Clone, Copy, Default, Eq, PartialEq)]
+// Compare repository identities without losing the precise source on PackageKey.
+fn git_repository(source: &str) -> &str {
+    let url = source.strip_prefix("git+").unwrap_or(source);
+    let url = url.split_once(['?', '#']).map_or(url, |(base, _)| base);
+    let url = url.trim_end_matches('/');
+    url.strip_suffix(".git").unwrap_or(url)
+}
+
+#[derive(Clone, Default, Eq, PartialEq)]
 enum SourceKind {
     Path,
-    Git,
+    Git(String),
     #[default]
     Registry,
 }
+
+impl SourceKind {
+    fn matches_locked(&self, edge: &PackageKey) -> bool {
+        match edge.source.as_deref() {
+            None => *self == Self::Path,
+            Some(id) if id.starts_with("git+") => {
+                matches!(self, Self::Git(repo) if repo == git_repository(id))
+            }
+            Some(_) => *self == Self::Registry,
+        }
+    }
+}
+
+type Patches = BTreeMap<(String, String), Dependency>;
 
 #[derive(Default)]
 struct Dependency {
@@ -207,6 +229,7 @@ struct Dependency {
     inherited: bool,
     version: Option<String>,
     source: SourceKind,
+    registry: Option<String>,
     dev: bool,
 }
 
@@ -216,12 +239,51 @@ impl Dependency {
             && permits_version(self.version.as_deref(), &edge.version)
     }
 
+    fn patched_by(&self, upstream: &str) -> bool {
+        match &self.source {
+            SourceKind::Path => false,
+            SourceKind::Git(repo) => repo == git_repository(upstream),
+            SourceKind::Registry => match self.registry.as_deref() {
+                // A named registry's index URL may be configured outside the workspace.
+                Some(name) => upstream == name || upstream.contains("://"),
+                None => matches!(
+                    upstream,
+                    "crates-io" | "https://github.com/rust-lang/crates.io-index"
+                ),
+            },
+        }
+    }
+
+    fn matches_edge(&self, edge: &PackageKey, patches: &Patches, has_registry_edge: bool) -> bool {
+        if !self.matches_package(edge) {
+            return false;
+        }
+        if self.source.matches_locked(edge) {
+            return true;
+        }
+        // Without a known replacement or a registry record, conservatively
+        // retain a possible registry override. A known patch narrows that
+        // fallback to its actual destination, including the Git repository.
+        let mut fallback = self.source == SourceKind::Registry && !has_registry_edge;
+        for ((upstream, _), patch) in patches {
+            if patch.package != self.package || !self.patched_by(upstream) {
+                continue;
+            }
+            if patch.matches_package(edge) && patch.source.matches_locked(edge) {
+                return true;
+            }
+            fallback = false;
+        }
+        fallback
+    }
+
     fn property(&mut self, key: &str, value: &str) {
         match key {
             "package" => self.package = Some(unquote(value)),
             "version" => self.version = Some(unquote(value)),
             "path" => self.source = SourceKind::Path,
-            "git" => self.source = SourceKind::Git,
+            "git" => self.source = SourceKind::Git(git_repository(&unquote(value)).to_owned()),
+            "registry" => self.registry = Some(unquote(value)),
             "workspace" => self.inherited = value.trim() == "true",
             _ => {}
         }
@@ -375,7 +437,8 @@ fn resolved_declarations(
                 if let Some(shared) = workspace.get(&name) {
                     dep.package.clone_from(&shared.package);
                     dep.version.clone_from(&shared.version);
-                    dep.source = shared.source;
+                    dep.source.clone_from(&shared.source);
+                    dep.registry.clone_from(&shared.registry);
                 }
             }
             dep.package.get_or_insert(name);
@@ -409,14 +472,6 @@ struct PackageKey {
 }
 
 impl PackageKey {
-    fn source_kind(&self) -> SourceKind {
-        match self.source.as_deref() {
-            None => SourceKind::Path,
-            Some(id) if id.starts_with("git+") => SourceKind::Git,
-            Some(_) => SourceKind::Registry,
-        }
-    }
-
     fn local(name: String, version: String) -> Self {
         Self {
             name,
@@ -648,16 +703,20 @@ fn workspace_graph(root: &Path, lock: &str, include_dev: bool) -> DependencyGrap
     let workspace = fs::read_to_string(&manifest)
         .unwrap_or_else(|e| panic!("read {}: {e}", manifest.display()));
     let mut workspace_version = None;
-    let mut patches = BTreeMap::<_, Dependency>::new();
+    let mut patches = Patches::new();
     visit_manifest(&workspace, |path, value| {
         if path == ["workspace", "package", "version"] {
             workspace_version = Some(unquote(value));
         }
-        if let [table, source, alias, property] = path {
+        if let [table, source, alias, properties @ ..] = path {
             if table == "patch" {
                 let patch = patches.entry((source.clone(), alias.clone())).or_default();
                 patch.package.get_or_insert_with(|| alias.clone());
-                patch.property(property, value);
+                match properties {
+                    [] if value.starts_with(['\'', '"']) => patch.property("version", value),
+                    [property] => patch.property(property, value),
+                    _ => {}
+                }
             }
         }
     });
@@ -676,23 +735,14 @@ fn workspace_graph(root: &Path, lock: &str, include_dev: bool) -> DependencyGrap
         let declarations = resolved_declarations(&text, &shared);
         let registry_edges: BTreeSet<_> = edges
             .iter()
-            .filter(|edge| edge.source_kind() == SourceKind::Registry)
+            .filter(|edge| SourceKind::Registry.matches_locked(edge))
             .map(|edge| (&edge.name, &edge.version))
             .collect();
         let keep = |edge: &&PackageKey| {
-            let kind = edge.source_kind();
-            // Registry dependencies can lock to Git or a path. Keep plausible
-            // patches if there is no registry edge for this version, or if a
-            // workspace patch applies even alongside another registry's alias.
-            let possible_patch = !registry_edges.contains(&(&edge.name, &edge.version))
-                || patches
-                    .values()
-                    .any(|patch| patch.source == kind && patch.matches_package(edge));
+            let has_registry_edge = registry_edges.contains(&(&edge.name, &edge.version));
             let mut dev = false;
             for dep in &declarations {
-                if (dep.source == kind || (dep.source == SourceKind::Registry && possible_patch))
-                    && dep.matches_package(edge)
-                {
+                if dep.matches_edge(edge, &patches, has_registry_edge) {
                     if !dep.dev {
                         return true;
                     }
