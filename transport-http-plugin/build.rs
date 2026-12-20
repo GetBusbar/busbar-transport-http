@@ -211,6 +211,11 @@ struct Dependency {
 }
 
 impl Dependency {
+    fn matches_package(&self, edge: &PackageKey) -> bool {
+        self.package.as_deref() == Some(edge.name.as_str())
+            && permits_version(self.version.as_deref(), &edge.version)
+    }
+
     fn property(&mut self, key: &str, value: &str) {
         match key {
             "package" => self.package = Some(unquote(value)),
@@ -583,13 +588,13 @@ fn permits_version(requirement: Option<&str>, version: &str) -> bool {
         let constraint = constraint.trim();
         let value = constraint.trim_start_matches(['=', '>', '<', '^', '~']);
         let op = &constraint[..constraint.len() - value.len()];
-        let value = value.trim();
-        let prefix = [".*", ".x", ".X"]
-            .into_iter()
-            .find_map(|suffix| value.strip_suffix(suffix))
-            .unwrap_or(value);
-        let (core, required_pre) = version_parts(prefix);
-        let Ok(required) = numbers(core) else {
+        let (core, required_pre) = version_parts(value.trim());
+        // Only numeric components can be wildcards. A prerelease may end in ".x".
+        let mut prefix = core;
+        while let Some((rest, "*" | "x" | "X")) = prefix.rsplit_once('.') {
+            prefix = rest;
+        }
+        let Ok(required) = numbers(prefix) else {
             return true;
         };
         let Some(actual) = locked.get(..required.len()) else {
@@ -610,7 +615,7 @@ fn permits_version(requirement: Option<&str>, version: &str) -> bool {
             ">=" => order.is_gt() || exact,
             "<" => order.is_lt(),
             "<=" => order.is_lt() || exact,
-            "" if prefix != value => exact,
+            "" if prefix != core => exact,
             "~" => {
                 let fixed = required.len().min(2);
                 order.is_ge()
@@ -643,9 +648,17 @@ fn workspace_graph(root: &Path, lock: &str, include_dev: bool) -> DependencyGrap
     let workspace = fs::read_to_string(&manifest)
         .unwrap_or_else(|e| panic!("read {}: {e}", manifest.display()));
     let mut workspace_version = None;
+    let mut patches = BTreeMap::<_, Dependency>::new();
     visit_manifest(&workspace, |path, value| {
         if path == ["workspace", "package", "version"] {
             workspace_version = Some(unquote(value));
+        }
+        if let [table, source, alias, property] = path {
+            if table == "patch" {
+                let patch = patches.entry((source.clone(), alias.clone())).or_default();
+                patch.package.get_or_insert_with(|| alias.clone());
+                patch.property(property, value);
+            }
         }
     });
     let shared = workspace_dependencies(&workspace);
@@ -661,20 +674,24 @@ fn workspace_graph(root: &Path, lock: &str, include_dev: bool) -> DependencyGrap
             continue;
         };
         let declarations = resolved_declarations(&text, &shared);
-        // A registry declaration may resolve to a path or git patch. Only
-        // require its source kind to break ties between locked identities.
-        let mut source_counts = BTreeMap::new();
-        for edge in edges.iter() {
-            let identity = (&edge.name, &edge.version);
-            *source_counts.entry(identity).or_insert(0) += 1;
-        }
+        let registry_edges: BTreeSet<_> = edges
+            .iter()
+            .filter(|edge| edge.source_kind() == SourceKind::Registry)
+            .map(|edge| (&edge.name, &edge.version))
+            .collect();
         let keep = |edge: &&PackageKey| {
-            let ambiguous = source_counts[&(&edge.name, &edge.version)] > 1;
+            let kind = edge.source_kind();
+            // Registry dependencies can lock to Git or a path. Keep plausible
+            // patches if there is no registry edge for this version, or if a
+            // workspace patch applies even alongside another registry's alias.
+            let possible_patch = !registry_edges.contains(&(&edge.name, &edge.version))
+                || patches
+                    .values()
+                    .any(|patch| patch.source == kind && patch.matches_package(edge));
             let mut dev = false;
             for dep in &declarations {
-                if dep.package.as_deref() == Some(edge.name.as_str())
-                    && (!ambiguous || dep.source == edge.source_kind())
-                    && permits_version(dep.version.as_deref(), &edge.version)
+                if (dep.source == kind || (dep.source == SourceKind::Registry && possible_patch))
+                    && dep.matches_package(edge)
                 {
                     if !dep.dev {
                         return true;
