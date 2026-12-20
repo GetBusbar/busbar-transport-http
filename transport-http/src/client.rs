@@ -596,8 +596,9 @@ impl ClientSession {
             let whole = pieces == (piece::HEAD | piece::END)
                 || (pieces == piece::HEAD && arg & END_STREAM != 0);
             if let Some(head) = head {
-                let ended = pieces & piece::END != 0;
-                stream = self.open(whole, ended, head)?;
+                let complete_len =
+                    (whole || pieces & piece::END != 0).then(|| body.map_or(0, |b| b.len() as u64));
+                stream = self.open(whole, complete_len, head)?;
                 out.opened(stream)?;
             }
             if let Some(body) = body {
@@ -670,13 +671,13 @@ impl ClientSession {
     }
 
     /// Opens an exchange after the busy check. `whole`: the head is the whole request.
-    /// `ended`: END came with the head.
+    /// `complete_len`: bytes supplied when the request ends with this head.
     ///
     /// A head with no H_BODY_LEN and no END on an HTTP/2 session opens a body of unknown length: its
     /// pieces are DATA frames, the ceiling holds per piece, and the request ceiling bounds only the answer's
     /// head. HTTP/1.1 keeps the whole-exchange ceiling and a chunked body (the engine refuses an open body
     /// on a session without S_MULTIPLEX).
-    fn open(&mut self, whole: bool, ended: bool, bytes: &[u8]) -> Result<u64, Fail> {
+    fn open(&mut self, whole: bool, complete_len: Option<u64>, bytes: &[u8]) -> Result<u64, Fail> {
         let mut head = wire::read_request_head(bytes, self.h2)?;
         // 1.6.0 refuses a sealed query value on an HTTP/2 dial, before anything of it reaches hyper: the
         // HTTP/2 client loses the target's sealed places (h2 clears a request's extensions before it
@@ -697,6 +698,13 @@ impl ClientSession {
                 F_LIMIT,
                 "the request body is over limits.request_body_max_bytes",
             ));
+        }
+        if let (Some(declared), Some(actual)) = (head.body_len, complete_len) {
+            if declared != actual {
+                return Err(invalid(
+                    "H_BODY_LEN differs from the complete request body length",
+                ));
+            }
         }
         // Sealed query values: `name=` and a filler in the target, their places stated to the serializer.
         let mut target = target::encode_target(head.path)
@@ -750,7 +758,7 @@ impl ClientSession {
                 )
                 .map_err(|_| invalid("too many HTTP header fields"))?;
         }
-        let open = self.h2 && !whole && !ended && head.body_len.is_none();
+        let open = self.h2 && complete_len.is_none() && head.body_len.is_none();
         let id = {
             let mut st = self.hub.lock();
             st.active += 1;

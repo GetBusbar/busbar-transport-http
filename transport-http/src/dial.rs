@@ -940,7 +940,9 @@ impl Dial {
             return None;
         }
         let m = body.len() as u64;
-        if !whole && (req.body_len != Some(m) || body.len() >= HIGH_WATER) {
+        if req.body_len.is_some_and(|n| n != m)
+            || (!whole && (req.body_len.is_none() || body.len() >= HIGH_WATER))
+        {
             return None;
         }
         let is = |l: &Line, name: &str| at(head, l.name).eq_ignore_ascii_case(name.as_bytes());
