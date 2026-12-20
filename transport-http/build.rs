@@ -1005,6 +1005,7 @@ fn workspace_graph(root: &Path, lock: &str, include_dev: bool) -> DependencyGrap
 }
 
 #[cfg(test)]
+#[allow(clippy::duplicate_mod)]
 #[path = "../transport-http/tests/support/dependency_cases.rs"]
 mod dependency_cases;
 
