@@ -197,9 +197,46 @@ fn unquote(token: &str) -> String {
 // Keep the original locked source (including its precise hash) on PackageKey.
 fn git_repository(source: &str) -> String {
     let url = source.strip_prefix("git+").unwrap_or(source);
-    let url = url.split_once(['?', '#']).map_or(url, |(base, _)| base);
+    canonical_url(url, true)
+}
+
+// Serialize the URL path as UTF-8 bytes. Existing escapes are already part
+// of the URL: decoding %2F would change the repository's path segments.
+fn push_path_segment(path: &mut String, segment: &str) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    for byte in segment.bytes() {
+        match byte {
+            0..=0x20 | b'"' | b'<' | b'>' | b'^' | b'`' | b'{' | b'}' | 0x7f..=0xff => {
+                path.push('%');
+                path.push(char::from(HEX[usize::from(byte >> 4)]));
+                path.push(char::from(HEX[usize::from(byte & 15)]));
+            }
+            _ => path.push(char::from(byte)),
+        }
+    }
+}
+
+// Git repositories and registry indexes share URL parsing rules. Only Git
+// drops selectors, rewrites GitHub URLs and strips the repository suffix.
+fn canonical_url(url: &str, git: bool) -> String {
+    let cleaned = url
+        .trim_matches(|c: char| c <= ' ')
+        .replace(['\t', '\r', '\n'], "");
+    let (url, suffix) = cleaned.split_at(cleaned.find(['?', '#']).unwrap_or(cleaned.len()));
     let Some((scheme, rest)) = url.split_once("://") else {
-        return url.to_owned();
+        return if git { url.to_owned() } else { cleaned };
+    };
+    let scheme = scheme.to_ascii_lowercase();
+    let special = matches!(
+        scheme.as_str(),
+        "http" | "https" | "ws" | "wss" | "ftp" | "file"
+    );
+    let slashes;
+    let rest = if special && rest.contains('\\') {
+        slashes = rest.replace('\\', "/");
+        slashes.as_str()
+    } else {
+        rest
     };
     let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
     let (user, host_port) = authority.split_at(authority.rfind('@').map_or(0, |i| i + 1));
@@ -207,11 +244,18 @@ fn git_repository(source: &str) -> String {
         .rsplit_once(':')
         .and_then(|(host, port)| port.parse::<u16>().ok().map(|port| (host, Some(port))))
         .unwrap_or((host_port, None));
-    let scheme = scheme.to_ascii_lowercase();
-    let host = host.to_ascii_lowercase();
-    let github = host == "github.com" && !scheme.contains('+');
+    // Non-special schemes (including ssh and git) have case-sensitive hosts.
+    let host = if special {
+        host.to_ascii_lowercase()
+    } else {
+        host.to_owned()
+    };
+    let github = git && host == "github.com" && !scheme.contains('+');
     let port = match (scheme.as_str(), port) {
-        ("http", Some(80)) | ("https", Some(443)) | (_, None) => String::new(),
+        ("http" | "ws", Some(80))
+        | ("https" | "wss", Some(443))
+        | ("ftp", Some(21))
+        | (_, None) => String::new(),
         (_, Some(443)) if github => String::new(),
         (_, Some(port)) => format!(":{port}"),
     };
@@ -231,15 +275,19 @@ fn git_repository(source: &str) -> String {
             normalized.truncate(normalized.rfind('/').unwrap_or(0));
         } else {
             normalized.push('/');
-            normalized.push_str(segment);
+            push_path_segment(&mut normalized, segment);
         }
     }
     if github {
         normalized.make_ascii_lowercase();
     }
     let path = normalized.trim_end_matches('/');
-    let path = path.strip_suffix(".git").unwrap_or(path);
-    format!("{scheme}://{user}{host}{port}{path}")
+    let (path, suffix) = if git {
+        (path.strip_suffix(".git").unwrap_or(path), "")
+    } else {
+        (path, suffix)
+    };
+    format!("{scheme}://{user}{host}{port}{path}{suffix}")
 }
 
 // Cargo.lock encodes selectors as URL query pairs, while the manifest
@@ -286,15 +334,36 @@ type Patches = BTreeMap<(String, String), Dependency>;
 
 const CRATES_IO_INDEX: &str = "https://github.com/rust-lang/crates.io-index";
 
-fn registry_index(source: &str) -> &str {
+fn registry_index(source: &str) -> String {
     let index = source.strip_prefix("registry+").unwrap_or(source);
-    match index.trim_end_matches('/') {
-        "sparse+https://index.crates.io" => CRATES_IO_INDEX,
-        other => other,
+    let Some(sparse) = index.strip_prefix("sparse+") else {
+        return canonical_url(index, false);
+    };
+    match canonical_url(sparse, false).as_str() {
+        "https://index.crates.io" => CRATES_IO_INDEX.to_owned(),
+        other => format!("sparse+{other}"),
     }
 }
 
-fn workspace_registries(root: &Path) -> BTreeMap<String, String> {
+fn cargo_patches(text: &str) -> Patches {
+    let mut patches = Patches::new();
+    visit_manifest(text, |path, value| {
+        if let [table, source, alias, properties @ ..] = path {
+            if table == "patch" {
+                let patch = patches.entry((source.clone(), alias.clone())).or_default();
+                patch.package.get_or_insert_with(|| alias.clone());
+                match properties {
+                    [] if value.starts_with(['\'', '"']) => patch.property("version", value),
+                    [property] => patch.property(property, value),
+                    _ => {}
+                }
+            }
+        }
+    });
+    patches
+}
+
+fn workspace_config(root: &Path, patches: &mut Patches) -> BTreeMap<String, String> {
     let mut indexes = BTreeMap::new();
     // Cargo prefers the extensionless config when both files exist.
     for file in [".cargo/config", ".cargo/config.toml"] {
@@ -303,6 +372,9 @@ fn workspace_registries(root: &Path) -> BTreeMap<String, String> {
             continue;
         };
         println!("cargo:rerun-if-changed={}", path.display());
+        // A configured patch replaces the entire manifest entry with the
+        // same upstream and alias. Its paths are relative to the workspace.
+        patches.extend(cargo_patches(&text));
         visit_manifest(&text, |path, value| {
             if let [table, name, key] = path {
                 if table == "registries" && key == "index" {
@@ -403,38 +475,41 @@ impl Dependency {
         }
     }
 
-    fn matches_edge(
+    fn resolves_to(&self, edge: &PackageKey, patches: &Patches) -> bool {
+        self.matches_package(edge)
+            && (self.matches_locked(edge)
+                || patches.iter().any(|((upstream, _), patch)| {
+                    patch.matches_package(edge)
+                        && self.patched_by(upstream)
+                        && patch.matches_locked(edge)
+                }))
+    }
+
+    // Resolve a declaration against the member's entire set of locked edges.
+    // A compatible source at another version can satisfy the declaration.
+    // An unused patch or an incompatible version cannot. If no source fits,
+    // an unseen Cargo override (e.g. --config) may point at *any* source.
+    fn locked_edges<'a>(
         &self,
-        edge: &PackageKey,
+        edges: &'a BTreeSet<PackageKey>,
         patches: &Patches,
-        edges: &BTreeSet<PackageKey>,
-    ) -> bool {
-        if !self.matches_package(edge) {
-            return false;
+    ) -> Vec<&'a PackageKey> {
+        let resolved: Vec<_> = edges
+            .iter()
+            .filter(|edge| self.resolves_to(edge, patches))
+            .collect();
+        if !resolved.is_empty() || matches!(self.source, SourceKind::Path { .. }) {
+            return resolved;
         }
-        if self.matches_locked(edge) {
-            return true;
+        let possible: Vec<_> = edges
+            .iter()
+            .filter(|edge| self.matches_package(edge))
+            .collect();
+        // An ambiguous dev declaration alone cannot justify removing edges.
+        if self.dev && possible.len() > 1 {
+            return Vec::new();
         }
-        // Without a known replacement or a registry record, conservatively
-        // retain a possible registry override. A known patch narrows that
-        // fallback to its actual destination, including the Git repository.
-        let mut fallback = self.source == SourceKind::Registry
-            && !edge.is_registry()
-            && !edges.iter().any(|other| {
-                other.name == edge.name
-                    && other.version == edge.version
-                    && self.matches_locked(other)
-            });
-        for ((upstream, _), patch) in patches {
-            if patch.package != self.package || !self.patched_by(upstream) {
-                continue;
-            }
-            if patch.matches_package(edge) && patch.matches_locked(edge) {
-                return true;
-            }
-            fallback = false;
-        }
-        fallback
+        possible
     }
 
     fn property(&mut self, key: &str, value: &str) {
@@ -876,29 +951,18 @@ fn workspace_graph(root: &Path, lock: &str, include_dev: bool) -> DependencyGrap
     let workspace = fs::read_to_string(&manifest)
         .unwrap_or_else(|e| panic!("read {}: {e}", manifest.display()));
     let mut workspace_version = None;
-    let mut patches = Patches::new();
     visit_manifest(&workspace, |path, value| {
         if path == ["workspace", "package", "version"] {
             workspace_version = Some(unquote(value));
         }
-        if let [table, source, alias, properties @ ..] = path {
-            if table == "patch" {
-                let patch = patches.entry((source.clone(), alias.clone())).or_default();
-                patch.package.get_or_insert_with(|| alias.clone());
-                match properties {
-                    [] if value.starts_with(['\'', '"']) => patch.property("version", value),
-                    [property] => patch.property(property, value),
-                    _ => {}
-                }
-            }
-        }
     });
+    let mut patches = cargo_patches(&workspace);
     let members = workspace_members(&workspace);
     let member_dirs = members
         .iter()
         .filter_map(|member| root.join(member).canonicalize().ok())
         .collect();
-    let registries = workspace_registries(root);
+    let registries = workspace_config(root, &mut patches);
     let resolve = |dep: &mut Dependency, base: &Path| {
         dep.resolve_source(
             base,
@@ -923,24 +987,19 @@ fn workspace_graph(root: &Path, lock: &str, include_dev: bool) -> DependencyGrap
         let Some(edges) = graph.get_mut(&key) else {
             continue;
         };
-        let mut declarations = resolved_declarations(&text, &shared);
-        for dep in &mut declarations {
+        let mut production = BTreeSet::<&PackageKey>::new();
+        let mut dev = BTreeSet::<&PackageKey>::new();
+        for mut dep in resolved_declarations(&text, &shared) {
             let base = if dep.inherited { root } else { &dir };
-            resolve(dep, base);
+            resolve(&mut dep, base);
+            let claimed = if dep.dev { &mut dev } else { &mut production };
+            claimed.extend(dep.locked_edges(edges, &patches));
         }
-        let keep = |edge: &&PackageKey| {
-            let mut dev = false;
-            for dep in &declarations {
-                if dep.matches_edge(edge, &patches, edges) {
-                    if !dep.dev {
-                        return true;
-                    }
-                    dev = true;
-                }
-            }
-            !dev
-        };
-        *edges = edges.iter().filter(keep).cloned().collect();
+        *edges = edges
+            .iter()
+            .filter(|edge| production.contains(*edge) || !dev.contains(*edge))
+            .cloned()
+            .collect();
     }
     graph
 }
