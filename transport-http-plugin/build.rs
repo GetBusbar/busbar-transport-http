@@ -216,11 +216,29 @@ fn git_repository(source: &str) -> String {
         (_, Some(port)) => format!(":{port}"),
     };
     let scheme = if github { "https" } else { scheme.as_str() };
-    let mut path = path.trim_end_matches('/').to_owned();
-    if github {
-        path.make_ascii_lowercase();
+    // URL parsing removes whole dot segments (including encoded dots) before
+    // Cargo strips the repository suffix. Empty interior segments are significant.
+    let mut normalized = String::with_capacity(path.len());
+    for segment in path.split('/').skip(1) {
+        if segment == "." || segment.eq_ignore_ascii_case("%2e") {
+            continue;
+        }
+        if segment == ".."
+            || segment.eq_ignore_ascii_case(".%2e")
+            || segment.eq_ignore_ascii_case("%2e.")
+            || segment.eq_ignore_ascii_case("%2e%2e")
+        {
+            normalized.truncate(normalized.rfind('/').unwrap_or(0));
+        } else {
+            normalized.push('/');
+            normalized.push_str(segment);
+        }
     }
-    let path = path.strip_suffix(".git").unwrap_or(&path);
+    if github {
+        normalized.make_ascii_lowercase();
+    }
+    let path = normalized.trim_end_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path);
     format!("{scheme}://{user}{host}{port}{path}")
 }
 
@@ -266,6 +284,37 @@ enum SourceKind {
 
 type Patches = BTreeMap<(String, String), Dependency>;
 
+const CRATES_IO_INDEX: &str = "https://github.com/rust-lang/crates.io-index";
+
+fn registry_index(source: &str) -> &str {
+    let index = source.strip_prefix("registry+").unwrap_or(source);
+    match index.trim_end_matches('/') {
+        "sparse+https://index.crates.io" => CRATES_IO_INDEX,
+        other => other,
+    }
+}
+
+fn workspace_registries(root: &Path) -> BTreeMap<String, String> {
+    let mut indexes = BTreeMap::new();
+    // Cargo prefers the extensionless config when both files exist.
+    for file in [".cargo/config", ".cargo/config.toml"] {
+        let path = root.join(file);
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        println!("cargo:rerun-if-changed={}", path.display());
+        visit_manifest(&text, |path, value| {
+            if let [table, name, key] = path {
+                if table == "registries" && key == "index" {
+                    indexes.insert(name.clone(), unquote(value));
+                }
+            }
+        });
+        break;
+    }
+    indexes
+}
+
 #[derive(Default)]
 struct Dependency {
     package: Option<String>,
@@ -274,10 +323,24 @@ struct Dependency {
     source: SourceKind,
     git_ref: Option<(String, String)>,
     registry: Option<String>,
+    index: Option<String>,
     dev: bool,
 }
 
 impl Dependency {
+    fn matches_registry(&self, source: &str) -> bool {
+        let index = registry_index(source);
+        match self.registry.as_deref() {
+            None | Some("crates-io") => index == CRATES_IO_INDEX,
+            // A registry configured outside this workspace may have an unknown
+            // index. Keep possible private matches without absorbing crates.io.
+            Some(_) => self
+                .index
+                .as_deref()
+                .map_or(index != CRATES_IO_INDEX, |url| registry_index(url) == index),
+        }
+    }
+
     fn matches_locked(&self, edge: &PackageKey) -> bool {
         match (&self.source, edge.source.as_deref()) {
             (SourceKind::Path { version, .. }, None) => {
@@ -286,7 +349,7 @@ impl Dependency {
             (SourceKind::Git(repo), Some(id)) if id.starts_with("git+") => {
                 *repo == git_repository(id) && self.git_ref == locked_git_ref(id)
             }
-            (SourceKind::Registry, _) => edge.is_registry(),
+            (SourceKind::Registry, Some(id)) if edge.is_registry() => self.matches_registry(id),
             _ => false,
         }
     }
@@ -296,25 +359,34 @@ impl Dependency {
             && permits_version(self.version.as_deref(), &edge.version)
     }
 
-    // Cargo.lock omits paths. Check the exact package version in addition
-    // to any requirement on the patch. An unknown version must not disprove
-    // a production edge, e.g. for a patch inheriting from another workspace.
-    fn resolve_path_patch(
+    // Resolve information omitted from Cargo.lock relative to the manifest
+    // that declared the source, including inherited dependencies and patches.
+    fn resolve_source(
         &mut self,
-        root: &Path,
-        members: &[String],
+        base: &Path,
+        members: &BTreeSet<PathBuf>,
         workspace_version: Option<&str>,
+        registries: &BTreeMap<String, String>,
     ) {
+        if let Some(name) = &self.registry {
+            let key = name.to_ascii_uppercase().replace('-', "_");
+            let var = format!("CARGO_REGISTRIES_{key}_INDEX");
+            println!("cargo:rerun-if-env-changed={var}");
+            self.index = env::var(var).ok().or_else(|| registries.get(name).cloned());
+        }
         let SourceKind::Path { dir, version } = &mut self.source else {
             return;
         };
-        let dir = root.join(dir);
+        let dir = base.join(dir);
         let path = dir.join("Cargo.toml");
         println!("cargo:rerun-if-changed={}", path.display());
         let Ok(text) = fs::read_to_string(path) else {
             return;
         };
-        let inherited = workspace_version.filter(|_| members.iter().any(|m| root.join(m) == dir));
+        // A sibling reached via ../ can inherit this workspace's version.
+        // For other workspaces an unknown version cannot disprove an edge.
+        let inherited = workspace_version
+            .filter(|_| dir.canonicalize().is_ok_and(|path| members.contains(&path)));
         *version = local_package(&text, inherited)
             .filter(|key| self.package.as_ref() == Some(&key.name))
             .map(|key| key.version);
@@ -324,18 +396,19 @@ impl Dependency {
         match &self.source {
             SourceKind::Path { .. } => false,
             SourceKind::Git(repo) => *repo == git_repository(upstream),
-            SourceKind::Registry => match self.registry.as_deref() {
-                // A named registry's index URL may be configured outside the workspace.
-                Some(name) => upstream == name || upstream.contains("://"),
-                None => matches!(
-                    upstream,
-                    "crates-io" | "https://github.com/rust-lang/crates.io-index"
-                ),
-            },
+            SourceKind::Registry => {
+                upstream == self.registry.as_deref().unwrap_or("crates-io")
+                    || (upstream.contains("://") && self.matches_registry(upstream))
+            }
         }
     }
 
-    fn matches_edge(&self, edge: &PackageKey, patches: &Patches, has_registry_edge: bool) -> bool {
+    fn matches_edge(
+        &self,
+        edge: &PackageKey,
+        patches: &Patches,
+        edges: &BTreeSet<PackageKey>,
+    ) -> bool {
         if !self.matches_package(edge) {
             return false;
         }
@@ -345,7 +418,13 @@ impl Dependency {
         // Without a known replacement or a registry record, conservatively
         // retain a possible registry override. A known patch narrows that
         // fallback to its actual destination, including the Git repository.
-        let mut fallback = self.source == SourceKind::Registry && !has_registry_edge;
+        let mut fallback = self.source == SourceKind::Registry
+            && !edge.is_registry()
+            && !edges.iter().any(|other| {
+                other.name == edge.name
+                    && other.version == edge.version
+                    && self.matches_locked(other)
+            });
         for ((upstream, _), patch) in patches {
             if patch.package != self.package || !self.patched_by(upstream) {
                 continue;
@@ -815,12 +894,26 @@ fn workspace_graph(root: &Path, lock: &str, include_dev: bool) -> DependencyGrap
         }
     });
     let members = workspace_members(&workspace);
+    let member_dirs = members
+        .iter()
+        .filter_map(|member| root.join(member).canonicalize().ok())
+        .collect();
+    let registries = workspace_registries(root);
+    let resolve = |dep: &mut Dependency, base: &Path| {
+        dep.resolve_source(
+            base,
+            &member_dirs,
+            workspace_version.as_deref(),
+            &registries,
+        );
+    };
     for patch in patches.values_mut() {
-        patch.resolve_path_patch(root, &members, workspace_version.as_deref());
+        resolve(patch, root);
     }
     let shared = workspace_dependencies(&workspace);
     for member in members {
-        let path = root.join(member).join("Cargo.toml");
+        let dir = root.join(member);
+        let path = dir.join("Cargo.toml");
         println!("cargo:rerun-if-changed={}", path.display());
         let text =
             fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
@@ -830,17 +923,15 @@ fn workspace_graph(root: &Path, lock: &str, include_dev: bool) -> DependencyGrap
         let Some(edges) = graph.get_mut(&key) else {
             continue;
         };
-        let declarations = resolved_declarations(&text, &shared);
-        let registry_edges: BTreeSet<_> = edges
-            .iter()
-            .filter(|edge| edge.is_registry())
-            .map(|edge| (&edge.name, &edge.version))
-            .collect();
+        let mut declarations = resolved_declarations(&text, &shared);
+        for dep in &mut declarations {
+            let base = if dep.inherited { root } else { &dir };
+            resolve(dep, base);
+        }
         let keep = |edge: &&PackageKey| {
-            let has_registry_edge = registry_edges.contains(&(&edge.name, &edge.version));
             let mut dev = false;
             for dep in &declarations {
-                if dep.matches_edge(edge, &patches, has_registry_edge) {
+                if dep.matches_edge(edge, &patches, edges) {
                     if !dep.dev {
                         return true;
                     }
