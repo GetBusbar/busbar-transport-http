@@ -616,12 +616,17 @@ fn h2_peer_refusal_marks_only_unprocessed_requests_retryable() {
 
 #[test]
 fn h2_engine_cancel_after_empty_request_serialization_cancels_the_wire_stream() {
-    for piece in [piece::RESET, piece::REFUSE] {
+    for (piece, arg, expected) in [
+        (piece::RESET, 0, h2::Reason::CANCEL),
+        (piece::REFUSE, 0, h2::Reason::CANCEL),
+        (piece::RESET, 7, h2::Reason::REFUSED_STREAM),
+        (piece::REFUSE, 500, h2::Reason::INTERNAL_ERROR),
+    ] {
         let mut d = Dialled::begin("h2");
         let id = empty_h2_request(&mut d);
         let mut out = Reply::new();
         d.session
-            .emit(d.now + 1, id, piece, (0, 0), &[], &mut out)
+            .emit(d.now + 1, id, piece, (arg, 0), &[], &mut out)
             .expect("cancel");
         d.host
             .answer(out.as_bytes())
@@ -629,12 +634,87 @@ fn h2_engine_cancel_after_empty_request_serialization_cancels_the_wire_stream() 
         d.pump();
         assert_eq!(
             frame_payloads(d.host.wire(), 3, 1),
-            [u32::from(h2::Reason::CANCEL).to_be_bytes().to_vec()]
+            [u32::from(expected).to_be_bytes().to_vec()]
         );
         let delayed = d.ingest(&h2_frame(1, 5, 1, &[0x88]));
         assert!(!Answer::new(delayed.as_bytes())
             .any(|rec| matches!(rec, Ok(Rec::Head { stream, .. }) if stream == id)));
     }
+}
+
+fn max_streams(limit: u8) -> Vec<u8> {
+    h2_frame(4, 0, 0, &[0, 3, 0, 0, 0, limit])
+}
+
+#[test]
+fn cancelled_or_expired_h2_opens_never_reach_the_peer() {
+    for timeout in [false, true] {
+        let settings = Settings {
+            request_timeout: std::time::Duration::from_secs(1),
+            ..Settings::default()
+        };
+        let mut d = Dialled::with_settings("h2", settings);
+        for chunk in max_streams(0).chunks(2) {
+            d.ingest(chunk);
+        }
+        let head = messages_head(8, 0, None);
+        let id = d
+            .open(piece::HEAD | piece::END, &[head.as_bytes()], &[8])
+            .unwrap();
+        assert!(d.host.ending(id).is_none());
+        let mut out = Reply::new();
+        if timeout {
+            d.now = 2_000_000_000;
+            d.session.timer(d.now, &mut out).unwrap();
+            assert!(Answer::new(out.as_bytes()).any(|rec| matches!(
+                rec, Ok(Rec::Reset(r)) if r.stream == id && r.code == crate::hub::RESET_TIMEOUT
+            )));
+        } else {
+            d.now += 1;
+            d.session
+                .emit(d.now, id, piece::RESET, (0, 0), &[], &mut out)
+                .unwrap();
+        }
+        d.host.answer(out.as_bytes()).unwrap();
+        d.ingest(&max_streams(1));
+        d.pump();
+        assert!(frame_payloads(d.host.wire(), 1, 1).is_empty());
+        assert!(frame_payloads(d.host.wire(), 3, 1).is_empty());
+        assert_eq!(d.host.ending(id).unwrap().how, END_FAILED);
+        let next = d
+            .open(piece::HEAD | piece::END, &[head.as_bytes()], &[8])
+            .unwrap();
+        assert_eq!(frame_payloads(d.host.wire(), 1, 1).len(), 1);
+        assert_eq!(d.host.ending(next).unwrap().how, END_FLUSH);
+    }
+}
+
+#[test]
+fn a_saturated_h2_dial_releases_one_queued_request_per_free_slot() {
+    let mut d = Dialled::begin("h2");
+    d.ingest(&max_streams(1));
+    let head = messages_head(8, 0, None);
+    let mut open = || {
+        d.open(piece::HEAD | piece::END, &[head.as_bytes()], &[8])
+            .unwrap()
+    };
+    let first = open();
+    let cancelled = open();
+    let next = open();
+    assert_eq!(d.host.ending(first).unwrap().how, END_FLUSH);
+    assert!(d.host.ending(next).is_none());
+    let mut out = Reply::new();
+    d.now += 1;
+    d.session
+        .emit(d.now, cancelled, piece::RESET, (0, 0), &[], &mut out)
+        .unwrap();
+    d.host.answer(out.as_bytes()).unwrap();
+    assert_eq!(d.host.ending(cancelled).unwrap().how, END_FAILED);
+    d.ingest(&h2_frame(1, 5, 1, &[0x88]));
+    d.pump();
+    assert_eq!(d.host.ending(next).unwrap().how, END_FLUSH);
+    assert_eq!(frame_payloads(d.host.wire(), 1, 3).len(), 1);
+    assert!(frame_payloads(d.host.wire(), 1, 5).is_empty());
 }
 
 #[test]
@@ -1534,4 +1614,37 @@ fn resetting_when_the_h2_connection_window_runs_out_discards_the_tail() {
     s.timer();
     assert_eq!(frame_payloads(s.host.wire(), 0, 1).concat().len(), 65_535);
     assert_eq!(s.host.ending(1).unwrap().how, END_FAILED);
+}
+
+#[test]
+fn a_waiting_h2_post_resumes_and_its_later_reset_survives_a_short_answer() {
+    use busbar_plugin_sdk::records::Fixed;
+
+    let mut d = Dialled::begin("h2");
+    d.ingest(&max_streams(0));
+    let head = messages_head(8, 4, None);
+    let id = d
+        .open(
+            piece::HEAD | piece::BODY | piece::END,
+            &[head.as_bytes(), b"post"],
+            &[8],
+        )
+        .unwrap();
+    assert!(frame_payloads(d.host.wire(), 1, 1).is_empty());
+    d.ingest(&max_streams(1));
+    d.pump();
+    assert_eq!(frame_payloads(d.host.wire(), 0, 1).concat(), b"post");
+    assert_eq!(d.host.ending(id).unwrap().how, END_FLUSH);
+    let mut room = [0; 16];
+    let mut out = Fixed::new(&mut room);
+    d.now += 1;
+    d.session
+        .emit(d.now, id, piece::RESET, (7, 0), &[], &mut out)
+        .unwrap();
+    d.host.answer(out.as_bytes()).unwrap();
+    d.pump();
+    assert_eq!(
+        frame_payloads(d.host.wire(), 3, 1),
+        [7u32.to_be_bytes().to_vec()]
+    );
 }

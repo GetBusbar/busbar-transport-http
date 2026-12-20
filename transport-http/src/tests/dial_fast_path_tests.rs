@@ -1701,3 +1701,45 @@ fn request_wire_retry_requires_room_for_the_deadline() {
         assert_eq!(err.code(), busbar_plugin_sdk::fail::failed::F_LIMIT);
     }
 }
+
+#[test]
+fn a_blocked_no_new_streams_retries_immediately_even_if_the_exchange_closes() {
+    let response = b"HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 1\r\n\r\n";
+    for hyper in [false, true] {
+        let mut full = Reply::new();
+        open_get(hyper).ingest(3, response, &mut full).unwrap();
+        let prefix = records(full.as_bytes());
+        assert_eq!(prefix[1].0, tag::NO_NEW_STREAMS);
+        assert_eq!(prefix[2].0, tag::WAKE_AT);
+        for close in [false, true] {
+            let mut s = open_get(hyper);
+            // The head and one control slot fit, leaving no room for NO_NEW_STREAMS.
+            let mut room = vec![0; full.as_bytes().len() - 8];
+            let mut out = Fixed::new(&mut room);
+            s.ingest(3, response, &mut out).unwrap();
+            assert_eq!(
+                records(out.as_bytes()),
+                [
+                    prefix[0].clone(),
+                    (tag::WAKE_AT, 3u64.to_le_bytes().to_vec())
+                ]
+            );
+            let mut retry = Reply::new();
+            if close {
+                s.ingest(4, b"x", &mut retry).unwrap();
+            } else {
+                s.timer(3, &mut retry).unwrap();
+            }
+            assert_eq!(
+                crate::common::count(&records(retry.as_bytes()), tag::NO_NEW_STREAMS),
+                1
+            );
+            let mut later = Reply::new();
+            s.timer(5, &mut later).unwrap();
+            assert_eq!(
+                crate::common::count(&records(later.as_bytes()), tag::NO_NEW_STREAMS),
+                0
+            );
+        }
+    }
+}

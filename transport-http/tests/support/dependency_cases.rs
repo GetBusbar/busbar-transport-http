@@ -55,3 +55,27 @@ fn dotted_dependency_properties_belong_to_the_package() {
     expected.insert("url".into());
     assert_eq!(parse_manifest_deps(manifest, true), expected);
 }
+
+#[test]
+fn inherited_aliases_use_lockfile_names_only_on_workspace_edges() {
+    // The root declares "serde_yaml" = { "package" = "serde_yaml_ng", ... }.
+    for declaration in [
+        "[dependencies]\nserde_yaml.workspace = true",
+        "[build-dependencies]\nserde_yaml = { workspace = true, features = [] }",
+        "[target.'cfg(unix)'.dependencies.serde_yaml]\nworkspace = true",
+    ] {
+        let prod = parse_manifest_deps(declaration, false);
+        assert_eq!(prod, BTreeSet::from(["serde_yaml_ng".into()]));
+    }
+    let member = r#"
+        [dependencies]
+        serde_yaml = "0.9"
+        [dev-dependencies]
+        serde_yaml.workspace = true
+    "#;
+    let prod = parse_manifest_deps(member, false);
+    assert_eq!(prod, BTreeSet::from(["serde_yaml".into()]));
+    let all = parse_manifest_deps(member, true);
+    let dev_only: Vec<_> = all.difference(&prod).map(String::as_str).collect();
+    assert_eq!(dev_only, ["serde_yaml_ng"]);
+}
