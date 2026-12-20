@@ -1490,3 +1490,48 @@ fn a_wire_retry_too_small_for_the_first_part_and_wake_cannot_spin() {
         assert_eq!(err.code(), busbar_plugin_sdk::fail::failed::F_LIMIT);
     }
 }
+
+#[test]
+fn h2_dial_resumes_only_the_unsent_suffix_on_fragmented_window_updates() {
+    let mut d = Dialled::begin("h2");
+    d.ingest(&h2_frame(4, 0, 0, &[0, 4, 0, 0, 0, 1]));
+    let head = messages_head(8, 4, None);
+    let id = d
+        .open(
+            piece::HEAD | piece::BODY | piece::END,
+            &[head.as_bytes(), b"last"],
+            &[8],
+        )
+        .unwrap();
+    assert_eq!(frame_payloads(d.host.wire(), 0, 1), [b"l".to_vec()]);
+    assert!(d.host.ending(id).is_none());
+    let update = h2_frame(8, 0, 1, &3u32.to_be_bytes());
+    for part in update.chunks(2) {
+        d.ingest(part);
+    }
+    d.pump();
+    assert_eq!(frame_payloads(d.host.wire(), 0, 1).concat(), b"last");
+    assert_eq!(d.host.ending(id).unwrap().how, END_FLUSH);
+}
+
+#[test]
+fn resetting_when_the_h2_connection_window_runs_out_discards_the_tail() {
+    let mut s = Served::begin("h2");
+    let mut opening = H2_OPENING.to_vec();
+    opening.extend(h2_frame(4, 0, 0, &[0, 4, 0, 2, 0, 0]));
+    opening.extend(h2_get(1));
+    s.ingest(&opening);
+    let body = vec![b'x'; 65_536];
+    s.emit(
+        1,
+        piece::HEAD | piece::BODY | piece::END,
+        0,
+        &[status(200, &[]).as_bytes(), &body],
+    );
+    assert_eq!(frame_payloads(s.host.wire(), 0, 1).concat().len(), 65_535);
+    s.emit(1, piece::RESET, 0, &[]);
+    s.ingest(&h2_frame(8, 0, 0, &1u32.to_be_bytes()));
+    s.timer();
+    assert_eq!(frame_payloads(s.host.wire(), 0, 1).concat().len(), 65_535);
+    assert_eq!(s.host.ending(1).unwrap().how, END_FAILED);
+}
