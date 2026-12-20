@@ -189,11 +189,11 @@ fn prerelease_dev_alias_stays_out_of_a_stable_production_range() {
         [[package]]
         name = "helper"
         version = "1.9.0"
-        source = "registry+https://example.org/index"
+        source = "registry+https://github.com/rust-lang/crates.io-index"
         [[package]]
         name = "helper"
         version = "2.0.0-rc.1"
-        source = "registry+https://example.org/index"
+        source = "registry+https://github.com/rust-lang/crates.io-index"
         dependencies = ["ring"]
         [[package]]
         name = "ring"
@@ -324,6 +324,18 @@ fn canonical_git_sources_keep_shared_production_edges() {
             "HTTPS://Example.ORG:443/Org/Helper.git/",
             "https://example.org/Org/Helper",
         ),
+        (
+            "https://example.org/org/./helper.git",
+            "https://example.org/org/helper",
+        ),
+        (
+            "https://example.org/../../org/old/../helper.git/.",
+            "https://example.org/org/helper",
+        ),
+        (
+            "https://example.org/org/%2E/old/.%2e/temp/%2e%2E/helper.git",
+            "https://example.org/org/helper",
+        ),
     ] {
         fs::write(
             root.0.join("app/Cargo.toml"),
@@ -362,6 +374,11 @@ fn canonical_git_sources_keep_shared_production_edges() {
     assert_ne!(repo, git_repository("https://example.org/org/helper"));
     assert_ne!(repo, git_repository("https://example.org:8443/Org/Helper"));
     assert_ne!(repo, git_repository("http://example.org/Org/Helper"));
+    assert_ne!(repo, git_repository("https://example.org/Org//Helper"));
+    assert_ne!(
+        repo,
+        git_repository("https://example.org/Org/..hidden/Helper")
+    );
 }
 
 #[test]
@@ -448,7 +465,7 @@ fn git_dependency_patched_to_path_or_registry_survives_a_dev_alias() {
         (
             "version = '1'",
             "version = '*'",
-            "source = \"registry+https://example.org/index\"",
+            "source = \"registry+https://github.com/rust-lang/crates.io-index\"",
         ),
     ] {
         fs::write(
@@ -533,6 +550,150 @@ fn git_dependency_patched_to_path_or_registry_survives_a_dev_alias() {
 }
 
 #[test]
+fn direct_path_aliases_use_the_declaring_manifests_exact_version() {
+    let root = scratch_workspace();
+    fs::write(
+        root.0.join("Cargo.toml"),
+        r#"
+            [workspace]
+            members = ["app", "current"]
+            exclude = ["older"]
+            [workspace.package]
+            version = "1.2.0"
+            [workspace.dependencies]
+            old = { package = "helper", path = "older", version = "1" }
+        "#,
+    )
+    .unwrap();
+    for (dir, version) in [
+        ("current", "version.workspace = true"),
+        ("older", "version = '1.1.0'"),
+    ] {
+        fs::create_dir(root.0.join(dir)).unwrap();
+        fs::write(
+            root.0.join(dir).join("Cargo.toml"),
+            format!("[package]\nname = 'helper'\n{version}"),
+        )
+        .unwrap();
+    }
+    fs::create_dir(root.0.join("app")).unwrap();
+    let lock = r#"
+        [[package]]
+        name = "app"
+        version = "1.0.0"
+        dependencies = ["helper 1.1.0", "helper 1.2.0"]
+        [[package]]
+        name = "helper"
+        version = "1.1.0"
+        dependencies = ["ring"]
+        [[package]]
+        name = "helper"
+        version = "1.2.0"
+        [[package]]
+        name = "ring"
+        version = "0.17.0"
+    "#;
+    let app = PackageKey::local("app".into(), "1.0.0".into());
+    let current = "helper = { path = '../current' }";
+    let old = "old.workspace = true";
+    for (prod, dev, version) in [(current, old, "1.2.0"), (old, current, "1.1.0")] {
+        fs::write(
+            root.0.join("app/Cargo.toml"),
+            format!(
+                "[package]\nname = 'app'\nversion = '1.0.0'\n[dependencies]\n{prod}\n[dev-dependencies]\n{dev}"
+            ),
+        )
+        .unwrap();
+        let expected = PackageKey::local("helper".into(), version.into());
+        assert_eq!(
+            workspace_graph(&root.0, lock, false)[&app],
+            BTreeSet::from([expected])
+        );
+        if prod == current {
+            check_app(&root.0, lock, false);
+        } else {
+            assert_banned(&root.0, lock, false, "app -> helper -> ring");
+        }
+        assert_banned(&root.0, lock, true, "app -> helper -> ring");
+    }
+}
+
+#[test]
+fn same_version_registry_aliases_keep_only_the_production_index() {
+    let root = scratch_workspace();
+    fs::create_dir(root.0.join("app")).unwrap();
+    fs::write(
+        root.0.join("Cargo.toml"),
+        r#"
+            [workspace]
+            members = ["app"]
+            [workspace.dependencies]
+            private = { package = "helper", version = "1", registry = "internal" }
+        "#,
+    )
+    .unwrap();
+    let app = PackageKey::local("app".into(), "1.0.0".into());
+    let private = "registry+https://example.org/index";
+    let public = "registry+https://github.com/rust-lang/crates.io-index";
+    for (other, index) in [
+        ("helper = '1'", public),
+        ("helper = { version = '1', registry = 'crates-io' }", public),
+        (
+            "helper = { version = '1', registry = 'second' }",
+            "sparse+https://second.example.org/",
+        ),
+    ] {
+        if index != public {
+            fs::create_dir(root.0.join(".cargo")).unwrap();
+            fs::write(
+                root.0.join(".cargo/config.toml"),
+                "[registries]\ninternal.index = 'https://example.org/index'\nsecond.index = 'sparse+https://second.example.org/'",
+            )
+            .unwrap();
+        }
+        let lock = format!(
+            r#"
+                [[package]]
+                name = "app"
+                version = "1.0.0"
+                dependencies = ["helper 1.0.0 ({index})", "helper 1.0.0 ({private})"]
+                [[package]]
+                name = "helper"
+                version = "1.0.0"
+                source = "{index}"
+                [[package]]
+                name = "helper"
+                version = "1.0.0"
+                source = "{private}"
+                dependencies = ["ring"]
+                [[package]]
+                name = "ring"
+                version = "0.17.0"
+            "#
+        );
+        let named = "private.workspace = true";
+        for (prod, dev, source) in [(other, named, index), (named, other, private)] {
+            fs::write(
+                root.0.join("app/Cargo.toml"),
+                format!(
+                    "[package]\nname = 'app'\nversion = '1.0.0'\n[build-dependencies]\n{prod}\n[dev-dependencies]\n{dev}"
+                ),
+            )
+            .unwrap();
+            let graph = workspace_graph(&root.0, &lock, false);
+            assert_eq!(graph[&app].len(), 1, "{prod}");
+            assert_eq!(graph[&app].first().unwrap().source.as_deref(), Some(source));
+            if prod == named {
+                assert_banned(&root.0, &lock, false, "app -> helper -> ring");
+            } else {
+                check_app(&root.0, &lock, false);
+            }
+            assert_banned(&root.0, &lock, true, "app -> helper -> ring");
+        }
+    }
+}
+
+#[test]
 fn versionless_path_dependency_excludes_a_different_version_registry_dev_alias() {
     let root = scratch_workspace();
     fs::write(root.0.join("Cargo.toml"), "[workspace]\nmembers = ['app']").unwrap();
@@ -561,7 +722,7 @@ fn versionless_path_dependency_excludes_a_different_version_registry_dev_alias()
         [[package]]
         name = "helper"
         version = "2.0.0"
-        source = "registry+https://example.org/index"
+        source = "registry+https://github.com/rust-lang/crates.io-index"
         dependencies = ["ring"]
         [[package]]
         name = "ring"
@@ -598,7 +759,7 @@ fn same_version_aliases_keep_only_the_production_source() {
         dependencies = [
             "helper 1.0.0",
             "helper 1.0.0 (git+https://example.org/helper)",
-            "helper 1.0.0 (registry+https://example.org/index)",
+            "helper 1.0.0 (registry+https://github.com/rust-lang/crates.io-index)",
         ]
         [[package]]
         name = "helper"
@@ -610,7 +771,7 @@ fn same_version_aliases_keep_only_the_production_source() {
         [[package]]
         name = "helper"
         version = "1.0.0"
-        source = "registry+https://example.org/index"
+        source = "registry+https://github.com/rust-lang/crates.io-index"
         dependencies = ["ring"]
         [[package]]
         name = "ring"
@@ -629,7 +790,7 @@ fn same_version_aliases_keep_only_the_production_source() {
             "published",
             "local",
             "remote",
-            Some("registry+https://example.org/index"),
+            Some("registry+https://github.com/rust-lang/crates.io-index"),
         ),
     ] {
         fs::write(
