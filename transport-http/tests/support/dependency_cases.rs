@@ -3,6 +3,42 @@
 use super::*;
 
 #[test]
+fn leading_bom_preserves_the_first_manifest_table() {
+    let member = "\u{feff}[package]\r\nname = 'member'\r\n";
+    assert_eq!(package_name(member).as_deref(), Some("member"));
+    let root = "\u{feff}[workspace]\nmembers = ['member']";
+    assert_eq!(workspace_members(root), ["member"]);
+    let deps = "\u{feff}[dependencies]\nring = '0.17'";
+    assert!(parse_manifest_deps(deps, false).contains("ring"));
+}
+
+#[test]
+#[should_panic(expected = "app -> busbar-transport-http -> url -> ring")]
+fn pruning_member_dev_edges_preserves_external_production_paths() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    // Both url and serde_json are dev-only for the local member. Only url
+    // is also a production dependency of the registry package.
+    let lock = r#"
+        [[package]]
+        name = "busbar-transport-http"
+        version = "1.0.0"
+        source = "registry+https://github.com/rust-lang/crates.io-index"
+        dependencies = ["url"]
+        [[package]]
+        name = "busbar-transport-http"
+        version = "1.6.0"
+        dependencies = ["url", "serde_json"]
+        [[package]]
+        name = "url"
+        dependencies = ["ring"]
+    "#;
+    let graph = workspace_graph(root, lock, false);
+    assert!(!graph["busbar-transport-http"].contains("serde_json"));
+    let direct = BTreeSet::from(["busbar-transport-http".into()]);
+    check_lockfile_graph("app", &direct, &graph);
+}
+
+#[test]
 fn escaped_dependency_names_resolve_before_policy_and_graph_checks() {
     let root = r#"
         [workspace.dependencies]
