@@ -1390,3 +1390,8 @@ fake = '1'
         );
     }
 }
+
+#[test]
+fn build_script_main_passes_for_workspace_package() {
+    main();
+}
