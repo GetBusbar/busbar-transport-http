@@ -150,26 +150,36 @@ fn classify_section(header: &str, include_dev: bool) -> (DepSection, Option<Stri
     if is_norm_table || (include_dev && is_dev_table) {
         return (DepSection::Table, None);
     }
+    for prefix in ["dev-dependencies.", ".dev-dependencies."] {
+        if let Some(sub) = if prefix.starts_with('.') {
+            inner.rsplit_once(prefix).map(|(_, s)| s)
+        } else {
+            inner.strip_prefix(prefix)
+        } {
+            if !include_dev {
+                return (DepSection::Other, None);
+            }
+            let name = sub.trim().trim_matches('"').trim_matches('\'');
+            if !name.is_empty() && !name.contains('.') {
+                return (DepSection::Subtable, Some(name.to_owned()));
+            }
+            return (DepSection::Other, None);
+        }
+    }
     for prefix in [
         "dependencies.",
         "build-dependencies.",
         ".dependencies.",
         ".build-dependencies.",
     ] {
-        if let Some((_, sub)) = inner.rsplit_once(prefix) {
+        if let Some(sub) = if prefix.starts_with('.') {
+            inner.rsplit_once(prefix).map(|(_, s)| s)
+        } else {
+            inner.strip_prefix(prefix)
+        } {
             let name = sub.trim().trim_matches('"').trim_matches('\'');
             if !name.is_empty() && !name.contains('.') {
                 return (DepSection::Subtable, Some(name.to_owned()));
-            }
-        }
-    }
-    if include_dev {
-        for prefix in ["dev-dependencies.", ".dev-dependencies."] {
-            if let Some((_, sub)) = inner.rsplit_once(prefix) {
-                let name = sub.trim().trim_matches('"').trim_matches('\'');
-                if !name.is_empty() && !name.contains('.') {
-                    return (DepSection::Subtable, Some(name.to_owned()));
-                }
             }
         }
     }
