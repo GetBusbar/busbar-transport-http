@@ -3,6 +3,113 @@
 use super::*;
 
 #[test]
+fn escaped_dependency_names_resolve_before_policy_and_graph_checks() {
+    let root = r#"
+        [workspace.dependencies]
+        "sh\u0061red" = { package = "op\u0065nssl", version = "1" }
+    "#;
+    let manifest = r#"
+        ["depend\u0065ncies"]
+        "rus\u0074ls" = "1"
+        alias = { "pack\u0061ge" = "ri\u006eg", version = "0.17" }
+        shared."work\u0073pace" = true
+        [build-dependencies."\U00000073ha2"]
+        version = "1"
+        [target.'cfg(unix)'.dependencies.helper]
+        package = """
+hyper\
+              -rustls"""
+    "#;
+    let deps = resolved_deps(manifest, false, &workspace_aliases(root));
+    assert_eq!(
+        deps,
+        BTreeSet::from([
+            "rustls".into(),
+            "ring".into(),
+            "openssl".into(),
+            "sha2".into(),
+            "hyper-rustls".into(),
+        ])
+    );
+    assert!(deps.iter().all(|name| is_banned(name)));
+}
+
+#[test]
+fn basic_string_escapes_decode_once_and_literal_strings_stay_literal() {
+    assert_eq!(
+        unquote(r#""a\"b\\c\b\t\n\f\r\u00e9\U0001F600""#),
+        "a\"b\\c\u{8}\t\n\u{c}\ré😀"
+    );
+    assert_eq!(unquote(r#""\\u0072ing""#), r"\u0072ing");
+    assert_eq!(unquote(r"'\u0072ing'"), r"\u0072ing");
+    assert_eq!(unquote(r#"'quoted"'"#), "quoted\"");
+}
+
+#[test]
+fn workspace_graph_uses_only_workspace_members_and_package_names() {
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = env::temp_dir().join(format!(
+        "http-workspace-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    fs::create_dir(&dir).unwrap();
+    let root = Scratch(dir);
+    fs::write(
+        root.0.join("Cargo.toml"),
+        r#"
+            [workspace]
+            "members" = [
+                'one', # ignored "missing"
+                "two\u0023,]",
+            ]
+            [workspace.metadata]
+            members = ["unrelated"]
+        "#,
+    )
+    .unwrap();
+    for (path, name) in [("one", "first"), ("two#,]", "second")] {
+        let member = root.0.join(path);
+        fs::create_dir(&member).unwrap();
+        fs::write(
+            member.join("Cargo.toml"),
+            format!(
+                r#"
+                    [package]
+                    description = '''
+                    name = "wrong"
+                    '''
+                    "name" = '{name}'
+                    [dependencies]
+                    shared = "1"
+                    [dev-dependencies]
+                    shared = "1"
+                    only = {{ package = "ri\u006eg", version = "0.17" }}
+                "#
+            ),
+        )
+        .unwrap();
+    }
+    let lock = r#"
+        [[package]]
+        name = "first"
+        dependencies = ["shared", "ring"]
+        [[package]]
+        name = "second"
+        dependencies = ["shared", "ring"]
+    "#;
+    let graph = workspace_graph(&root.0, lock, false);
+    for name in ["first", "second"] {
+        assert_eq!(graph[name], BTreeSet::from(["shared".into()]));
+    }
+}
+
+#[test]
 fn dependency_subtables_respect_kind_and_renames() {
     let manifest = r#"
         [dev-dependencies.sha2]

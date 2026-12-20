@@ -784,6 +784,60 @@ fn final_h2_uploads_remain_cancellable_across_a_credit_burst() {
 }
 
 #[test]
+fn final_h2_responses_flush_before_credit_can_be_revoked() {
+    for alpn in ["h2", ""] {
+        let mut s = Served::begin(alpn);
+        let window = |size| h2_frame(4, 0, 0, &[0, 4, 0, 0, 0, size]);
+        let mut opening = H2_OPENING.to_vec();
+        opening.extend(window(0));
+        s.ingest(&opening);
+        let head = status(200, &[]);
+        let mut burst = window(1);
+        // Wake 150 response writers and 150 request readers in one ingest.
+        // Leave a second byte on the last stream so there is always a RESET
+        // to send, even if every writer ran before the poll limit.
+        let streams = (1..=299u32).step_by(2);
+        for wire in streams.clone() {
+            let mut request = h2_get(wire);
+            request[4] = 4; // END_HEADERS only
+            s.ingest(&request);
+            let body: &[u8] = if wire == 299 { b"xy" } else { b"x" };
+            s.emit(
+                u64::from(wire),
+                piece::HEAD | piece::BODY | piece::END,
+                0,
+                &[head.as_bytes(), body],
+            );
+            assert!(s.host.ending(u64::from(wire)).is_none());
+            burst.extend(h2_frame(0, 1, wire, &[]));
+        }
+
+        s.ingest(&burst);
+        let flushed = s.host.ending(1);
+        s.ingest(&window(0));
+        let cut = streams
+            .clone()
+            .find(|&wire| s.host.ending(u64::from(wire)).is_none())
+            .unwrap();
+        let before = frame_payloads(s.host.wire(), 0, cut);
+        s.emit(u64::from(cut), piece::RESET, 7, &[]);
+        s.ingest(&window(2));
+        s.timer();
+        assert_eq!(frame_payloads(s.host.wire(), 0, cut), before);
+        assert_eq!(
+            frame_payloads(s.host.wire(), 3, cut),
+            [7u32.to_be_bytes().to_vec()]
+        );
+        assert_eq!(flushed.unwrap().how, END_FLUSH);
+        for wire in streams {
+            let expected = if wire == cut { END_FAILED } else { END_FLUSH };
+            assert_eq!(s.host.ending(u64::from(wire)).unwrap().how, expected);
+        }
+        assert_eq!(s.session.streams(), 0);
+    }
+}
+
+#[test]
 fn eof_drains_all_queued_h2_exchanges_before_close() {
     use busbar_plugin_sdk::memio::records::tag;
     use std::collections::BTreeSet;
