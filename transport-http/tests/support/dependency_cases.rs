@@ -212,7 +212,7 @@ fn git_patch_keeps_the_production_edge_alongside_a_git_dev_alias() {
             [workspace]
             members = ["app"]
             [patch.crates-io]
-            helper = { git = "https://example.org/production" }
+            helper = { git = "https://example.org/production.git", branch = "stable" }
         "#,
     )
     .unwrap();
@@ -226,7 +226,7 @@ fn git_patch_keeps_the_production_edge_alongside_a_git_dev_alias() {
             [dependencies]
             helper = "1"
             [dev-dependencies]
-            other = { package = "helper", git = "https://example.org/dev" }
+            other = { package = "helper", git = "https://example.org/dev.git" }
         "#,
     )
     .unwrap();
@@ -235,13 +235,13 @@ fn git_patch_keeps_the_production_edge_alongside_a_git_dev_alias() {
         name = "app"
         version = "1.0.0"
         dependencies = [
-            "helper 1.0.0 (git+https://example.org/production)",
+            "helper 1.0.0 (git+https://example.org/production?branch=stable)",
             "helper 1.0.0 (git+https://example.org/dev)",
         ]
         [[package]]
         name = "helper"
         version = "1.0.0"
-        source = "git+https://example.org/production#abc"
+        source = "git+https://example.org/production?branch=stable#abc"
         dependencies = ["ring"]
         [[package]]
         name = "helper"
@@ -252,12 +252,17 @@ fn git_patch_keeps_the_production_edge_alongside_a_git_dev_alias() {
         version = "0.17.0"
     "#;
     assert_banned(&root.0, lock, false, "app -> helper -> ring");
+    let dev_only = lock
+        .replace("dependencies = [\"ring\"]", "")
+        .replace("dev#def\"", "dev#def\"\ndependencies = [\"ring\"]");
+    check_app(&root.0, &dev_only, false);
+    assert_banned(&root.0, &dev_only, true, "app -> helper -> ring");
 
     // A dev alias from another registry doesn't disprove the crates.io patch.
     let manifest = root.0.join("app/Cargo.toml");
-    let mut text = fs::read_to_string(&manifest).unwrap();
-    text.push_str("published = { package = 'helper', version = '1', registry = 'other' }\n");
-    fs::write(manifest, text).unwrap();
+    let text = fs::read_to_string(&manifest).unwrap();
+    let published = "published = { package = 'helper', version = '1', registry = 'other' }";
+    fs::write(&manifest, format!("{text}{published}")).unwrap();
     let mut mixed = lock.replace(
         "dependencies = [\n",
         "dependencies = [\n            \"helper 1.0.0 (registry+https://example.org/index)\",\n",
@@ -271,6 +276,101 @@ fn git_patch_keeps_the_production_edge_alongside_a_git_dev_alias() {
         "#,
     );
     assert_banned(&root.0, &mixed, false, "app -> helper -> ring");
+    let app = PackageKey::local("app".into(), "1.0.0".into());
+    assert!(workspace_graph(&root.0, &mixed, false)[&app]
+        .iter()
+        .all(|edge| edge.source.as_deref() != Some("git+https://example.org/dev#def")));
+
+    // The same locked repositories can come from a direct Git dependency
+    // or a patch of a different Git upstream. Only that upstream's patch applies.
+    fs::write(
+        manifest,
+        text.replace("helper = \"1\"", "helper.workspace = true"),
+    )
+    .unwrap();
+    for upstream in ["production", "upstream"] {
+        fs::write(
+            root.0.join("Cargo.toml"),
+            format!(
+                r#"
+                    [workspace]
+                    members = ["app"]
+                    [workspace.dependencies]
+                    helper = {{ git = "https://example.org/{upstream}.git" }}
+                    [patch."https://example.org/upstream"]
+                    helper = {{ git = "https://example.org/production.git", branch = "stable" }}
+                    [patch."https://example.org/unrelated"]
+                    helper = {{ git = "https://example.org/dev" }}
+                "#
+            ),
+        )
+        .unwrap();
+        check_app(&root.0, &dev_only, false);
+        assert_banned(&root.0, lock, false, "app -> helper -> ring");
+    }
+}
+
+#[test]
+fn git_dependency_patched_to_path_or_registry_survives_a_dev_alias() {
+    let root = scratch_workspace();
+    fs::create_dir(root.0.join("app")).unwrap();
+    for (replacement, alias, source) in [
+        ("path = 'vendor/helper'", "path = '../other'", ""),
+        (
+            "version = '1'",
+            "version = '*'",
+            "source = \"registry+https://example.org/index\"",
+        ),
+    ] {
+        fs::write(
+            root.0.join("Cargo.toml"),
+            format!(
+                r#"
+                    [workspace]
+                    members = ["app"]
+                    [patch."https://example.org/helper"]
+                    patched = {{ package = "helper", {replacement} }}
+                "#
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.0.join("app/Cargo.toml"),
+            format!(
+                r#"
+                    [package]
+                    name = "app"
+                    version = "1.0.0"
+                    [dependencies]
+                    helper = {{ git = "https://example.org/helper.git" }}
+                    [dev-dependencies]
+                    other = {{ package = "helper", {alias} }}
+                "#
+            ),
+        )
+        .unwrap();
+        let lock = format!(
+            r#"
+                [[package]]
+                name = "app"
+                version = "1.0.0"
+                dependencies = ["helper 1.0.0", "helper 2.0.0"]
+                [[package]]
+                name = "helper"
+                version = "1.0.0"
+                {source}
+                dependencies = ["ring"]
+                [[package]]
+                name = "helper"
+                version = "2.0.0"
+                {source}
+                [[package]]
+                name = "ring"
+                version = "0.17.0"
+            "#
+        );
+        assert_banned(&root.0, &lock, false, "app -> helper -> ring");
+    }
 }
 
 #[test]
