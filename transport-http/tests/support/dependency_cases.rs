@@ -2,6 +2,168 @@
 
 use super::*;
 
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn scratch_workspace() -> Scratch {
+    let dir = env::temp_dir().join(format!(
+        "http-workspace-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    fs::create_dir(&dir).unwrap();
+    Scratch(dir)
+}
+
+fn check_app(root: &Path, lock: &str, include_dev: bool) {
+    let graph = workspace_graph(root, lock, include_dev);
+    let manifest = fs::read_to_string(root.join("app/Cargo.toml")).unwrap();
+    let direct = parse_manifest_deps(&manifest, include_dev);
+    check_lockfile_graph("app", &direct, &graph);
+}
+
+fn assert_banned(root: &Path, lock: &str, include_dev: bool, chain: &str) {
+    let error = std::panic::catch_unwind(|| check_app(root, lock, include_dev)).unwrap_err();
+    let message = error.downcast_ref::<String>().unwrap();
+    assert!(message.contains(chain), "{message}");
+}
+
+#[test]
+fn external_path_package_keeps_its_production_edges() {
+    let root = scratch_workspace();
+    fs::write(
+        root.0.join("Cargo.toml"),
+        "[workspace]\nmembers = ['app', 'local']\n[workspace.package]\nversion = '1.0.0'",
+    )
+    .unwrap();
+    for (dir, manifest) in [
+        (
+            "app",
+            "[package]\nname = 'app'\nversion = '1.0.0'\n[dependencies]\nhelper = { path = '../../external' }",
+        ),
+        (
+            "local",
+            "[package]\nname = 'helper'\nversion.workspace = true\n[dev-dependencies]\nurl = '2'",
+        ),
+    ] {
+        fs::create_dir(root.0.join(dir)).unwrap();
+        fs::write(root.0.join(dir).join("Cargo.toml"), manifest).unwrap();
+    }
+    let lock = r#"
+        [[package]]
+        name = "app"
+        version = "1.0.0"
+        dependencies = ["helper 2.0.0"]
+        [[package]]
+        name = "helper"
+        version = "1.0.0"
+        dependencies = ["url"]
+        [[package]]
+        name = "helper"
+        version = "2.0.0"
+        dependencies = ["url"]
+        [[package]]
+        name = "url"
+        version = "2.5.0"
+        dependencies = ["ring"]
+        [[package]]
+        name = "ring"
+        version = "0.17.0"
+    "#;
+    let local = lock.replace("helper 2.0.0", "helper 1.0.0");
+    check_app(&root.0, &local, false);
+    assert_banned(&root.0, lock, false, "app -> helper -> url -> ring");
+}
+
+#[test]
+fn dev_alias_does_not_add_an_older_helpers_dependencies_to_production() {
+    let root = scratch_workspace();
+    fs::write(
+        root.0.join("Cargo.toml"),
+        "[workspace]\nmembers = ['app']\n[workspace.dependencies]\nhelper = '2'",
+    )
+    .unwrap();
+    fs::create_dir(root.0.join("app")).unwrap();
+    fs::write(
+        root.0.join("app/Cargo.toml"),
+        r#"
+            [package]
+            name = "app"
+            version = "1.0.0"
+            [dependencies]
+            helper.workspace = true
+            [dev-dependencies]
+            old = { package = "helper", version = "1" }
+        "#,
+    )
+    .unwrap();
+    let lock = r#"
+        [[package]]
+        name = "app"
+        version = "1.0.0"
+        dependencies = ["helper 1.0.0", "helper 2.0.0"]
+        [[package]]
+        name = "helper"
+        version = "1.0.0"
+        dependencies = ["ring"]
+        [[package]]
+        name = "helper"
+        version = "2.0.0"
+        [[package]]
+        name = "ring"
+        version = "0.17.0"
+    "#;
+    check_app(&root.0, lock, false);
+    assert_banned(&root.0, lock, true, "app -> helper -> ring");
+    let manifest = root.0.join("app/Cargo.toml");
+    let reversed = fs::read_to_string(&manifest)
+        .unwrap()
+        .replace("helper.workspace = true", "helper = '1'")
+        .replace("version = \"1\"", "version = \"2\"");
+    fs::write(manifest, reversed).unwrap();
+    assert_banned(&root.0, lock, false, "app -> helper -> ring");
+}
+
+#[test]
+fn transitive_edge_selects_only_the_locked_helper_version() {
+    let root = scratch_workspace();
+    fs::write(root.0.join("Cargo.toml"), "[workspace]\nmembers = ['app']").unwrap();
+    fs::create_dir(root.0.join("app")).unwrap();
+    fs::write(
+        root.0.join("app/Cargo.toml"),
+        "[package]\nname = 'app'\nversion = '1.0.0'\n[dependencies]\nbridge = '1'\n[dev-dependencies]\nhelper = '1'",
+    )
+    .unwrap();
+    let lock = r#"
+        [[package]]
+        name = "app"
+        version = "1.0.0"
+        dependencies = ["bridge", "helper 1.0.0"]
+        [[package]]
+        name = "bridge"
+        version = "1.0.0"
+        dependencies = ["helper 2.0.0"]
+        [[package]]
+        name = "helper"
+        version = "1.0.0"
+        dependencies = ["ring"]
+        [[package]]
+        name = "helper"
+        version = "2.0.0"
+        [[package]]
+        name = "ring"
+        version = "0.17.0"
+    "#;
+    check_app(&root.0, lock, false);
+    let banned = lock.replace("helper 2.0.0", "helper 1.0.0");
+    assert_banned(&root.0, &banned, false, "app -> bridge -> helper -> ring");
+}
+
 #[test]
 fn leading_bom_preserves_the_first_manifest_table() {
     let member = "\u{feff}[package]\r\nname = 'member'\r\n";
@@ -83,19 +245,7 @@ fn basic_string_escapes_decode_once_and_literal_strings_stay_literal() {
 
 #[test]
 fn workspace_graph_uses_only_workspace_members_and_package_names() {
-    struct Scratch(PathBuf);
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-    let dir = env::temp_dir().join(format!(
-        "http-workspace-{}-{:?}",
-        std::process::id(),
-        std::thread::current().id()
-    ));
-    fs::create_dir(&dir).unwrap();
-    let root = Scratch(dir);
+    let root = scratch_workspace();
     fs::write(
         root.0.join("Cargo.toml"),
         r#"
