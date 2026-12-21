@@ -2049,3 +2049,125 @@ fn http11_missing_or_duplicate_host_gets_400_and_closes() {
     let h2 = ingest(&mut s, 2, &h2_opening());
     assert_eq!(heads(&h2), [(1, true)]);
 }
+
+#[test]
+fn a_101_selects_the_protocol_named_in_the_response_upgrade_header() {
+    // Client offers multiple protocols across comma-separated and repeated Upgrade lines.
+    for req in [
+        b"GET /ws HTTP/1.1\r\nhost: t\r\nupgrade: h2c, websocket\r\nconnection: upgrade\r\n\r\nframe"
+            .as_slice(),
+        b"GET /ws HTTP/1.1\r\nhost: t\r\nupgrade: h2c\r\nupgrade: websocket\r\nconnection: upgrade\r\n\r\nframe"
+            .as_slice(),
+    ] {
+        let mut s = accepted(1);
+        assert_eq!(heads(&ingest(&mut s, 2, req)), [(1, true)]);
+        let answer = emit(
+            &mut s,
+            3,
+            1,
+            E_HEAD,
+            0,
+            status(101, &[("upgrade", "WebSocket/13")]).as_bytes(),
+        );
+        assert_eq!(
+            upgrade(&answer),
+            (vec![&b"websocket"[..]], vec![&b"frame"[..]])
+        );
+    }
+
+    // Selecting a protocol not offered by the request is refused.
+    let mut s = accepted(1);
+    assert_eq!(heads(&ingest(&mut s, 2, ASKS_H2C)), [(1, true)]);
+    let mut out = Reply::new();
+    let err = s
+        .emit(
+            3,
+            1,
+            E_HEAD,
+            (0, 0),
+            &[status(101, &[("upgrade", "websocket")]).as_bytes()],
+            &mut out,
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), busbar_plugin_sdk::fail::refused::R_INVALID);
+}
+
+#[test]
+fn a_101_on_an_http10_request_is_refused() {
+    let req = b"GET /ws HTTP/1.0\r\nupgrade: websocket\r\nconnection: upgrade\r\n\r\n";
+    for resp in [status(101, &[("upgrade", "websocket")]), status(101, &[])] {
+        let mut s = accepted(1);
+        assert_eq!(heads(&ingest(&mut s, 2, req)), [(1, true)]);
+        let mut out = Reply::new();
+        let err = s
+            .emit(3, 1, E_HEAD, (0, 0), &[resp.as_bytes()], &mut out)
+            .unwrap_err();
+        assert_eq!(err.code(), busbar_plugin_sdk::fail::refused::R_INVALID);
+    }
+}
+
+#[test]
+fn response_header_limit_matches_headermap_between_fast_and_hyper() {
+    let build = |distinct: usize, extra_dup: usize| {
+        let names: Vec<String> = (0..distinct).map(|i| format!("x-{i}")).collect();
+        let mut lines: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), "1")).collect();
+        for _ in 0..extra_dup {
+            lines.push((names[0].as_str(), "2"));
+        }
+        status(200, &lines)
+    };
+    let cases = [
+        ("exact max distinct (24576)", build(24_576, 0), true),
+        ("over max distinct (24577)", build(24_577, 0), false),
+        ("max distinct plus trailing dup", build(24_576, 1), false),
+        ("repeated single name past 32768", build(1, 33_000), true),
+    ];
+    for (name, head, expect_ok) in &cases {
+        for hyper in [false, true] {
+            let mut s = accepted(1);
+            if hyper {
+                s = s.hyper_only();
+            }
+            assert_eq!(heads(&ingest(&mut s, 2, GET)), [(1, true)]);
+            let mut out = Reply::new();
+            let res = s.emit(3, 1, E_HEAD | E_END, (0, 0), &[head.as_bytes()], &mut out);
+            assert_eq!(res.is_ok(), *expect_ok, "hyper={hyper} {name}: got {res:?}");
+        }
+    }
+}
+
+#[test]
+fn status_205_reset_content_transmits_no_body() {
+    for head in [status(205, &[("content-length", "2")]), status(205, &[])] {
+        for hyper in [false, true] {
+            let mut s = accepted(1);
+            if hyper {
+                s = s.hyper_only();
+            }
+            assert_eq!(heads(&ingest(&mut s, 2, GET)), [(1, true)]);
+            let mut out = Reply::new();
+            s.emit(
+                3,
+                1,
+                E_HEAD | E_BODY | E_END,
+                (0, 0),
+                &[head.as_bytes(), b"ok"],
+                &mut out,
+            )
+            .expect("205 response");
+            let wire = dateless(&written(&read(&out)));
+            assert!(
+                wire.starts_with("HTTP/1.1 205 Reset Content\r\n"),
+                "hyper={hyper} wire={wire:?}"
+            );
+            assert!(
+                wire.contains("content-length: 0\r\n"),
+                "hyper={hyper} expected content-length: 0, wire={wire:?}"
+            );
+            assert!(
+                wire.ends_with("\r\n\r\n"),
+                "hyper={hyper} 205 must transmit no body, wire={wire:?}"
+            );
+        }
+    }
+}
