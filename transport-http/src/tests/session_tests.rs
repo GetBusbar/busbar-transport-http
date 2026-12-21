@@ -2131,3 +2131,97 @@ fn server_malformed_trailers_with_a_head_leave_the_response_retryable() {
         );
     }
 }
+
+#[test]
+fn http11_missing_or_duplicate_host_gets_400_and_closes() {
+    let invalid_requests: &[(&str, &[u8])] = &[
+        ("missing host", b"GET /x HTTP/1.1\r\n\r\n"),
+        (
+            "duplicate host",
+            b"GET /x HTTP/1.1\r\nhost: a\r\nhost: b\r\n\r\n",
+        ),
+        (
+            "mixed-case duplicate host",
+            b"GET /x HTTP/1.1\r\nHost: a\r\nhost: b\r\n\r\n",
+        ),
+        (
+            "missing host with body",
+            b"POST /x HTTP/1.1\r\ncontent-length: 2\r\n\r\nhi",
+        ),
+        (
+            "duplicate host with body",
+            b"POST /x HTTP/1.1\r\nhost: a\r\nhost: b\r\ncontent-length: 2\r\n\r\nhi",
+        ),
+        ("head missing host", b"HEAD /x HTTP/1.1\r\n\r\n"),
+    ];
+    for hyper in [false, true] {
+        for (name, request) in invalid_requests {
+            let mut s = accepted(1);
+            if hyper {
+                s = s.hyper_only();
+            }
+            let answer = ingest(&mut s, 2, request);
+            let wire = written(&answer);
+            assert!(
+                heads(&answer).is_empty(),
+                "hyper={hyper} {name}: invalid Host must not open a stream: {answer:?}"
+            );
+            assert!(
+                wire.starts_with(b"HTTP/1.1 400 Bad Request\r\n"),
+                "hyper={hyper} {name}: expected 400 Bad Request, got {:?}",
+                String::from_utf8_lossy(&wire)
+            );
+            assert_eq!(
+                count(&answer, tag::CLOSE),
+                1,
+                "hyper={hyper} {name}: expected connection close: {answer:?}"
+            );
+
+            // Same violation on a kept-alive second request.
+            let mut s = accepted(1);
+            if hyper {
+                s = s.hyper_only();
+            }
+            assert_eq!(heads(&ingest(&mut s, 2, GET)), [(1, true)]);
+            let _ = emit(
+                &mut s,
+                3,
+                1,
+                E_HEAD,
+                SH_END_STREAM,
+                status(204, &[]).as_bytes(),
+            );
+            let answer = ingest(&mut s, 4, request);
+            let wire = written(&answer);
+            assert!(
+                heads(&answer).is_empty(),
+                "hyper={hyper} {name} (second): invalid Host must not open a stream: {answer:?}"
+            );
+            assert!(
+                wire.starts_with(b"HTTP/1.1 400 Bad Request\r\n"),
+                "hyper={hyper} {name} (second): expected 400 Bad Request, got {:?}",
+                String::from_utf8_lossy(&wire)
+            );
+            assert_eq!(
+                count(&answer, tag::CLOSE),
+                1,
+                "hyper={hyper} {name} (second): expected connection close: {answer:?}"
+            );
+        }
+
+        // HTTP/1.0 without Host remains valid.
+        let mut s = accepted(1);
+        if hyper {
+            s = s.hyper_only();
+        }
+        let h10 = ingest(&mut s, 2, b"GET / HTTP/1.0\r\n\r\n");
+        assert_eq!(heads(&h10), [(1, true)], "hyper={hyper} HTTP/1.0");
+        assert!(written(&h10).is_empty(), "hyper={hyper} HTTP/1.0");
+        assert_eq!(count(&h10, tag::CLOSE), 0, "hyper={hyper} HTTP/1.0");
+    }
+
+    // HTTP/2 remains unaffected by HTTP/1.1 Host cardinality checks.
+    let mut s = accepted(1);
+    let h2 = ingest(&mut s, 2, &h2_opening());
+    assert_eq!(heads(&h2), [(1, true)]);
+}
