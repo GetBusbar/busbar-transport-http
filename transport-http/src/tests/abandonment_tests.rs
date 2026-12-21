@@ -123,3 +123,28 @@ fn unsent_no_new_streams_reserves_control_room_for_final_event() {
         .collect();
     assert_eq!(rest_tags, [tag::STREAM_END, tag::NO_NEW_STREAMS]);
 }
+
+#[test]
+fn trailer_conversion_error_resets_stream_instead_of_dropping_trailers() {
+    let mut mio = MemIo::new();
+    let hub = Hub::new(mio.executor(), mio.labels());
+    let shared = Bytes::from(vec![b'x'; 32 * 1024]);
+    let mut trailers = http::HeaderMap::new();
+    for _ in 0..520 {
+        trailers.append(
+            http::header::HeaderName::from_static("x-big"),
+            HeaderValue::from_maybe_shared(shared.clone()).expect("value"),
+        );
+    }
+    assert!(
+        !tell_trailers(&hub, FIRST_STREAM, &trailers),
+        "oversized trailers must fail conversion"
+    );
+
+    let mut out = Reply::new();
+    finish(&mut mio, &hub, &mut out, 2, Call::Ingest).expect("finish");
+    let tags: Vec<u16> = Records::new(out.as_bytes())
+        .map(|r| r.expect("record").tag)
+        .collect();
+    assert_eq!(tags, [tag::STREAM_RESET]);
+}
