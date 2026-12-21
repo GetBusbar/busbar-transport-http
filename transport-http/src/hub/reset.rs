@@ -1,11 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Once the request body is gone, hyper exposes only cancellation by
-//! dropping the response. h2 emits RST_STREAM(CANCEL) for that drop.
-//! Its Failed label identifies the exact end of the encoded RST_STREAM,
-//! so we can supply the caller's reason without parsing frames, looking
-//! inside DATA, or counting the sealed bytes absent from this pipe.
+//! Patches the 4-byte error code of h2's `RST_STREAM(CANCEL)` frames at the exact serializer
+//! offset marked by `Failed` labels so caller reset reasons reach the wire without frame parsing.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::pin::Pin;

@@ -1,13 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Compile-time Zero-Shadow-Crypto gate (Layer 1B).
-//!
-//! Fails compilation if any banned crypto or TLS crate enters this plugin via:
-//! 1. Direct `[dependencies]` or `[build-dependencies]` in `Cargo.toml` (plus `[dev-dependencies]`
-//!    when `BUSBAR_SHADOW_CRYPTO_INCLUDE_DEV=1`),
-//! 2. Transitive normal/build dependency edges in the workspace `Cargo.lock`, or
-//! 3. Production source imports under `src/**/*.rs` outside `#[cfg(test)]`.
+//! Compile-time gate rejecting banned crypto/TLS crates in manifests, `Cargo.lock`, and non-test `src/`.
 
 #![forbid(unsafe_code)]
 #![doc(test(attr(forbid(unsafe_code))))]
@@ -485,10 +479,8 @@ impl Dependency {
                 }))
     }
 
-    // Resolve a declaration against the member's entire set of locked edges.
-    // A compatible source at another version can satisfy the declaration.
-    // An unused patch or an incompatible version cannot. If no source fits,
-    // an unseen Cargo override (e.g. --config) may point at *any* source.
+    // Resolve against the member's locked edges; fall back to any matching package
+    // when an unseen Cargo override (e.g. --config) may have redirected the source.
     fn locked_edges<'a>(
         &self,
         edges: &'a BTreeSet<PackageKey>,
@@ -593,9 +585,7 @@ fn split_toml(text: &str, separator: u8) -> impl Iterator<Item = &str> {
     })
 }
 
-/// Inline tables introduce the same paths as dotted keys and sections.
-/// Visit the table itself too: a dependency can have only a version or
-/// features, without a package rename or workspace flag.
+// Visit the table itself too: a dependency may have only a version or features.
 fn assignment(field: &str, path: &mut Vec<String>, visit: &mut impl FnMut(&[String], &str)) {
     let mut parts = split_toml(field, b'=');
     let Some((key, value)) = parts.next().zip(parts.next()) else {
@@ -938,9 +928,7 @@ fn permits_version(requirement: Option<&str>, version: &str) -> bool {
     matches && eligible
 }
 
-/// Cargo.lock merges dependency kinds for workspace packages. Subtract only edges
-/// declared exclusively for development, keeping shared normal/build edges and
-/// the locked graph of external packages intact.
+// Cargo.lock merges dependency kinds; subtract edges declared exclusively as dev-dependencies.
 fn workspace_graph(root: &Path, lock: &str, include_dev: bool) -> DependencyGraph {
     let mut graph = parse_lockfile_adj(lock);
     if include_dev {

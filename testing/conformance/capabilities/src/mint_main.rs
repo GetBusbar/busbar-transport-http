@@ -1,10 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! busbar-conformance-mint: TLSfuzzer's ML-DSA-65 lab credentials for one run (testing/conformance/tlsfuzzer.sh).
-//!
-//! Usage: `busbar-conformance-mint <ca.pem> <ca.key> <client prefix> <server dir> <lab name> <not-before> <not-after>`
-//! (dates `YYYY-MM-DD`). Writes `<client prefix>.pem` and `.key` (profile 1's client leaf, issued by the lab client CA)
-//! and `<server dir>/cert.pem` and `key.pem` (profile 14's server certificate). Any failure exits 1 with the reason on
-//! stderr; the launcher then removes any partial output and records the entries that need them as a LAB GAP.
+//! CLI for minting ephemeral ML-DSA-65 client and server credentials for TLS conformance runs.
 
 #![forbid(unsafe_code)]
 

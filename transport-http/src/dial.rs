@@ -1,29 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE DIAL SIDE'S HTTP/1.1 KEEP-ALIVE FAST PATH (SR6). A dialled HTTP/1.1 conn holds no hyper connection
-//! until a request needs one: while it holds none, an exchange is served here, in the trait calls
-//! themselves: no task on the conn's executor, no hub lock, one walk of each head. What this session writes
-//! and tells, and when, is hyper's client, call for call: the same wire bytes under the same labels (sealed
-//! places included), the same end marks (the hub's own [`Wire`] and verdict), the same STREAM_* records,
-//! NO_NEW_STREAMS, BUSY, WAKE_AT and CLOSE.
-//!
-//! WHICH REQUEST IS TAKEN. Only a request whose bytes are all in the one `emit` that opens it (a whole
-//! head, or a head with its whole body of a stated length, under 256 KiB), with no line that changes how
-//! hyper frames or keeps the conn (`connection`, `transfer-encoding`, `upgrade`, `expect`), a method other
-//! than CONNECT, and a target hyper writes as given. Anything else, decided before a byte of it is read
-//! into the session, makes hyper's client connection, exactly as `begin` made it before the fast path
-//! (numbered after the fast path's streams, with what the fast path still owed handed to the hub), and
-//! hyper then serves the conn for its life.
-//!
-//! THE ANSWER. hyper never saw a fast request, so the answer is read here to the end, as hyper's client
-//! reads it ([`Dial::head`], [`Dial::body`]): httparse with hyper's configuration and limits (100 lines,
-//! the 400 KiB read bound, 64 KiB names), hyper's gating of a head re-read until its end can be in the
-//! bytes, 1xx skipped (101: the head, then the conn is over), hyper's decoder choice (204/304/HEAD,
-//! `transfer-encoding` last coding, content-length lists, close-delimited), its chunked decoder state for
-//! state (extension and trailer limits), its keep-alive rules (HTTP/1.0, `connection` tokens), and what its
-//! connection does after the answer (a byte past the answer on an idle conn, the end of the conn). A failure
-//! is hyper's: STREAM_RESET with RESET_PROTOCOL, and the conn is over.
+//! Client-side HTTP/1.1 keep-alive fast path serving complete requests without hyper tasks.
+//! Hand-off to hyper occurs before accepting any unsupported request, preserving exact wire parity.
 
 use std::borrow::Cow;
 use std::collections::VecDeque;
@@ -47,27 +26,17 @@ use crate::settings::Settings;
 use crate::{h1, invalid, target, wire};
 use crate::{Put, WireOutput};
 
-/// hyper's first read of a head (its read buffer's first size).
 const READ_FIRST: usize = h1::FIRST_READ;
-/// hyper's read buffer bound: a head not whole in this many bytes is too large.
 const READ_MAX: usize = HOLD_MAX;
-/// hyper's most lines in a head (and in a chunked body's trailers).
 const MAX_HEADERS: usize = 100;
-/// The most bytes one STREAM_BODY record carries.
 const PIECE: usize = 16 * 1024;
-/// hyper's bound on a chunked body's extension bytes, over the whole body.
 const EXTENSIONS_LIMIT: u64 = 16 * 1024;
-/// hyper's bound on a chunked body's trailer bytes.
 const TRAILER_LIMIT: usize = 16 * 1024;
-/// hyper's largest content length (`DecodedLength::MAX_LEN`).
+// Matches hyper's `DecodedLength::MAX_LEN`.
 const LEN_MAX: u64 = u64::MAX - 2;
-/// The most lines a request the fast path takes may carry.
 const LINES_MAX: usize = 64;
-/// The longest method the fast path takes.
 const METHOD_MAX: usize = 20;
 
-/// One line of an engine's request head: offsets into its records. `sealed`: the sealed value's length (0:
-/// a plain line, whose value is `value`).
 #[derive(Clone, Copy)]
 struct Line {
     name: (u32, u32),
@@ -75,7 +44,6 @@ struct Line {
     sealed: u32,
 }
 
-/// What the fast path reads of an engine's request head, in one walk of its records.
 struct ReqHead {
     method: (u32, u32),
     path: (u32, u32),
@@ -83,8 +51,6 @@ struct ReqHead {
     body_len: Option<u64>,
 }
 
-/// Reads `bytes` as a dialled request's head the fast path takes, with every check of
-/// `wire::read_request_head`. `None`: hyper's (it refuses the head, or the fast path does not take it).
 fn read_request(
     bytes: &[u8],
     lines: &mut Vec<Line>,
@@ -158,7 +124,6 @@ fn read_request(
     })
 }
 
-/// hyper's chunked decoder states.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Ck {
     Start,
@@ -176,7 +141,6 @@ enum Ck {
     End,
 }
 
-/// A chunked body under way, as hyper's decoder holds it.
 struct Chunked {
     st: Ck,
     size: u64,
@@ -185,7 +149,6 @@ struct Chunked {
     count: usize,
 }
 
-/// How an answer's body is read (hyper's `Decoder`).
 enum Dec {
     Length(u64),
     Chunked(Chunked),
@@ -193,34 +156,29 @@ enum Dec {
 }
 
 enum Phase {
-    /// Waiting for the answer's head; `partial`: the bytes hyper had when its last read of it was partial.
     Head {
+        // Bytes already buffered from a partial head read; skip reparsing until more bytes arrive.
         partial: Option<usize>,
     },
     Body(Dec),
 }
 
-/// The one exchange the fast path has in flight: its request is whole on the wire.
 struct Exchange {
     id: u64,
     head_method: bool,
-    /// The request ceiling's deadline (the exchange's sleep, from the request's `emit`).
     deadline: u64,
     phase: Phase,
     keep_alive: bool,
 }
 
-/// A header map's lines: (name, value) spans, as offsets into the head's bytes.
 type Lines = [((u32, u32), (u32, u32))];
 
-/// What reading the answer came to.
 enum Outcome {
     More,
     Done,
     Fail,
 }
 
-/// A record told to the engine.
 enum Told<'a> {
     Head {
         stream: u64,
@@ -245,8 +203,6 @@ enum Told<'a> {
     },
 }
 
-/// PAIR records of `lines` (offsets into `bytes`) in a header map's order: names lowered, lines of one name
-/// together where the first of them stood.
 fn put_lines(
     w: &mut impl HeadWrite,
     bytes: &[u8],
@@ -375,7 +331,6 @@ impl Events {
     }
 }
 
-/// The values of the lines named `want` (any case), in order.
 fn values<'a>(
     bytes: &'a [u8],
     lines: &'a Lines,
@@ -387,7 +342,7 @@ fn values<'a>(
         .map(move |(_, v)| at(bytes, *v))
 }
 
-/// hyper's `is_complete_fast`: the end of a head can be in `bytes` past what was read before.
+// Fast scan matching hyper's `is_complete_fast` to avoid reparsing incomplete heads.
 fn is_complete_fast(bytes: &[u8], prev_len: usize) -> bool {
     let start = prev_len.saturating_sub(3).min(bytes.len());
     let bytes = &bytes[start..];
@@ -406,7 +361,6 @@ fn is_complete_fast(bytes: &[u8], prev_len: usize) -> bool {
     false
 }
 
-/// A chunk size digit.
 fn hex(size: u64, b: u8) -> Option<u64> {
     let d = match b {
         b'0'..=b'9' => b - b'0',
@@ -417,7 +371,6 @@ fn hex(size: u64, b: u8) -> Option<u64> {
     size.checked_mul(16)?.checked_add(u64::from(d))
 }
 
-/// A trailer byte, under hyper's bound.
 fn push_trailer(ck: &mut Chunked, b: u8) -> Result<(), ()> {
     let Some(t) = ck.trailers.as_mut() else {
         return Err(());
@@ -430,8 +383,7 @@ fn push_trailer(ck: &mut Chunked, b: u8) -> Result<(), ()> {
     Ok(())
 }
 
-/// hyper's chunked decoder over `buf` from `at`: the data goes to `acc`. `Ok(true)`: the body is over.
-/// `late` (bytes past the request ceiling, [`Late`]): ONE data frame at most, cut at hyper's read buffer.
+// Mirrors hyper's chunked decoder; when `late` is set, stops after one buffered data frame.
 fn decode_chunked(
     ck: &mut Chunked,
     buf: &[u8],
@@ -574,8 +526,7 @@ fn decode_chunked(
     }
 }
 
-/// hyper's adaptive read size (`ReadStrategy::Adaptive`): how many bytes its connection reads next, and
-/// whether one short read already asked for a smaller size.
+// Mirrors hyper's `ReadStrategy::Adaptive` buffer sizing so late-timeout cut points match.
 #[derive(Clone, Copy)]
 struct ReadSize {
     next: usize,
@@ -588,8 +539,6 @@ impl ReadSize {
         decrease_now: false,
     };
 
-    /// hyper's `ReadStrategy::record`: a read that fills the size doubles it (up to the read buffer's
-    /// bound); a size shrinks to its lower power of two only after two reads in a row below that.
     fn record(&mut self, bytes_read: usize) {
         if bytes_read >= self.next {
             self.next = self.next.saturating_mul(2).min(READ_MAX);
@@ -609,8 +558,6 @@ impl ReadSize {
         }
     }
 
-    /// hyper's connection reading `len` bytes that wait in the pipe: one read of the current size (or what
-    /// is left) at a time.
     fn read_all(&mut self, mut len: usize) {
         while len > 0 {
             let n = self.next.min(len);
@@ -620,10 +567,7 @@ impl ReadSize {
     }
 }
 
-/// An ingest at or past the request ceiling with no timer call between (hyper's timer fires in the same
-/// run as its connection reads the bytes): hyper's connection hands its exchange the answer's head and
-/// one body frame, cut where its read buffer ends, and then the exchange's sleep ends it. `old`: the
-/// bytes hyper had read before this call; `size`: its read size then, at which it reads the call's own.
+// Tracks where hyper's read buffer would end when ingest arrives at or past the request deadline.
 #[derive(Clone, Copy)]
 struct Late {
     old: usize,
@@ -631,7 +575,6 @@ struct Late {
 }
 
 impl Late {
-    /// Where hyper's read buffer ends when its decoder reads at `pos` (`total`: every byte here).
     fn buffered(self, pos: usize, total: usize) -> usize {
         let mut end = self.old;
         let mut size = self.size;
@@ -644,7 +587,7 @@ impl Late {
     }
 }
 
-/// Moves the bytes past `n` to the front of `v`, wiping what they leave behind.
+// Shift remaining bytes to the front and zeroize the vacated tail.
 fn consume(v: &mut Vec<u8>, n: usize) {
     let n = n.min(v.len());
     if n == 0 {
@@ -656,8 +599,6 @@ fn consume(v: &mut Vec<u8>, n: usize) {
     v.truncate(left);
 }
 
-/// The image's say on each labelled record as it leaves: the hub's `Leaving`, for the fast requests whose
-/// output has not ended.
 struct Leaving<'a> {
     reqs: &'a mut Vec<(u64, Wire)>,
 }
@@ -700,8 +641,6 @@ impl Shape for Leaving<'_> {
     }
 }
 
-/// One `emit`'s pieces, as `ClientSession::emit` takes them: the stream, the piece set, the lone piece's
-/// argument (or HEAD's flags), and one entry per piece that carries bytes.
 #[derive(Clone, Copy)]
 pub(crate) struct Pieces<'a> {
     pub(crate) stream: u64,
@@ -710,40 +649,24 @@ pub(crate) struct Pieces<'a> {
     pub(crate) blobs: &'a [&'a [u8]],
 }
 
-/// The fast path's state of one dialled HTTP/1.1 conn.
 pub(crate) struct Dial {
     io: MemStream,
     labels: MemLabels,
-    /// The highest stream number given (hyper's numbering continues after it).
     pub(crate) highest: u64,
     ex: Option<Exchange>,
-    /// The output of each request whose end mark has not left yet (an answer with no room for its parts
-    /// keeps them in the pipe; the next request's follow them), in stream order.
     reqs: Vec<(u64, Wire)>,
-    /// The far end's bytes read and not yet consumed (wiped as they are).
     rbuf: Vec<u8>,
-    /// hyper's read size after every byte the conn has read.
     read_size: ReadSize,
-    /// The far end shut its side.
     eof: bool,
-    /// hyper's connection would be over: nothing is read or written again, and the next answer that may
-    /// say CLOSE says it.
     over: bool,
-    /// The far end takes no new stream (an answer said `connection: close`), and whether that was told.
     pub(crate) no_new: bool,
     pub(crate) notice: crate::hub::CloseNotice,
-    /// The far end's last answer was HTTP/1.0 (hyper then writes the next request as HTTP/1.0).
     pub(crate) v10: bool,
-    /// Records owed to the engine that no answer had room for.
     events: Events,
-    /// The previous answer deferred wire output for lack of space.
     wire_pending: bool,
-    /// End marks this session states itself.
     ends: Vec<WireEnd>,
-    /// The encoded request head, the body pieces being told: kept while the conn is active, wiped.
     buf: Vec<u8>,
     acc: Vec<u8>,
-    /// The request's lines and sealed queries, the answer's lines (offsets), kept while the conn is active.
     lines: Vec<Line>,
     groups: NameGroups,
     queries: Vec<((u32, u32), u32)>,
@@ -779,9 +702,6 @@ impl Dial {
         }
     }
 
-    /// What the fast path still owes, for the hub when hyper's connection takes the conn: the records no
-    /// answer had room for, its own end marks, and the output state of each request whose bytes are still
-    /// in the pipe (their labels are named for those streams).
     pub(crate) fn hand_over(&mut self) -> (VecDeque<Event>, Vec<WireEnd>, Vec<(u64, Wire)>) {
         (
             std::mem::take(&mut self.events.owed),
@@ -790,12 +710,10 @@ impl Dial {
         )
     }
 
-    /// Tells `t`: into the answer, unless older records wait or it has no room (then it waits too).
     fn tell(&mut self, out: &mut impl Put, t: &Told<'_>) {
         self.events.tell(out, t, &mut self.groups);
     }
 
-    /// hyper's connection is over: what it read goes, wiped.
     fn close_conn(&mut self) {
         self.over = true;
         self.no_new = true;
@@ -803,8 +721,7 @@ impl Dial {
         wipe_free(&mut self.rbuf);
     }
 
-    /// The pieces of one `emit` (see `ClientSession::emit`): `Ok(false)` hands the set, untouched, to
-    /// hyper's client (a request the fast path does not take); `Ok(true)`: answered here.
+    // Returns `Ok(false)` to hand off an unsupported request untouched to hyper.
     pub(crate) fn emit(
         &mut self,
         now: u64,
@@ -869,7 +786,7 @@ impl Dial {
                 self.finish(mio, out, now, Call::Emit, false)?;
                 return Ok(true);
             }
-            // Pieces for a stream whose request is whole on the wire: hyper's queue takes none of them.
+            // Fast-path requests are already complete on the wire; validate stream/trailers only.
             if pieces & piece::BODY != 0 {
                 next()?;
                 known(self.highest, stream)?;
@@ -893,7 +810,6 @@ impl Dial {
                     }
                     self.over = true;
                 } else if self.ex.is_none() {
-                    // hyper's connection, with no request in flight, ends with its sender.
                     self.over = true;
                 }
                 self.finish(mio, out, now, Call::Goodbye, false)?;
@@ -906,7 +822,6 @@ impl Dial {
                     wire.cancelled = true;
                 }
                 if self.ex.as_ref().is_some_and(|e| e.id == stream) {
-                    // The exchange gives its request up, and hyper's connection with it.
                     self.close_conn();
                 }
             }
@@ -924,9 +839,6 @@ impl Dial {
         Ok(true)
     }
 
-    /// Takes the request in `head` (and its whole `body`) as the conn's next stream and writes it as hyper's
-    /// client writes it: the request line, the lines in a header map's order with the lines `open` and
-    /// hyper add, the sealed places marked, the body. `None`: hyper's.
     fn take(
         &mut self,
         now: u64,
@@ -1009,7 +921,6 @@ impl Dial {
             _ => None,
         };
 
-        // The head, as hyper's `Client::encode` writes it: fillers left out, their places marked.
         // Spare capacity is never written without passing through `grow_wiped`.
         self.buf.as_mut_slice().zeroize();
         self.buf.clear();
@@ -1066,7 +977,6 @@ impl Dial {
             buf.extend_from_slice(b"\r\n");
         }
         if self.v10 {
-            // hyper keeps an HTTP/1.0 conn alive by asking for it.
             buf.extend_from_slice(b"connection: keep-alive\r\n");
         }
         buf.extend_from_slice(b"\r\n");
@@ -1106,7 +1016,6 @@ impl Dial {
         Some(id)
     }
 
-    /// Bytes from the conn (empty: its end).
     pub(crate) fn ingest(
         &mut self,
         now: u64,
@@ -1117,8 +1026,7 @@ impl Dial {
         let deferred = !self.events.owed.is_empty();
         if !self.over {
             if self.ex.is_none() {
-                // hyper's connection between exchanges reads a byte as an unexpected message, and the end of
-                // the conn as its end: either way it is over.
+                // Any byte or EOF arriving between exchanges closes the idle connection.
                 self.close_conn();
             } else {
                 let late = self
@@ -1138,7 +1046,6 @@ impl Dial {
                 }
                 self.read(out, late);
                 if late.is_some() && self.ex.is_some() {
-                    // The answer did not end (nor fail) within what hyper handed the exchange.
                     self.time_out(out);
                 }
             }
@@ -1146,7 +1053,6 @@ impl Dial {
         self.finish(mio, out, now, Call::Ingest, deferred)
     }
 
-    /// The conn's own timer: the request ceiling.
     pub(crate) fn timer(
         &mut self,
         now: u64,
@@ -1160,7 +1066,6 @@ impl Dial {
         self.finish(mio, out, now, Call::Ingest, deferred)
     }
 
-    /// The exchange outran `limits.upstream_request_timeout_secs`: reset, and hyper's connection goes.
     fn time_out(&mut self, out: &mut impl Put) {
         if let Some(id) = self.ex.as_ref().map(|e| e.id) {
             self.tell(
@@ -1174,7 +1079,6 @@ impl Dial {
         self.close_conn();
     }
 
-    /// Reads the answer from what arrived.
     fn read(&mut self, out: &mut impl Put, late: Option<Late>) {
         let Some(mut ex) = self.ex.take() else {
             return;
@@ -1202,8 +1106,7 @@ impl Dial {
                 self.close_conn();
             }
             Outcome::Done => {
-                // hyper's connection after the answer: kept alive, or over (it may not be kept, a byte past
-                // the answer is an unexpected message, the far end shut its side).
+                // Close if non-keep-alive, trailing bytes arrived after response, or peer sent EOF.
                 if !ex.keep_alive || !self.rbuf.is_empty() || self.eof {
                     self.close_conn();
                 }
@@ -1211,8 +1114,6 @@ impl Dial {
         }
     }
 
-    /// The answer's head, as hyper's client parses it. `None`: the head was read and the body follows
-    /// (`ex.phase` is the body's).
     fn head(&mut self, ex: &mut Exchange, at: &mut usize, out: &mut impl Put) -> Option<Outcome> {
         loop {
             let Phase::Head { partial } = ex.phase else {
@@ -1267,12 +1168,10 @@ impl Dial {
                 });
             };
             if code == 100 || (102..=199).contains(&code) {
-                // An informational answer: skipped, and the next head is read from what follows it.
                 *at += len;
                 ex.phase = Phase::Head { partial: None };
                 continue;
             }
-            // hyper's decoder.
             let lines = &self.hdrs[..];
             let bytes = &self.rbuf[*at..];
             let named = |want: &'static str| values(bytes, lines, want);
@@ -1359,8 +1258,6 @@ impl Dial {
         }
     }
 
-    /// Parses `limit` bytes from `from` as a response head: `(length, status, version)` and its lines in
-    /// `self.hdrs` (offsets from `from`). `Ok(None)`: not whole yet; `Err`: hyper refuses it.
     fn parse(&mut self, from: usize, limit: usize) -> Result<Option<(usize, u16, u8)>, ()> {
         let view = &self.rbuf[from..from + limit];
         let mut empty = [];
@@ -1392,8 +1289,6 @@ impl Dial {
         Ok(Some((len, code, version)))
     }
 
-    /// The answer's body, as hyper's decoder reads it, told as STREAM_BODY (then STREAM_TRAILERS and
-    /// STREAM_END once it is over).
     fn body(
         &mut self,
         ex: &mut Exchange,
@@ -1452,7 +1347,6 @@ impl Dial {
                 );
             }
         } else if !self.acc.is_empty() {
-            // Chunked decoding accumulated decoded bytes in self.acc.
             let mut acc = std::mem::take(&mut self.acc);
             for piece in acc.chunks(PIECE) {
                 self.tell(
@@ -1463,8 +1357,7 @@ impl Dial {
                     },
                 );
             }
-            // Only the bytes held are wiped (every byte ever held was wiped so), not the whole capacity, which
-            // stays at the largest read the conn has seen.
+            // Zeroize only the populated slice; spare capacity is never written outside `grow_wiped`.
             acc.as_mut_slice().zeroize();
             acc.clear();
             self.acc = acc;
@@ -1490,7 +1383,6 @@ impl Dial {
         }
     }
 
-    /// A chunked body's trailers (hyper's `decode_trailers`), told.
     fn trailers(&mut self, id: u64, t: &[u8], count: usize, out: &mut impl Put) -> Result<(), ()> {
         let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
         let slots = headers.get_mut(..count).ok_or(())?;
@@ -1519,9 +1411,6 @@ impl Dial {
         Ok(())
     }
 
-    /// `hub::finish` for the fast path, in its order: the bytes as labelled parts with the end marks
-    /// reached (the events were told as they were read), the end marks this session states itself,
-    /// NO_NEW_STREAMS, one WAKE_AT, CLOSE once the conn is over.
     fn finish(
         &mut self,
         mio: &mut MemIo,
@@ -1633,7 +1522,7 @@ impl Dial {
     }
 }
 
-/// The far end's bytes and the heads this session encoded are wiped before their blocks are freed.
+// Wipe buffered peer bytes and encoded request heads before freeing backing allocations.
 impl Drop for Dial {
     fn drop(&mut self) {
         self.rbuf.zeroize();
