@@ -17,11 +17,12 @@
 
 use std::cell::RefCell;
 use std::io::Write as _;
+use std::mem::MaybeUninit;
 use std::ops::Not;
 use std::time::{Duration, UNIX_EPOCH};
 
 use busbar_plugin_sdk::fail::Fail;
-use busbar_plugin_sdk::typed::transport::{Head as WireHead, HeadWrite, Name};
+use busbar_plugin_sdk::typed::transport::{Head as WireHead, HeadBuf, HeadWrite, Name};
 use busbar_plugin_sdk::typed::Full;
 use http::{HeaderMap, HeaderName, StatusCode};
 
@@ -188,19 +189,43 @@ impl Request {
         }
         Ok(())
     }
+
+    /// Exact byte length of the `STREAM_HEAD` record [`Self::write`] emits, computed arithmetically so
+    /// capacity checks do not encode the request head twice.
+    pub(crate) fn head_record_size(&self, bytes: &[u8]) -> Option<usize> {
+        // STREAM_HEAD outer header (8) + StreamHead prefix (16) + H_SCHEME ("http"/"https", both 16).
+        let mut total = 24usize
+            .checked_add(HeadBuf::room(usize::from(self.method.1))?)?
+            .checked_add(HeadBuf::room(usize::from(self.path.1))?)?
+            .checked_add(16)?;
+        if let Some((_, len)) = self.host {
+            total = total.checked_add(HeadBuf::room(usize::from(len))?)?;
+        }
+        for &(name, value) in &self.lines[..self.n] {
+            if name.1 == 4 && at(bytes, name).eq_ignore_ascii_case(b"host") {
+                continue;
+            }
+            let pair = 8usize
+                .checked_add(usize::from(name.1))?
+                .checked_add(usize::from(value.1))?;
+            total = total.checked_add(HeadBuf::room(pair)?)?;
+        }
+        Some(total)
+    }
 }
 
 /// Reads `bytes` as ONE whole request the fast path takes, in one walk. `None`: hyper's (a head not whole,
 /// a body not all here, bytes after the message, HTTP/1.0, CONNECT, an upgrade, an expectation, a
-/// `connection: close`, a transfer coding, more than one length, a target or a line name off the plain
-/// set, anything hyper would refuse).
+/// `connection: close`, a transfer coding, more than one length, missing or repeated `host`, a target or a
+/// line name off the plain set, anything hyper would refuse).
 pub(crate) fn parse_request(bytes: &[u8]) -> Option<Request> {
     if bytes.is_empty() || bytes.len() >= FIRST_READ || matches!(bytes[0], b'\r' | b'\n') {
         return None;
     }
-    let mut headers = [httparse::EMPTY_HEADER; MAX_LINES];
-    let mut req = httparse::Request::new(&mut headers);
-    let head_len = match req.parse(bytes) {
+    let mut empty = [];
+    let mut headers = [MaybeUninit::uninit(); MAX_LINES];
+    let mut req = httparse::Request::new(&mut empty);
+    let head_len = match req.parse_with_uninit_headers(bytes, &mut headers) {
         Ok(httparse::Status::Complete(n)) => n,
         _ => return None,
     };
@@ -245,7 +270,10 @@ pub(crate) fn parse_request(bytes: &[u8]) -> Option<Request> {
         if is("te") && has_token(value, "trailers") {
             taken.te_trailers = true;
         }
-        if is("host") && !seen_host {
+        if is("host") {
+            if seen_host {
+                return None;
+            }
             seen_host = true;
             if visible(value) {
                 taken.host = Some(span(bytes, value));
@@ -253,6 +281,9 @@ pub(crate) fn parse_request(bytes: &[u8]) -> Option<Request> {
         }
         taken.lines[taken.n] = (span(bytes, name), span(bytes, value));
         taken.n += 1;
+    }
+    if !seen_host {
+        return None;
     }
     let whole = u64::try_from(head_len)
         .ok()?
@@ -328,14 +359,28 @@ impl NameGroups {
     }
 }
 
-/// FNV-1a 64-bit hash over an ASCII-lowercased header field name.
+/// Word-at-a-time case-folding 64-bit hash over an HTTP header field name.
+/// Equivalent ASCII-case names always hash identically; collisions are resolved by
+/// `eq_ignore_ascii_case` in [`NameGroups::build`].
 fn name_hash(name: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in name {
-        h ^= u64::from(b.to_ascii_lowercase());
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    const K: u64 = 0x9E37_79B9_7F4A_7C15;
+    const FOLD: u64 = 0x2020_2020_2020_2020;
+    let mut h = name.len() as u64;
+    let (chunks, rem) = name.as_chunks::<8>();
+    for chunk in chunks {
+        let w = u64::from_le_bytes(*chunk) | FOLD;
+        h = (h.rotate_left(5) ^ w).wrapping_mul(K);
     }
-    h
+    if !rem.is_empty() {
+        let mut tail = [0u8; 8];
+        tail[..rem.len()].copy_from_slice(rem);
+        h = (h.rotate_left(5) ^ (u64::from_le_bytes(tail) | FOLD)).wrapping_mul(K);
+    }
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94D0_49BB_1331_11EB);
+    h ^ (h >> 31)
 }
 
 /// The lines of an engine's response head, read in one walk: (name, value) offsets into its records.
@@ -663,7 +708,9 @@ pub(crate) fn encode_head(
                 continue;
             }
             // A plain line, under its lowered name.
-            dst.extend(name.iter().map(u8::to_ascii_lowercase));
+            let start = dst.len();
+            dst.extend_from_slice(name);
+            dst[start..].make_ascii_lowercase();
             dst.extend_from_slice(b": ");
             dst.extend_from_slice(value);
             dst.extend_from_slice(b"\r\n");
@@ -692,7 +739,9 @@ pub(crate) fn encode_head(
             }
             BodyLen::Known(len) => {
                 if can_length {
-                    let _ = write!(dst, "content-length: {len}\r\n");
+                    dst.extend_from_slice(b"content-length: ");
+                    push_u64(dst, len);
+                    dst.extend_from_slice(b"\r\n");
                     Enc::Length(len)
                 } else {
                     Enc::Length(0)
@@ -716,9 +765,36 @@ pub(crate) fn encode_head(
     Ok(Head { enc, last: is_last })
 }
 
+/// Appends `n` as ASCII decimal digits without going through `core::fmt`.
+pub(crate) fn push_u64(dst: &mut Vec<u8>, mut n: u64) {
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    dst.extend_from_slice(&buf[i..]);
+}
+
 /// A chunk's size line (`{len:X}\r\n`).
-pub(crate) fn chunk_size(dst: &mut Vec<u8>, len: usize) {
-    let _ = write!(dst, "{len:X}\r\n");
+pub(crate) fn chunk_size(dst: &mut Vec<u8>, mut len: usize) {
+    let mut buf = [0u8; 18];
+    let mut i = 16;
+    buf[16] = b'\r';
+    buf[17] = b'\n';
+    loop {
+        i -= 1;
+        buf[i] = b"0123456789ABCDEF"[len & 15];
+        len >>= 4;
+        if len == 0 {
+            break;
+        }
+    }
+    dst.extend_from_slice(&buf[i..]);
 }
 
 /// The fields hyper never writes as trailers.

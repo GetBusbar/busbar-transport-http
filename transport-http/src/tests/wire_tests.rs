@@ -7,8 +7,8 @@
 use busbar_plugin_sdk::records::{tag as generic, Records, Reply, U32Rec, U64Rec, Writer};
 
 use crate::wire::{
-    read_pairs, read_request_head, read_response_head, write_pairs, write_request_head,
-    write_response_head,
+    read_pairs, read_request_head, read_response_head, valid_request_host, write_pairs,
+    write_request_head, write_response_head,
 };
 
 type Built = Result<Reply, busbar_plugin_sdk::records::Full>;
@@ -282,4 +282,46 @@ fn a_host_line_is_kept_aside_for_http2() {
     );
     let kept = read_request_head(w.as_bytes(), false).expect("a head");
     assert!(kept.headers.get("host").is_some() && kept.host.is_none());
+}
+
+/// RFC 9112 §3.2: HTTP/1.1 requests require exactly one `Host` header; HTTP/1.0 and HTTP/2 are unaffected.
+#[test]
+fn http11_host_cardinality_requires_exactly_one_host() {
+    let missing = http::Request::builder()
+        .version(http::Version::HTTP_11)
+        .uri("/")
+        .body(())
+        .unwrap();
+    assert!(!valid_request_host(&parts(missing)));
+
+    let single = http::Request::builder()
+        .version(http::Version::HTTP_11)
+        .uri("/")
+        .header("host", "api.example")
+        .body(())
+        .unwrap();
+    assert!(valid_request_host(&parts(single)));
+
+    let duplicate = http::Request::builder()
+        .version(http::Version::HTTP_11)
+        .uri("/")
+        .header("host", "a.example")
+        .header("host", "b.example")
+        .body(())
+        .unwrap();
+    assert!(!valid_request_host(&parts(duplicate)));
+
+    let h10_no_host = http::Request::builder()
+        .version(http::Version::HTTP_10)
+        .uri("/")
+        .body(())
+        .unwrap();
+    assert!(valid_request_host(&parts(h10_no_host)));
+
+    let h2_no_host = http::Request::builder()
+        .version(http::Version::HTTP_2)
+        .uri("https://api.example/")
+        .body(())
+        .unwrap();
+    assert!(valid_request_host(&parts(h2_no_host)));
 }

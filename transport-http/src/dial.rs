@@ -1010,7 +1010,9 @@ impl Dial {
         };
 
         // The head, as hyper's `Client::encode` writes it: fillers left out, their places marked.
-        self.buf.zeroize();
+        // Spare capacity is never written without passing through `grow_wiped`.
+        self.buf.as_mut_slice().zeroize();
+        self.buf.clear();
         grow_wiped(
             &mut self.buf,
             head.len() + target.len() + host.map_or(0, <[u8]>::len) + 96,
@@ -1038,7 +1040,9 @@ impl Dial {
             for i in self.groups.members(first) {
                 let other = &lines[i];
                 if name.iter().any(u8::is_ascii_uppercase) {
-                    buf.extend(name.iter().map(u8::to_ascii_lowercase));
+                    let start = buf.len();
+                    buf.extend_from_slice(name);
+                    buf[start..].make_ascii_lowercase();
                 } else {
                     buf.extend_from_slice(name);
                 }
@@ -1057,8 +1061,9 @@ impl Dial {
             buf.extend_from_slice(b"\r\n");
         }
         if let Some(n) = length {
-            use std::io::Write as _;
-            let _ = write!(buf, "content-length: {n}\r\n");
+            buf.extend_from_slice(b"content-length: ");
+            h1::push_u64(buf, n);
+            buf.extend_from_slice(b"\r\n");
         }
         if self.v10 {
             // hyper keeps an HTTP/1.0 conn alive by asking for it.
@@ -1358,9 +1363,14 @@ impl Dial {
     /// `self.hdrs` (offsets from `from`). `Ok(None)`: not whole yet; `Err`: hyper refuses it.
     fn parse(&mut self, from: usize, limit: usize) -> Result<Option<(usize, u16, u8)>, ()> {
         let view = &self.rbuf[from..from + limit];
-        let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
-        let mut res = httparse::Response::new(&mut headers);
-        let len = match res.parse(view) {
+        let mut empty = [];
+        let mut headers = [std::mem::MaybeUninit::uninit(); MAX_HEADERS];
+        let mut res = httparse::Response::new(&mut empty);
+        let len = match httparse::ParserConfig::default().parse_response_with_uninit_headers(
+            &mut res,
+            view,
+            &mut headers,
+        ) {
             Ok(httparse::Status::Complete(len)) => len,
             Ok(httparse::Status::Partial) => return Ok(None),
             Err(_) => return Err(()),

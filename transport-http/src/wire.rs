@@ -25,6 +25,13 @@ fn lines_room(lines: &HeaderMap) -> usize {
         .sum()
 }
 
+/// RFC 9112 §3.2: an HTTP/1.1 request must carry exactly one `Host` header field.
+/// HTTP/1.0 and HTTP/2 have different authority rules and are not restricted here.
+pub(crate) fn valid_request_host(parts: &http::request::Parts) -> bool {
+    parts.version != http::Version::HTTP_11
+        || parts.headers.get_all(http::header::HOST).iter().count() == 1
+}
+
 /// The target, authority and scheme of an accepted request's head.
 fn request_line(parts: &http::request::Parts, tls: bool) -> (&str, Option<&str>, &str) {
     let target = parts
@@ -69,6 +76,30 @@ pub(crate) fn write_request_head(
         w.pair(name.as_str(), value.as_bytes())?;
     }
     Ok(())
+}
+
+/// Exact byte length of the `STREAM_HEAD` record [`write_request_head`] emits, computed arithmetically
+/// so capacity checks do not encode the request head twice.
+pub(crate) fn request_head_record_size(parts: &http::request::Parts, tls: bool) -> Option<usize> {
+    let (target, authority, scheme) = request_line(parts, tls);
+    // STREAM_HEAD outer header (8) + StreamHead prefix (16).
+    let mut total = 24usize
+        .checked_add(HeadBuf::room(parts.method.as_str().len())?)?
+        .checked_add(HeadBuf::room(target.len())?)?
+        .checked_add(HeadBuf::room(scheme.len())?)?;
+    if let Some(authority) = authority {
+        total = total.checked_add(HeadBuf::room(authority.len())?)?;
+    }
+    for (name, value) in &parts.headers {
+        if name == http::header::HOST {
+            continue;
+        }
+        let pair = 8usize
+            .checked_add(name.as_str().len())?
+            .checked_add(value.len())?;
+        total = total.checked_add(HeadBuf::room(pair)?)?;
+    }
+    Some(total)
 }
 
 /// The head of a dialled exchange's response: H_STATUS then every field line as a PAIR.
