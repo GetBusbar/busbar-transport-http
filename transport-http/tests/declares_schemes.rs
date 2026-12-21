@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The `http` transport states the URL schemes it serves (D_SCHEME) instead of core knowing them: `http` and a
-//! secured `https`, each with its default port, within the interface's limits.
+//! Verifies `SCHEMES` declares `http` and TLS-secured `https` within transport interface limits.
 
 use busbar_transport_http::SCHEMES;
 

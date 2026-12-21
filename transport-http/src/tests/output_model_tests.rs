@@ -1,13 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! THE BOUNDARY TEST, plugin side: this image's sessions driven as the engine drives them, with every answer
-//! read by the reference host (`busbar_plugin_sdk::memio::reference::Checker`), which applies rules L1 to
-//! L7 and L9 of the output model record by record. The image proves alone here, with no engine; the engine's
-//! adapter proves alone against the reference transport; the boot test then only confirms that the two meet.
-//!
-//! The first case is the first slice: `GET /healthz` on an HTTP/1.1 conn, answered 200 with a two-byte body.
-//! Rule L8 (which no record can show) is proven by reading the wire so far with the END piece withheld.
+//! Plugin-side boundary tests validating every session answer record against `memio::reference::Checker`.
 
 use busbar_plugin_sdk::memio::records::{
     piece, Answer, Rec, END_FAILED, END_FLUSH, END_NO_BODY, RESET_NOT_PROCESSED, S_MULTIPLEX,
@@ -24,7 +18,6 @@ use crate::settings::Settings;
 
 const HEALTHZ: &[u8] = b"GET /healthz HTTP/1.1\r\nhost: busbar.test\r\n\r\n";
 
-/// An accepted session and the host that checks it.
 struct Served {
     session: ServerSession,
     host: Checker,
@@ -67,7 +60,6 @@ impl Served {
         out
     }
 
-    /// One emit, with the host told first what the engine is emitting.
     fn emit(&mut self, stream: u64, pieces: u32, arg: u32, blobs: &[&[u8]]) -> Vec<u8> {
         self.now += 1;
         let mut at = 0;
@@ -89,7 +81,6 @@ impl Served {
             .emit(self.now, stream, pieces, (arg, 0), blobs, &mut out)
             .expect("emit");
         self.check(&out).expect("the answer keeps the output model");
-        // What the tasks wrote after the answer was cut leaves with the next call.
         let more = self.timer();
         let mut all = out.as_bytes().to_vec();
         all.extend_from_slice(more.as_bytes());
@@ -97,7 +88,6 @@ impl Served {
     }
 }
 
-/// The parts of an answer that name `stream`, as (class, bytes).
 fn parts(answer: &[u8], stream: u64) -> Vec<(u32, Vec<u8>)> {
     Answer::new(answer)
         .filter_map(|rec| match rec.expect("well-formed") {
@@ -111,9 +101,6 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-/// THE FIRST SLICE. `GET /healthz` on an HTTP/1.1 conn: the request is announced as stream 1; the answer the
-/// engine emits in one call (HEAD, BODY and END together) leaves as control parts for the head, one payload
-/// part of exactly the body, and END_FLUSH with argument 0; the conn stays open for the next request.
 #[test]
 fn healthz_on_http1_is_labelled_whole_and_ends_after_the_engines_end() {
     let mut s = Served::begin("");
@@ -154,11 +141,9 @@ fn healthz_on_http1_is_labelled_whole_and_ends_after_the_engines_end() {
     let end = s.host.ending(1).expect("the stream's output ended");
     assert_eq!((end.how, end.arg, end.payload), (END_FLUSH, 0, 2));
     assert_eq!(s.host.open(), 0);
-    // Nothing was written for the connection itself, and the session keeps no stream.
     assert_eq!(s.host.connection_bytes(), 0);
     assert_eq!(s.session.streams(), 0);
 
-    // Kept alive: the next request is stream 2.
     let told = s.ingest(HEALTHZ);
     assert!(Answer::new(told.as_bytes()).any(|rec| matches!(rec, Ok(Rec::Head { stream: 2, .. }))));
 }
@@ -190,7 +175,6 @@ fn a_short_final_body_fails_once_without_flushing_the_short_write() {
     }
 }
 
-/// Rule L8, chunked: until the END piece the wire holds no last chunk, and no end mark is stated.
 #[test]
 fn a_chunked_answer_is_not_complete_on_the_wire_until_the_engines_end() {
     let mut s = Served::begin("");
@@ -213,8 +197,6 @@ fn a_chunked_answer_is_not_complete_on_the_wire_until_the_engines_end() {
     assert_eq!((end.how, end.arg, end.payload), (END_FLUSH, 0, 5));
 }
 
-/// Rule L8, a head that is complete by itself: a 204 is not written until the END piece; the body pieces the
-/// engine gives for it are not written, and the end says END_NO_BODY.
 #[test]
 fn a_head_that_is_complete_alone_is_kept_until_the_engines_end() {
     let mut s = Served::begin("");
@@ -231,8 +213,6 @@ fn a_head_that_is_complete_alone_is_kept_until_the_engines_end() {
     assert_eq!((end.how, end.arg, end.payload), (END_FLUSH, END_NO_BODY, 0));
 }
 
-/// A length-stated body is complete at its last byte, which is the engine's to withhold. When the engine
-/// gives it before END, the serializer finishes first and the end mark waits for END (rule L5).
 #[test]
 fn a_length_stated_body_met_before_end_states_its_end_only_at_end() {
     let mut s = Served::begin("");
@@ -245,8 +225,6 @@ fn a_length_stated_body_met_before_end_states_its_end_only_at_end() {
     assert_eq!(s.host.ending(1).map(|e| e.how), Some(END_FLUSH));
 }
 
-/// The engine stops an answer: a reset before any head ends the stream failed with nothing written; a
-/// refusal is a status response whose text is control, ended END_FLUSH.
 #[test]
 fn a_reset_ends_failed_and_a_refusal_is_control_ended_flush() {
     let mut s = Served::begin("");
@@ -265,7 +243,6 @@ fn a_reset_ends_failed_and_a_refusal_is_control_ended_flush() {
     assert_eq!((end.how, end.payload), (END_FLUSH, 0));
 }
 
-/// hyper's own answer to a head it cannot parse belongs to no stream: stream 0, control.
 #[test]
 fn the_librarys_own_400_is_the_connections() {
     let mut s = Served::begin("");
@@ -276,7 +253,7 @@ fn the_librarys_own_400_is_the_connections() {
     assert_eq!(s.host.open(), 0);
 }
 
-/// The goodbye: parts, an END_FAILED for each stream still open, then CLOSE.
+// Closing the session emits END_FAILED for every still-open stream before CLOSE.
 #[test]
 fn the_goodbye_ends_every_open_stream_failed_and_closes() {
     let mut s = Served::begin("");
@@ -290,8 +267,6 @@ fn the_goodbye_ends_every_open_stream_failed_and_closes() {
     assert!(Answer::new(out.as_bytes()).any(|rec| matches!(rec, Ok(Rec::Close(_)))));
 }
 
-/// HTTP/2 on the accepted side: the session states S_MULTIPLEX with its two windows, a request's stream
-/// number is its wire stream, and the preface leaves on stream 0.
 #[test]
 fn an_h2_conn_states_multiplexing_and_its_preface_is_the_connections() {
     let s = Served::begin("h2");
@@ -302,7 +277,6 @@ fn an_h2_conn_states_multiplexing_and_its_preface_is_the_connections() {
     assert!(s.host.connection_bytes() > 0);
 }
 
-/// A dialled session and the host that checks it.
 struct Dialled {
     session: ClientSession,
     host: Checker,
@@ -328,7 +302,6 @@ impl Dialled {
         }
     }
 
-    /// Opens an exchange; `sealed` are the lengths of the slots the head declares. `None`: STREAM_BUSY.
     fn open(&mut self, pieces: u32, blobs: &[&[u8]], sealed: &[u32]) -> Option<u64> {
         self.now += 1;
         let mut out = Reply::new();
@@ -370,7 +343,6 @@ impl Dialled {
     }
 }
 
-/// A request head for `POST /x/submitted` with one sealed header value of `key_len` bytes and a stated body length.
 fn messages_head(key_len: u32, body_len: u64, sealed_query: Option<u32>) -> Reply {
     let mut w = Reply::new();
     w.put_text(generic::H_METHOD, "POST").expect("fits");
@@ -396,10 +368,6 @@ fn messages_head(key_len: u32, body_len: u64, sealed_query: Option<u32>) -> Repl
     w
 }
 
-/// THE SECOND SLICE. One `POST /x/submitted` to a peer over HTTP/1.1: the request is labelled on the
-/// stream STREAM_OPENED announced, its head is control with the sealed key's place stated (no byte of a
-/// value or a filler is in the image's output), its body payload, and its end END_FLUSH; the answer comes
-/// back as head, body, end; a second request while the first is in flight is STREAM_BUSY.
 #[test]
 fn one_post_to_a_peer_on_http1_is_labelled_sealed_and_whole() {
     const BODY: &[u8] = br#"{"names":"m","max_values":1}"#;
@@ -443,7 +411,6 @@ fn one_post_to_a_peer_on_http1_is_labelled_sealed_and_whole() {
     assert_eq!(told, [id]);
 }
 
-/// A sealed query value is appended to the target as `name=` and stated in its place, ahead of the header slots.
 #[test]
 fn a_sealed_query_value_is_slot_zero_in_the_target() {
     let mut d = Dialled::begin("http/1.1");
@@ -459,11 +426,6 @@ fn a_sealed_query_value_is_slot_zero_in_the_target() {
     );
 }
 
-/// 1.6.0 refuses a sealed query value on an HTTP/2 dial (R_UNSUPPORTED), before anything of the request
-/// reaches hyper: hyper's HTTP/2 client loses the target's sealed places (h2 clears a request's extensions
-/// before it encodes the head), so the filler would leave in `:path` and the header slots would be numbered
-/// as if no query slot existed. Nothing of the refused request is on the wire, and the conn still carries
-/// the next request. Full support arrives with the I/O-layer framer (W-FORK-LABELS).
 #[test]
 fn an_h2_dial_refuses_a_sealed_query_value_and_writes_nothing_of_it() {
     let mut d = Dialled::begin("h2");
@@ -508,7 +470,6 @@ fn an_h2_dial_refuses_a_sealed_query_value_and_writes_nothing_of_it() {
     );
 }
 
-/// An HTTP/2 dial states S_MULTIPLEX; a stream the far end refuses comes back RESET_NOT_PROCESSED.
 #[test]
 fn an_h2_dial_states_multiplexing() {
     let d = Dialled::begin("h2");
@@ -517,7 +478,6 @@ fn an_h2_dial_states_multiplexing() {
     assert!(session.stream_window > 0 && session.stream_window <= session.conn_window);
 }
 
-/// A complete HTTP/2 frame, using the same uncompressed fixtures as `h2_get`.
 fn h2_frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
     let mut frame = (payload.len() as u32).to_be_bytes()[1..].to_vec();
     frame.extend_from_slice(&[kind, flags]);
@@ -1061,8 +1021,6 @@ fn h2_consumed_returns_receive_window_credit() {
     );
 }
 
-/// Two answers interleaved on one HTTP/2 connection, one of them stopped by the engine: each stream is
-/// labelled with its own bytes and has its own verdict. A request's stream number is its wire stream.
 #[test]
 fn two_interleaved_h2_answers_one_reset_have_separate_verdicts() {
     let mut s = Served::begin("h2");
@@ -1109,9 +1067,6 @@ fn two_interleaved_h2_answers_one_reset_have_separate_verdicts() {
     assert_eq!(s.host.open(), 0);
 }
 
-/// Credit on a multiplexing session: the far end's window for a stream is reopened by the engine's
-/// CONSUMED and by nothing else. With no credit given, an upload stops at the stream window the session
-/// stated; an HTTP/1.1 session, which stated no S_MULTIPLEX, refuses the piece.
 #[test]
 fn consumed_is_refused_by_a_session_that_stated_no_multiplexing() {
     let mut s = Served::begin("");
@@ -1123,9 +1078,6 @@ fn consumed_is_refused_by_a_session_that_stated_no_multiplexing() {
     assert!(refused.is_err());
 }
 
-/// THE FIT CHECK. The helper states every number of the output model itself (it is written from the
-/// specification, with no contract type in its records module); the contract crate is the authority. Each
-/// number is compared here, so a contract that moves one fails this test by name instead of failing the boot.
 #[test]
 fn numbers_match_the_contract() {
     use busbar_plugin_sdk::memio::records::{self as r, tag as rt};
@@ -1226,7 +1178,6 @@ fn numbers_match_the_contract() {
     assert_eq!(generic::H_SEALED_QUERY, 0x0028);
 }
 
-/// A contract record as its bytes: written as a record's body and read back.
 fn zerocopy_bytes<T: busbar_plugin_sdk::records::Pod>(v: &T) -> Vec<u8> {
     let mut w = Reply::new();
     w.put_pod(0x0100, v).expect("fits");
@@ -1234,9 +1185,6 @@ fn zerocopy_bytes<T: busbar_plugin_sdk::records::Pod>(v: &T) -> Vec<u8> {
     w.as_bytes()[8..8 + size].to_vec()
 }
 
-/// Sealed on HTTP/2: the key's place is stated inside the header block (a never-indexed literal whose
-/// length is on the wire and whose bytes are the engine's), on the stream STREAM_OPENED announced, which is
-/// the engine's number and not the wire's; no byte of a filler leaves the image; the request ends whole.
 #[test]
 fn a_sealed_header_on_an_h2_dial_is_stated_inside_the_header_block() {
     let mut d = Dialled::begin("h2");
@@ -1369,14 +1317,10 @@ fn first_upgrade_finds_leading_empty_lines_and_split_lf_or_crlf_separators() {
     }
 }
 
-/// A HEADERS frame (END_STREAM, END_HEADERS) for `HEAD https://test/` on wire stream `stream`: `:method` is
-/// a literal over the static name 2, as HEAD is not in the static table.
 fn h2_head(stream: u32) -> Vec<u8> {
     h2_frame(1, 5, stream, b"\x42\x04HEAD\x86\x84\x41\x04test")
 }
 
-/// An accepted HTTP/2 conn's `request` (stream 1), answered `status` with a non-empty body and END in one
-/// emit: no payload part, END_NO_BODY, and no DATA frame that carries a byte.
 fn assert_h2_answer_carries_no_content(request: Vec<u8>, status_code: u32) {
     let mut s = Served::begin("h2");
     let mut opening = H2_OPENING.to_vec();
@@ -1406,20 +1350,17 @@ fn assert_h2_answer_carries_no_content(request: Vec<u8>, status_code: u32) {
     );
 }
 
-/// An HTTP/2 answer to HEAD writes no DATA, whatever body the engine hands over.
 #[test]
 fn an_h2_answer_to_head_writes_no_body() {
     assert_h2_answer_carries_no_content(h2_head(1), 200);
 }
 
-/// An HTTP/2 204 writes no DATA, whatever body the engine hands over.
 #[test]
 fn an_h2_204_writes_no_body() {
     assert_h2_answer_carries_no_content(h2_get(1), 204);
 }
 
-/// An HTTP/2 refusal of a HEAD request writes no DATA: a HEAD answer carries no content, the refusal's text
-/// included (as `head` answers it, RFC 9113 §8.1.1).
+// RFC 9113 §8.1.1
 #[test]
 fn an_h2_refusal_of_head_writes_no_body() {
     let mut s = Served::begin("h2");
@@ -1435,8 +1376,6 @@ fn an_h2_refusal_of_head_writes_no_body() {
     );
 }
 
-/// A dialled exchange that fails with a reset errors its request body out: a body found gone would read as a
-/// clean end, and the pipe would close a cut request with END_STREAM.
 #[test]
 fn a_failed_exchange_errors_its_request_body_out() {
     use crate::hub::{Hub, OutBody, OutQueue, RESET_TIMEOUT};

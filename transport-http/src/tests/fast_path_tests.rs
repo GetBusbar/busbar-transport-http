@@ -1,16 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! SR6, THE HTTP/1.1 KEEP-ALIVE FAST PATH of the accepted side.
-//!
-//! * THE COST PIN: a warm kept-alive request takes no hub lock, spawns no task on the conn's executor and
-//!   walks each head once (the request's bytes once, the engine's head records once), counted by the
-//!   test-only counters in `hub::cost`.
-//! * THE GOLDENS: every scenario below is driven, call for call and at the same stated times, on a session
-//!   that serves with hyper (`hyper_only`, the serializer every conformance suite was pinned against) and
-//!   on an ordinary session. Every answer must be the same record for record and byte for byte (the value
-//!   of hyper's `date:` line aside, which is the wall clock): wire bytes, labels, end marks, events,
-//!   WAKE_AT and CLOSE. Failures must be the same failure.
+//! Server-side HTTP/1.1 keep-alive fast-path cost and hyper-parity golden tests.
+//! Compares every call byte-for-byte against `ServerSession::hyper_only` (masking generated `date:` values).
 
 use busbar_plugin_sdk::kinds::transport::transport::{
     CR_REVOKED, E_REFUSE_HEAD_SENT, SH_END_STREAM,
@@ -33,19 +25,16 @@ const SECOND: u64 = 1_000_000_000;
 
 const GET: &[u8] = b"GET /x/entries HTTP/1.1\r\nhost: peer.test\r\nauthorization: Bearer k\r\n\r\n";
 
-/// A response head stating `status` and the given lines.
 fn status(status: u32, lines: &[(&str, &str)]) -> Vec<u8> {
     crate::common::status(status, lines).as_bytes().to_vec()
 }
 
-/// One call as core makes it.
 #[derive(Clone)]
 enum Call {
     Ingest(Vec<u8>),
     Eof,
     Timer,
     Idle,
-    /// `(stream, pieces, arg, blobs)`.
     Emit(u64, u32, u32, Vec<Vec<u8>>),
 }
 
@@ -62,7 +51,7 @@ fn emit(stream: u64, pieces: u32, arg: u32, blobs: &[&[u8]]) -> Call {
     )
 }
 
-/// An answer's records, the value of every `date:` line blanked (29 bytes, hyper's IMF-fixdate).
+// Mask 29-byte generated `date:` values so hyper and fast-path replies compare deterministically.
 fn records(answer: &[u8]) -> Vec<(u16, Vec<u8>)> {
     Records::new(answer)
         .map(|rec| {
@@ -85,7 +74,7 @@ fn records(answer: &[u8]) -> Vec<(u16, Vec<u8>)> {
         .collect()
 }
 
-/// What one call answered: its records, or the failure's code and text.
+// Formats a trait call's reply records or failure for parity comparison.
 fn answered(result: Result<(), busbar_plugin_sdk::fail::Fail>, out: &Reply) -> String {
     match result {
         Ok(()) => format!("{:?}", records(out.as_bytes())),
@@ -108,8 +97,6 @@ fn call(s: &mut ServerSession, now: u64, c: &Call) -> String {
     answered(result, &out)
 }
 
-/// Drives `script` (each call at its stated time) on a hyper-only session and on an ordinary one, and
-/// requires every answer to be the same.
 fn golden(name: &str, alpn: &str, tls: bool, script: &[(u64, Call)]) {
     let mut a = Reply::new();
     let mut b = Reply::new();
@@ -127,9 +114,6 @@ fn golden(name: &str, alpn: &str, tls: bool, script: &[(u64, Call)]) {
     }
 }
 
-/// THE COST PIN. Two requests warm the conn; the third (a GET answered with a two-byte body, as core
-/// answers it today: HEAD, BODY and END each alone) and the fourth (a POST whose body is in hand) are
-/// counted.
 #[test]
 fn a_warm_kept_alive_request_takes_no_hub_lock_spawns_no_task_and_walks_each_head_once() {
     let mut out = Reply::new();
@@ -558,13 +542,11 @@ fn golden_requests_with_bodies_and_the_ones_hyper_keeps() {
             (3, emit(1, HEAD | END, 0, &[&status(200, &[])])),
             (4, ingest(b"PUT /p?q=1&r=%20 HTTP/1.1\r\nhost: t\r\ncontent-length: 0\r\n\r\n")),
             (5, emit(2, HEAD | END, 0, &[&status(200, &[])])),
-            // The body is not all here: hyper's.
             (6, ingest(b"POST /p HTTP/1.1\r\nhost: t\r\ncontent-length: 4\r\n\r\nab")),
             (7, ingest(b"cd")),
             (8, emit(3, HEAD | END, 0, &[&status(200, &[])])),
             (9, Call::Timer),
             (10, Call::Idle),
-            // Chunked, an expectation, a close: hyper's.
             (
                 11,
                 ingest(b"POST /c HTTP/1.1\r\nhost: t\r\ntransfer-encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\n\r\n"),
@@ -796,15 +778,9 @@ fn golden_a_body_over_the_high_water_mark() {
     );
 }
 
-// ---------------------------------------------------------------------------------------------------------
-// CONFORMANCE ADDITIONS (SR6 conformance partner): the framing cases of RFC 9112 the goldens above do not
-// reach, each driven on hyper and on the fast path with byte equality required.
-// ---------------------------------------------------------------------------------------------------------
-
 const HEAD_REQ: &[u8] = b"HEAD /x HTTP/1.1\r\nhost: peer.test\r\n\r\n";
 const TRAILERS_REQ: &[u8] = b"GET /t HTTP/1.1\r\nhost: t\r\nte: trailers\r\n\r\n";
 
-/// What follows a scenario: the conn's next requests, served (when the conn lives) or refused alike.
 fn then_next() -> Vec<(u64, Call)> {
     vec![
         (20, ingest(GET)),
@@ -820,8 +796,6 @@ fn then_next() -> Vec<(u64, Call)> {
     ]
 }
 
-/// One answer given in every shape the engine gives one: whole in one call, by piece, the head with the end
-/// (alone, or held until END), the head and then the body with the end.
 fn every_shape(name: &str, request: &[u8], head: &[u8], body: &[u8]) {
     let shapes: Vec<(&str, Vec<(u64, Call)>)> = vec![
         (
@@ -875,8 +849,6 @@ fn every_shape(name: &str, request: &[u8], head: &[u8], body: &[u8]) {
     }
 }
 
-/// Engine heads whose framing is the point: statuses, bodiless ones, `connection`, `transfer-encoding`,
-/// `content-length`, `trailer`, `date`, line order and bytes.
 fn framing_heads() -> Vec<(&'static str, Vec<u8>)> {
     let mut many: Vec<(String, String)> = Vec::new();
     for i in 0..40 {
@@ -1277,7 +1249,6 @@ fn golden_a_body_that_misses_or_passes_its_length_in_every_shape() {
         every_shape(&format!("length {name}"), GET, &head, body);
         every_shape(&format!("HEAD length {name}"), HEAD_REQ, &head, body);
     }
-    // A body sent in several pieces over its length, and over a length the first piece meets.
     let two = status(200, &[("content-length", "4")]);
     golden(
         "pieces over a length",
@@ -1315,7 +1286,6 @@ fn golden_a_body_that_misses_or_passes_its_length_in_every_shape() {
     );
 }
 
-/// A request the fast path may or may not take, answered whole; then the conn's next requests.
 fn serves(name: &str, request: &[u8]) {
     let ok = status(200, &[("content-length", "2")]);
     let mut script = vec![
@@ -1325,7 +1295,6 @@ fn serves(name: &str, request: &[u8]) {
     ];
     script.extend(then_next());
     golden(name, "", false, &script);
-    // The same request on a conn that has served one, and one whose answer comes by piece.
     let mut script = vec![
         (2, ingest(GET)),
         (3, emit(1, HEAD | BODY | END, 0, &[&ok, b"ok"])),
@@ -1580,7 +1549,6 @@ fn golden_request_methods_targets_and_versions() {
     }
 }
 
-/// The whole of one request, a POST of `body_len` bytes, in exactly `total` bytes.
 fn padded(total: usize, body_len: usize) -> Vec<u8> {
     let head = |pad: usize| {
         format!(
@@ -1608,7 +1576,6 @@ fn golden_requests_around_hyper_first_read() {
             &format!("padded big body {total}"),
             &padded(total, total - 100),
         );
-        // A head of `total` bytes alone (the body is empty).
         let mut head = format!(
             "GET /pad HTTP/1.1\r\nhost: t\r\nx-pad: {}",
             "a".repeat(total - 39)
@@ -1618,8 +1585,6 @@ fn golden_requests_around_hyper_first_read() {
     }
 }
 
-/// hyper's read buffer grows when a read fills it (INIT 8192, doubled), and a hyper connection kept for the
-/// conn's life reads the next big request in one piece, where a hyper connection made again reads 8192 first.
 #[test]
 fn golden_a_request_of_exactly_one_read_then_a_larger_one() {
     let ok = status(200, &[("content-length", "2")]);
@@ -1672,7 +1637,6 @@ fn golden_request_header_counts() {
 fn golden_pipelining_in_every_shape() {
     let ok = status(200, &[("content-length", "2")]);
     let post = b"POST /p HTTP/1.1\r\nhost: t\r\ncontent-length: 4\r\n\r\nbody";
-    // A request that arrives, whole or in parts, while a stream is open.
     golden(
         "second request during the first",
         "",
@@ -1807,7 +1771,6 @@ fn golden_pipelining_in_every_shape() {
             (6, Call::Timer),
         ],
     );
-    // A flood while the first answer is slow: hyper stops reading past its buffer's bound.
     let flood = vec![b'F'; 600 * 1024];
     golden(
         "a flood during the first",
@@ -1846,7 +1809,6 @@ fn golden_the_next_head_deadline_and_idle_in_every_position() {
             (end, emit(1, HEAD | BODY | END, 0, &[&ok, b"ok"])),
         ]
     };
-    // A request at, just before and just after the deadline, with a timer call first or not.
     for (at, timer_first) in [
         (30 * SECOND + 2, false),
         (30 * SECOND + 3, false),
@@ -1870,7 +1832,6 @@ fn golden_the_next_head_deadline_and_idle_in_every_position() {
             &script,
         );
     }
-    // The deadline runs from the message's end, not from a partial head after it.
     for partial_at in [5 * SECOND, 25 * SECOND, 29 * SECOND] {
         let mut script = served(3);
         script.push((partial_at, ingest(b"GET /a HTTP/1.1\r\nho")));
@@ -1881,7 +1842,6 @@ fn golden_the_next_head_deadline_and_idle_in_every_position() {
         script.push((36 * SECOND, Call::Timer));
         golden(&format!("partial head at {partial_at}"), "", false, &script);
     }
-    // A partial head on a fresh conn, and the first request long after the accept.
     golden(
         "a fresh conn waits",
         "",
@@ -1906,7 +1866,6 @@ fn golden_the_next_head_deadline_and_idle_in_every_position() {
             (33 * SECOND, Call::Timer),
         ],
     );
-    // Idle notices between messages and while one is being answered.
     golden(
         "idle in every position",
         "",
@@ -1932,7 +1891,6 @@ fn golden_the_next_head_deadline_and_idle_in_every_position() {
             (40 * SECOND, Call::Timer),
         ],
     );
-    // A connection: close answer and the timer, eof, idle and a request after it.
     let closing = status(200, &[("connection", "close"), ("content-length", "2")]);
     golden(
         "after a closing answer",
@@ -2163,7 +2121,6 @@ fn golden_resets_refusals_and_closes_in_every_position() {
         script.push((30, Call::Timer));
         script.extend(then_next());
         golden(name, "", false, &script);
-        // The same on the second request of a conn.
         let mut script = vec![
             (1, ingest(GET)),
             (2, emit(1, HEAD | BODY | END, 0, &[&ok, b"ok"])),
@@ -2175,8 +2132,6 @@ fn golden_resets_refusals_and_closes_in_every_position() {
     }
 }
 
-/// `positions`' own steps rebuilt for the conn's second stream: every stream they name moves up by one (stream 0,
-/// the conn, stays), and every call one stated time later, after the first request's call.
 fn on_stream_two(steps: &[(u64, Call)]) -> Vec<(u64, Call)> {
     steps
         .iter()
@@ -2249,13 +2204,8 @@ fn golden_negotiated_protocols_the_fast_path_never_takes() {
     }
 }
 
-/// hyper's read buffer bound (`DEFAULT_MAX_BUFFER_SIZE`: 8192 + 4096 * 100): what hyper's connection reads
-/// of a conn at most before it gives up on a head.
 const HYPER_READ_MAX: usize = 8192 + 4096 * 100;
 
-/// SECURITY (SR6 review): bytes that arrive while a fast stream is open are held for the next message, but
-/// never more than hyper would read: past hyper's bound the conn's own byte pipe keeps them, in order, as it
-/// does on hyper's path, and the fast path's own block stays bounded.
 #[test]
 fn bytes_held_while_a_fast_stream_is_open_stay_within_hypers_read_bound() {
     let mut out = Reply::new();
@@ -2272,8 +2222,6 @@ fn bytes_held_while_a_fast_stream_is_open_stay_within_hypers_read_bound() {
     );
 }
 
-/// A RESET of a stream that is whole on the wire and waits for its END takes back only that stream's records
-/// (as the hub's abort does): the next stream's STREAM_WRITABLE, owed behind it, still leaves.
 #[test]
 fn golden_a_reset_of_a_finishing_stream_keeps_the_next_streams_records() {
     let big = vec![b'b'; 300 * 1024];
@@ -2311,8 +2259,6 @@ fn golden_a_reset_of_a_finishing_stream_keeps_the_next_streams_records() {
     );
 }
 
-/// A goodbye whose answer cannot carry every byte still in the conn's pipe fails with F_LIMIT, as
-/// `hub::finish` fails it, instead of a CLOSE that drops those bytes and their end marks.
 #[test]
 fn a_goodbye_that_cannot_carry_the_pending_bytes_fails() {
     let mut out = Reply::new();
@@ -2332,8 +2278,6 @@ fn a_goodbye_that_cannot_carry_the_pending_bytes_fails() {
     assert_eq!(fail.code(), busbar_plugin_sdk::fail::failed::F_LIMIT);
 }
 
-/// Many distinct and interleaved repeated response fields preserve first-seen name order and
-/// per-name value order identically to hyper, while grouping in O(N) name lookups.
 #[test]
 fn many_distinct_and_repeated_response_headers_group_linearly_and_match_hyper() {
     let mut owned: Vec<(String, String)> = Vec::new();

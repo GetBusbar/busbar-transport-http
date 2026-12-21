@@ -1,11 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The configuration boot.sh gives each subject (testing/conformance/subject-config.sh `subject_config`), run under
-//! bash and read back with jq: the engine's current config format, stamped `config_version: 1` (engine-green
-//! busbar-contract src/upgrade.rs:29 CONFIG_FORMAT). Unstamped, the engine took it for a 1.5.5 config and ran its
-//! one-time upgrade, which refused (BUSBAR-9007, transport-http pipeline 70106: no subject served). Format 1: the
-//! operator credential as admin-tokens' settings digest, a non-empty chain, no legacy keys, no stand-in catalog file.
+//! Verifies `testing/conformance/subject-config.sh` emits valid `config_version: 1` subject configs
+//! with plugins enabled, SHA-256 archive pins, secret companions, and per-run ed25519 signing keys.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -16,7 +13,6 @@ fn conformance(file: &str) -> PathBuf {
         .join(file)
 }
 
-/// `subject_config` with `args`, then `check` (a jq filter over config.yaml) under bash: exit ok and stderr.
 fn configure(dir: &Path, args: &[&str], check: &str) -> (bool, String) {
     let out = Command::new("bash")
         .arg("-c")
@@ -84,9 +80,6 @@ fn a_cleartext_subject_is_stamped_and_states_its_plaintext() {
     std::fs::remove_dir_all(&dir).expect("scratch removed");
 }
 
-/// The subject's TLS certificate and key are `{file: …}` secret references, which the core resolves only through an
-/// admitted secret module declaring `file` (BUSBAR-3121, transport-http pipeline 70997: no subject served). The
-/// companions the gate loads beside the candidate (testing/conformance/plugins) carry it: busbar-secret-file.
 #[test]
 fn the_secret_module_the_subjects_tls_references_name_is_a_companion() {
     let dir = scratch("secret-ref");
@@ -112,9 +105,6 @@ fn the_secret_module_the_subjects_tls_references_name_is_a_companion() {
     );
 }
 
-/// The subject loads its candidate pack and companions: `plugins.enabled` is the engine's master switch, default
-/// false, under which every tarball in plugins.dir is inert (kernel config/mod.rs PluginsCfg::enabled; pipeline
-/// 71274: the sealed busbar-secret-file never loaded, so `{file: …}` stayed undeclared, BUSBAR-3121).
 #[test]
 fn the_subject_enables_its_plugins() {
     let dir = scratch("plugins-enabled");
@@ -134,10 +124,6 @@ fn the_subject_enables_its_plugins() {
     std::fs::remove_dir_all(&dir).expect("scratch removed");
 }
 
-/// Each plugin archive the gate staged in the subject's plugins.dir is pinned by its exact SHA-256 in
-/// `plugins.fetch`: with plugins enabled, the engine opens a native bootstrap dependency only when the operator's base
-/// config pins its archive (kernel appbuild.rs validate_bootstrap_archive; pipeline 71557: admin-tokens refused,
-/// BUSBAR-6013). A pinned file already present and hashing to its pin is used with no network (preflight.rs).
 #[test]
 fn every_staged_plugin_archive_is_pinned_by_its_sha256() {
     let dir = scratch("fetch-pins");
@@ -165,10 +151,6 @@ fn every_staged_plugin_archive_is_pinned_by_its_sha256() {
     std::fs::remove_dir_all(&dir).expect("scratch removed");
 }
 
-/// The chain names the built-in `keys` verifier, which needs `auth.signing_key` (BUSBAR-3115; there is no default key,
-/// pipeline 71738: every subject refused). The subject gets a fresh ed25519 key per run: 64 hex characters, the
-/// format `busbar --generate-signing-key` prints (busbar root/cli.rs), with no trailing newline (a `file` secret is
-/// its bytes untouched), in the subject's own directory, referenced as a `file` secret.
 #[test]
 fn the_subject_signs_its_keys_with_a_fresh_key_of_its_own() {
     let dir = scratch("signing-key");

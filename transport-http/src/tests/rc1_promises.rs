@@ -1,12 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The rc1 promise suite's checks for this plugin. PROM-8ccbc40996eecf3a: "The framer for HTTP and HTTPS,
-//! including server-sent events." Each test drives a session the way core does (`begin`, `ingest`, `emit`,
-//! `timer`) and reads the answer record by record: cleartext HTTP, HTTPS (a conn core accepted over TLS,
-//! on HTTP/1.1 and on HTTP/2), and a server-sent event stream that leaves, and arrives, event by event.
+//! End-to-end session tests for cleartext HTTP, HTTPS (HTTP/1.1 and HTTP/2), and SSE streaming.
 
-// Test names read `promise_<what>__<clause>`: the double underscore separates the promise from its clause.
+// Test names use `__` to separate subject from clause.
 #![allow(non_snake_case)]
 
 use busbar_plugin_sdk::memio::records::piece;
@@ -24,7 +21,6 @@ const H2_DATA: u8 = 0x0;
 const H2_HEADERS: u8 = 0x1;
 const H2_END_STREAM: u8 = 0x1;
 
-/// The nested head records of the STREAM_HEAD for `id` (after its 16-byte stream and flags).
 fn head_records(answer: &Answer, id: u64) -> Answer {
     let (_, body) = answer
         .iter()
@@ -38,14 +34,12 @@ fn head_records(answer: &Answer, id: u64) -> Answer {
         .collect()
 }
 
-/// The text of head record `which`.
 fn text_of(head: &Answer, which: u16) -> Option<String> {
     head.iter()
         .find(|(t, _)| *t == which)
         .map(|(_, body)| String::from_utf8_lossy(body).into_owned())
 }
 
-/// The value of head line `name`.
 fn pair_of(head: &Answer, name: &str) -> Option<Vec<u8>> {
     head.iter()
         .filter(|(t, _)| *t == generic::PAIR)
@@ -60,7 +54,6 @@ fn pair_of(head: &Answer, name: &str) -> Option<Vec<u8>> {
         })
 }
 
-/// The STREAM_BODY bytes core was told for `id`, joined.
 fn body_told(answer: &Answer, id: u64) -> Vec<u8> {
     answer
         .iter()
@@ -69,15 +62,12 @@ fn body_told(answer: &Answer, id: u64) -> Vec<u8> {
         .collect()
 }
 
-/// An accepted conn: `alpn` as core's TLS agreed it ("" for cleartext), `tls` whether it came in over TLS;
-/// with the bytes its `begin` wrote (an HTTP/2 conn's SETTINGS).
 fn accepted(alpn: &str, tls: bool) -> (ServerSession, Vec<u8>) {
     let mut out = Reply::new();
     let s = ServerSession::begin(alpn, tls, 1, &mut out).expect("an accepted conn begins");
     (s, written(&read(&out)))
 }
 
-/// One `ingest`, then the `timer` call that carries what the conn's tasks wrote after the answer was cut.
 fn ingest(s: &mut ServerSession, now: u64, bytes: &[u8]) -> Answer {
     let mut out = Reply::new();
     s.ingest(now, bytes, &mut out).expect("ingest");
@@ -86,7 +76,6 @@ fn ingest(s: &mut ServerSession, now: u64, bytes: &[u8]) -> Answer {
     answer
 }
 
-/// One `emit` of `pieces` (one blob per piece that carries bytes), then the `timer` call after it.
 fn emit(
     s: &mut ServerSession,
     now: u64,
@@ -103,14 +92,12 @@ fn emit(
     answer
 }
 
-/// A `timer` call's answer (none when the session has nothing to run).
 fn pump(s: &mut ServerSession, now: u64) -> Answer {
     let mut out = Reply::new();
     s.timer(now, &mut out).expect("timer");
     read(&out)
 }
 
-/// HTTP/2 frames of a run of whole frames (a leading client preface skipped): (type, flags, stream, payload).
 fn h2_frames(wire: &[u8]) -> Vec<(u8, u8, u32, Vec<u8>)> {
     let mut rest = wire
         .strip_prefix(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
@@ -127,16 +114,12 @@ fn h2_frames(wire: &[u8]) -> Vec<(u8, u8, u32, Vec<u8>)> {
     found
 }
 
-/// The HEADERS frame (END_STREAM, END_HEADERS) of `GET https://test/` on wire stream 1, its block uncompressed
-/// static-table entries: `:method GET`, `:scheme https`, `:path /`, `:authority test`.
 fn h2_https_get() -> Vec<u8> {
     let mut frame = b"\x00\x00\x09\x01\x05".to_vec();
     frame.extend_from_slice(&1u32.to_be_bytes());
     frame.extend_from_slice(b"\x82\x87\x84\x41\x04test");
     frame
 }
-
-// ---- HTTP ----
 
 #[test]
 fn promise_http_https_sse_framer__cleartext_http_request_reaches_core_and_its_answer_is_written() {
@@ -163,13 +146,9 @@ fn promise_http_https_sse_framer__cleartext_http_request_reaches_core_and_its_an
     assert!(text.ends_with("\r\n\r\nok"), "{text:?}");
 }
 
-// ---- HTTPS ----
-
 #[test]
 fn promise_http_https_sse_framer__https_is_a_declared_tls_scheme_and_the_listener_offers_h2_and_http1(
 ) {
-    // The URL schemes this framer serves: `http` on 80 and `https` on 443, the latter secured (core does
-    // the TLS); a listener advertises both protocols over it.
     assert!(crate::SCHEMES.contains(&("http", 80, 0)));
     assert!(crate::SCHEMES.contains(&("https", 443, SCH_TLS)));
     assert_eq!(offer_for(false, false), ["h2", "http/1.1"]);
@@ -239,8 +218,6 @@ fn promise_http_https_sse_framer__https_h2_request_is_scheme_https_and_answered_
     );
 }
 
-// ---- server-sent events ----
-
 #[test]
 fn promise_http_https_sse_framer__an_sse_answer_on_http1_leaves_event_by_event_before_its_end() {
     let (mut s, _) = accepted("", false);
@@ -255,7 +232,6 @@ fn promise_http_https_sse_framer__an_sse_answer_on_http1_leaves_event_by_event_b
         0,
         &[b"data: a\n\n"],
     )));
-    // The first event is on the wire, as a chunk of an open stream, while the answer is not ended.
     let text = dateless(&wire);
     assert!(
         text.starts_with(
@@ -376,7 +352,6 @@ fn promise_http_https_sse_framer__a_dialled_sse_answer_reaches_core_event_by_eve
     let text = String::from_utf8_lossy(&wire).into_owned();
     assert!(text.starts_with("GET /events HTTP/1.1\r\n"), "{text:?}");
 
-    // The far end's event stream: its head and first event arrive, and core has both, with no end.
     let mut out = Reply::new();
     s.ingest(
         4,
@@ -393,7 +368,6 @@ fn promise_http_https_sse_framer__a_dialled_sse_answer_reaches_core_event_by_eve
     assert_eq!(body_told(&first, 1), b"data: a\n\n");
     assert_eq!(count(&first, tag::STREAM_END), 0);
 
-    // The next event reaches core on its own, still with no end.
     let mut out = Reply::new();
     s.ingest(5, b"9\r\ndata: b\n\n\r\n", &mut out)
         .expect("ingest");
@@ -401,7 +375,6 @@ fn promise_http_https_sse_framer__a_dialled_sse_answer_reaches_core_event_by_eve
     assert_eq!(body_told(&second, 1), b"data: b\n\n");
     assert_eq!(count(&second, tag::STREAM_END), 0);
 
-    // The last chunk ends the stream.
     let mut out = Reply::new();
     s.ingest(6, b"0\r\n\r\n", &mut out).expect("ingest");
     let last = read(&out);

@@ -1,20 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! SR6, THE HTTP/1.1 KEEP-ALIVE FAST PATH of the dial side (ROLE_CLIENT).
-//!
-//! * THE COST PIN: a warm kept-alive upstream request (a whole GET, a POST whose body travels with its
-//!   head) takes no hub lock, spawns no task on the conn's executor and walks each head once (the engine's
-//!   request records once, the far end's response bytes once), counted by the test-only counters in
-//!   `hub::cost`.
-//! * THE GOLDENS: every scenario is driven, call for call and at the same stated times, on a dial served by
-//!   hyper alone (`ClientSession::begin_hyper_only`, the client every conformance suite was pinned against)
-//!   and on an ordinary dial. Every answer must be the same record for record and byte for byte, with ONE
-//!   normalisation: adjacent STREAM_BODY records of one stream are compared joined. Where hyper cuts a
-//!   response body into pieces is its read buffer's (its sizes and growth), and the engine reads a body as
-//!   the bytes of its pieces in order; every other record (heads, trailers, ends, resets, wire parts and
-//!   sealed marks, end marks, NO_NEW_STREAMS, BUSY, WAKE_AT, CLOSE) is compared as written. Failures must
-//!   be the same failure.
+//! Client-side HTTP/1.1 keep-alive fast-path cost and hyper-parity golden tests.
+//! Compares every call record-for-record against `ClientSession::begin_hyper_only` (coalescing adjacent STREAM_BODY records).
 
 use busbar_plugin_sdk::kinds::transport::transport::{CR_DRAIN, CR_REVOKED, SH_END_STREAM};
 use busbar_plugin_sdk::memio::records::piece;
@@ -36,7 +24,6 @@ const CONSUMED: u32 = piece::CONSUMED;
 const CLOSE: u32 = piece::CLOSE;
 const SECOND: u64 = 1_000_000_000;
 
-/// One record of an engine's request head.
 #[derive(Clone, Copy)]
 enum P<'a> {
     Method(&'a str),
@@ -49,7 +36,6 @@ enum P<'a> {
     SealedQuery(&'a str, u32),
 }
 
-/// A sealed record's body: the name's length, the value's length, the name.
 fn sealed(name: &str, len: u32) -> Vec<u8> {
     let mut body = u32::try_from(name.len())
         .expect("a short name")
@@ -60,7 +46,6 @@ fn sealed(name: &str, len: u32) -> Vec<u8> {
     body
 }
 
-/// The head records core writes for a dialled request.
 fn head(parts: &[P<'_>]) -> Vec<u8> {
     let mut w = Reply::new();
     for p in parts {
@@ -79,7 +64,6 @@ fn head(parts: &[P<'_>]) -> Vec<u8> {
     w.as_bytes().to_vec()
 }
 
-/// A body-less `method` of `path` at `peer.test`, with the offer's `accept` line.
 fn req(method: &str, path: &str) -> Vec<u8> {
     head(&[
         P::Method(method),
@@ -90,7 +74,6 @@ fn req(method: &str, path: &str) -> Vec<u8> {
     ])
 }
 
-/// A POST of `path` stating a body of `len` bytes.
 fn post(path: &str, len: u64) -> Vec<u8> {
     head(&[
         P::Method("POST"),
@@ -103,15 +86,12 @@ fn post(path: &str, len: u64) -> Vec<u8> {
     ])
 }
 
-/// One call as core makes it.
 #[derive(Clone)]
 enum Call {
     Ingest(Vec<u8>),
     Eof,
     Timer,
-    /// `(stream, pieces, arg, blobs)`.
     Emit(u64, u32, u32, Vec<Vec<u8>>),
-    /// The call, answered into a room of this many bytes (an answer the engine funded tight).
     Tight(usize, Box<Call>),
 }
 
@@ -128,12 +108,11 @@ fn emit(stream: u64, pieces: u32, arg: u32, blobs: &[&[u8]]) -> Call {
     )
 }
 
-/// A whole request: its head and END in one set.
 fn whole(head: &[u8]) -> Call {
     emit(0, HEAD | END, 0, &[head])
 }
 
-/// An answer's records, adjacent STREAM_BODY records of one stream joined.
+// Coalesce adjacent STREAM_BODY records for the same stream so read-buffer chunk boundaries do not skew parity checks.
 fn records(answer: &[u8]) -> Vec<(u16, Vec<u8>)> {
     let mut kept: Vec<(u16, Vec<u8>)> = Vec::new();
     for rec in Records::new(answer) {
@@ -151,7 +130,6 @@ fn records(answer: &[u8]) -> Vec<(u16, Vec<u8>)> {
     kept
 }
 
-/// What one call answered: its records, or the failure's code and text.
 fn answered(result: Result<(), busbar_plugin_sdk::fail::Fail>, out: &Reply) -> String {
     answered_bytes(result, out.as_bytes())
 }
@@ -193,8 +171,6 @@ fn call_into(
     }
 }
 
-/// Drives `script` (each call at its stated time) on a dial served by hyper alone and on an ordinary one,
-/// and requires every answer to be the same.
 fn golden_with(name: &str, alpn: &str, tls: bool, settings: Settings, script: &[(u64, Call)]) {
     let mut a = Reply::new();
     let mut b = Reply::new();
@@ -220,9 +196,6 @@ const CHUNKED: &[u8] =
     b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n4\r\npart\r\n5\r\nmore!\r\n0\r\n\r\n";
 const TRAILED: &[u8] = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\ntrailer: x-t\r\n\r\n3\r\nabc\r\n0\r\nx-t: 1\r\nX-U: 2\r\nx-t: 3\r\n\r\n";
 
-/// THE COST PIN. Two exchanges warm the conn; the third (a whole GET answered with a two-byte body) and the
-/// fourth (a POST whose body travels with its head) are counted, from the request's `emit` to the end of
-/// its answer.
 #[test]
 fn a_warm_kept_alive_upstream_request_takes_no_hub_lock_spawns_no_task_and_walks_each_head_once() {
     let mut out = Reply::new();
@@ -324,7 +297,6 @@ fn golden_an_answer_split_at_every_byte() {
             );
         }
     }
-    // One byte per ingest.
     let mut script = vec![(2, whole(&get))];
     for (i, b) in TRAILED.iter().enumerate() {
         script.push((3 + i as u64, ingest(&[*b])));
@@ -428,7 +400,6 @@ fn golden_answers_that_end_the_conn() {
         script.extend([(5, Call::Timer), (6, whole(&get)), (7, ingest(OK))]);
         golden(name, &script);
     }
-    // A close whose body is still arriving: NO_NEW_STREAMS first, then the end.
     golden(
         "connection: close, body later",
         &[
@@ -442,7 +413,6 @@ fn golden_answers_that_end_the_conn() {
             (6, Call::Timer),
         ],
     );
-    // HTTP/1.0 kept alive: the next request is HTTP/1.0 and asks to keep the conn.
     golden(
         "HTTP/1.0 keep-alive",
         &[
@@ -1292,9 +1262,6 @@ fn a_busy_dial_declines_the_head_before_parsing_its_trailers() {
     }
 }
 
-/// A request that arrives while the last request's bytes still wait to leave (the answers it went out in
-/// had no room for them) is opened as hyper opens it, in order after them: never BUSY. Whether the fast
-/// path takes it or hands the conn to hyper, the waiting bytes leave first under their own stream.
 #[test]
 fn golden_a_request_while_the_last_ones_bytes_still_wait() {
     let get = req("GET", "/w/first");
@@ -1338,10 +1305,6 @@ fn golden_a_request_while_the_last_ones_bytes_still_wait() {
     }
 }
 
-/// THE REQUEST CEILING AGAINST LATE BYTES. Bytes that arrive at or after the deadline with no timer call
-/// between: hyper's timer and the bytes meet in one run, where hyper's connection reads them first and
-/// hands its exchange the head and ONE body frame, and the exchange's sleep then ends it (RESET_TIMEOUT)
-/// unless that frame completed the answer (or the bytes failed it first).
 #[test]
 fn golden_bytes_that_arrive_after_the_request_ceiling() {
     let tight_ceiling = Settings {
@@ -1393,7 +1356,6 @@ fn golden_bytes_that_arrive_after_the_request_ceiling() {
                 ],
             );
         }
-        // Part before the deadline, the rest after it.
         let cut = answer.len() / 2;
         golden_with(
             &format!("{name} across the deadline"),
@@ -1422,10 +1384,6 @@ fn golden_bytes_that_arrive_after_the_request_ceiling() {
     }
 }
 
-/// Head-only (`whole`) requests still validate `content-length` in `dial::take`:
-/// a single `content-length: 0` stays on the fast path, while duplicate, non-zero,
-/// or malformed `content-length` lines fall back to hyper instead of being emitted
-/// verbatim onto a keep-alive wire.
 #[test]
 fn whole_request_content_length_fast_path_rejects_duplicate_mismatched_and_malformed() {
     let mut out = Reply::new();

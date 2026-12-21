@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The request target encoder, held against the URL parser 1.5.5's client serialised every upstream path with
-//! (ported from the old door tests, assertions unchanged).
+//! Request-target normalization and percent-encoding tests.
 
 use std::borrow::Cow;
 
@@ -29,7 +28,6 @@ fn the_encoder_borrows_only_its_literal_origin_form_fast_path() {
     }
 }
 
-/// The request target uses the same percent encoding as the 1.5.5 client.
 #[test]
 fn a_target_is_percent_encoded_as_1_5_5_wrote_it() {
     let enc = |t: &str| String::from_utf8(encode_target(t.as_bytes()).unwrap()).unwrap();
@@ -47,7 +45,6 @@ fn a_target_is_percent_encoded_as_1_5_5_wrote_it() {
     }
 }
 
-/// Target encoding matches the URL parser used by the 1.5.5 client.
 #[test]
 fn the_target_encoder_matches_the_url_parser_1_5_5_used() {
     let table = [
@@ -95,9 +92,7 @@ fn the_target_encoder_matches_the_url_parser_1_5_5_used() {
         };
         let url = url::Url::parse(&format!("http://h{absolute}")).unwrap();
         let parsed = &url[url::Position::BeforePath..url::Position::AfterQuery];
-        // url 2.5.9 (RUSTSEC-2026-0592 release) puts `^` in the path percent-encode set, as the URL
-        // Standard now does; the url 1.5.5's client used (2.5.8 and earlier) wrote it as is. The target
-        // keeps 1.5.5's bytes, so a caret in the path is compared in that form.
+        // `url` 2.5.9 percent-encodes `^` in paths; preserve literal `^` to match prior wire output.
         let want = if t == "/v1/pipe|caret^" {
             parsed.replace("%5E", "^")
         } else {
