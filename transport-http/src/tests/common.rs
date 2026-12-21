@@ -3,8 +3,22 @@
 
 //! Shared test helpers for driving transport sessions and decoding record replies.
 
-use busbar_plugin_sdk::records::{tag as generic, Records, Reply, U32Rec, Writer};
+use busbar_plugin_sdk::records::{tag as generic, Fixed, Records, Reply, U32Rec, Writer};
 use busbar_plugin_sdk::transport::tag;
+
+impl crate::Put for Fixed<'_> {
+    #[inline]
+    fn has_room(&mut self, need: usize) -> bool {
+        self.capacity().saturating_sub(self.len()) >= need
+    }
+}
+
+impl crate::Put for Reply {
+    #[inline]
+    fn has_room(&mut self, need: usize) -> bool {
+        crate::REPLY_CAP.saturating_sub(self.len()) >= need
+    }
+}
 
 pub(crate) type Answer = Vec<(u16, Vec<u8>)>;
 

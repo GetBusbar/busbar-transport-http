@@ -163,3 +163,31 @@ fn fits_before_control_does_not_write_probe_pad_into_fixed_sink() {
         "fits_before_control must not copy PROBE_PAD and wipe untouched sink bytes"
     );
 }
+
+#[test]
+fn fits_before_control_checks_aligned_size_and_control_reserve() {
+    // 65 aligns up to 72; plus 16-byte WAKE_AT/CLOSE reserve = 88 bytes exact.
+    let mut exact = vec![0u8; 88];
+    let mut out = Fixed::new(&mut exact);
+    assert!(out.fits_before_control(65));
+
+    let mut short = vec![0u8; 87];
+    let mut out = Fixed::new(&mut short);
+    assert!(!out.fits_before_control(65));
+
+    let mut huge = vec![0u8; 256];
+    let mut out = Fixed::new(&mut huge);
+    assert!(!out.fits_before_control(usize::MAX));
+}
+
+#[test]
+fn h1_has_token_and_chunked_handle_commas_and_case() {
+    assert!(crate::h1::has_token(b"close", "close"));
+    assert!(crate::h1::has_token(b"keep-alive, Close", "close"));
+    assert!(crate::h1::has_token(b" \ttrailers , gzip ", "trailers"));
+    assert!(!crate::h1::has_token(b"keep-alive", "close"));
+    assert!(!crate::h1::has_token(b"close\x00", "close"));
+    assert!(crate::h1::is_chunked(b"chunked"));
+    assert!(crate::h1::is_chunked(b"gzip, Chunked "));
+    assert!(!crate::h1::is_chunked(b"chunked, gzip"));
+}
