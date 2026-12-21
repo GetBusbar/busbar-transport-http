@@ -25,8 +25,8 @@ use busbar_plugin_sdk::fail::{
 use busbar_plugin_sdk::host::HostExt;
 use busbar_plugin_sdk::memio::records::RecordPut;
 use busbar_plugin_sdk::typed::transport::{
-    piece, scheme, Conn, Declare, Emit, HeadBuf, HeadWrite, Methods, Role, Sides, Sink, Transport,
-    Wire,
+    piece, scheme, Backlog, Conn, Declare, Emit, HeadBuf, HeadWrite, Methods, Role, Sides, Sink,
+    Transport, Wire,
 };
 use busbar_plugin_sdk::typed::{Ctx, Full, Plugin};
 
@@ -37,7 +37,44 @@ use crate::settings::Settings;
 
 pub use target::{encode_target, REFUSED as TARGET_REFUSED};
 
-// 1024-byte (8-byte aligned) padding for probing remaining sink capacity via `HeadWrite::text`.
+// Trailing control record size (`WAKE_AT` or `CLOSE`: 8-byte header + 8-byte body).
+pub(crate) const CONTROL_RESERVE: usize = 16;
+// `WIRE_SEALED` record size (8-byte header + 24-byte `WireSealed`).
+pub(crate) const WIRE_SEALED_SIZE: usize = 32;
+// `WIRE_END` record size (8-byte header + 16-byte `WireEnd`).
+pub(crate) const WIRE_END_SIZE: usize = 24;
+// SDK `Reply` / `Backlog` hard capacity (`16 MiB`).
+pub(crate) const REPLY_CAP: usize = 16 * 1024 * 1024;
+
+// Checked 8-byte aligned byte count for a record or record sequence.
+#[inline]
+pub(crate) const fn aligned_size(need: usize) -> Option<usize> {
+    match need.checked_add(7) {
+        Some(n) => Some(n & !7),
+        None => None,
+    }
+}
+
+// Checked aligned record size for one `WIRE_PART` carrying `body_len` bytes.
+#[inline]
+pub(crate) const fn wire_part_size(body_len: usize) -> Option<usize> {
+    match 16usize.checked_add(body_len) {
+        Some(len) => HeadBuf::room(len),
+        None => None,
+    }
+}
+
+// Checked aligned size plus the 16-byte trailing `WAKE_AT`/`CLOSE` control reserve.
+#[inline]
+pub(crate) const fn checked_before_control(need: usize) -> Option<usize> {
+    match aligned_size(need) {
+        Some(aligned) => aligned.checked_add(CONTROL_RESERVE),
+        None => None,
+    }
+}
+
+// 1024-byte (8-byte aligned) padding for fallback probing on opaque host `Wire` sinks until the
+// SDK exposes `Sink::has_room` directly.
 const PROBE_PAD: &str = concat!(
     "................................................................",
     "................................................................",
@@ -57,27 +94,51 @@ const PROBE_PAD: &str = concat!(
     "................................................................",
 );
 
+fn probe_has_room(sink: &mut impl Sink, need: usize) -> bool {
+    if need == 0 {
+        return true;
+    }
+    let Some(aligned) = aligned_size(need) else {
+        return false;
+    };
+    let mut rem = aligned.saturating_sub(CONTROL_RESERVE);
+    let mut fits = false;
+    let _ = sink.trailers_with(0, |probe| {
+        while rem > 0 {
+            let take = (rem - 8).min(PROBE_PAD.len());
+            probe.text(&PROBE_PAD[..take])?;
+            rem -= 8 + take;
+        }
+        fits = true;
+        Err(Full)
+    });
+    fits
+}
+
 pub(crate) trait Put: Sink + RecordPut<Full = Full> {
-    // Probes whether `need` bytes fit plus a 16-byte trailing WAKE_AT/CLOSE; `trailers_with`
-    // accounts for the 16-byte reserve and rolls back cleanly on `Err(Full)`.
+    // Returns whether `need` bytes fit in the sink without mutating committed records.
+    fn has_room(&mut self, need: usize) -> bool;
+
+    // Checks whether aligned `need` bytes fit plus the 16-byte trailing `WAKE_AT`/`CLOSE` reserve.
+    #[inline]
     fn fits_before_control(&mut self, need: usize) -> bool {
-        let Some(mut rem) = need.checked_add(7).map(|n| n & !7) else {
-            return false;
-        };
-        let mut fits = false;
-        let _ = self.trailers_with(0, |probe| {
-            while rem > 0 {
-                let take = (rem - 8).min(PROBE_PAD.len());
-                probe.text(&PROBE_PAD[..take])?;
-                rem -= 8 + take;
-            }
-            fits = true;
-            Err(Full)
-        });
-        fits
+        checked_before_control(need).is_some_and(|total| self.has_room(total))
     }
 }
-impl<T: Sink + RecordPut<Full = Full>> Put for T {}
+
+impl Put for Wire<'_, '_> {
+    #[inline]
+    fn has_room(&mut self, need: usize) -> bool {
+        probe_has_room(self, need)
+    }
+}
+
+impl Put for Backlog {
+    #[inline]
+    fn has_room(&mut self, need: usize) -> bool {
+        REPLY_CAP.saturating_sub(self.len()) >= need
+    }
+}
 
 // Reserves room for a trailing control record while MemIo flushes wire parts and end marks.
 struct WireOutput<'a, W> {

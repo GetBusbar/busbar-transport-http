@@ -467,10 +467,15 @@ fn upgrade_protocols(headers: &http::HeaderMap) -> Vec<String> {
         .get_all(http::header::UPGRADE)
         .iter()
         .filter_map(|value| value.to_str().ok())
-        .flat_map(|text| text.split(','))
+        .flat_map(|text| text.as_bytes().split(|&b| b == b','))
         .filter_map(|item| {
-            let token = item.split('/').next()?.trim();
-            (!token.is_empty()).then(|| token.to_ascii_lowercase())
+            let token = match item.iter().position(|&b| b == b'/') {
+                Some(i) => &item[..i],
+                None => item,
+            }
+            .trim_ascii();
+            let text = std::str::from_utf8(token).ok()?;
+            (!text.is_empty()).then(|| text.to_ascii_lowercase())
         })
         .collect()
 }
@@ -944,14 +949,9 @@ impl ServerSession {
     ) -> Result<(), Fail> {
         self.raw = None;
         self.raw_overflow = false;
-        self.fast.take(
-            bytes,
-            req,
-            self.tls,
-            call != Call::Ingest,
-            !self.mio.is_settled(),
-            out,
-        )?;
+        let mio_pending = self.fast.has_mio_pending();
+        self.fast
+            .take(bytes, req, self.tls, call != Call::Ingest, mio_pending, out)?;
         // `take` already attempted fresh records; retry any suffix on the next call.
         self.fast
             .finish_output(&mut self.mio, out, now, call, false)
@@ -1142,7 +1142,7 @@ impl ServerSession {
                 let text = blobs.first().copied().unwrap_or_default();
                 let status = refusal_status(arg)?;
                 self.fast.refuse(stream, arg, status)?;
-                self.fast.drive(now, stream, &[], None, text);
+                self.fast.drive(now, stream, &[], None, text, out);
             }
             piece::REFUSE => {
                 self.refuse(stream, arg, blobs.first().copied().unwrap_or_default())?
@@ -1217,7 +1217,7 @@ impl ServerSession {
         if pieces & piece::END != 0 || whole {
             self.fast.end(stream)?;
         }
-        self.fast.drive(now, stream, head, body, &[]);
+        self.fast.drive(now, stream, head, body, &[], out);
         self.fast_emitted(now, out)
     }
 
