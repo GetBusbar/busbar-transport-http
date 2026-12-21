@@ -446,7 +446,10 @@ impl Fast {
                 "this stream's head was already sent",
             ));
         }
-        let bodiless = status == StatusCode::NO_CONTENT || status == StatusCode::NOT_MODIFIED;
+        let bodiless = matches!(
+            status,
+            StatusCode::NO_CONTENT | StatusCode::RESET_CONTENT | StatusCode::NOT_MODIFIED
+        );
         let complete_alone = bodiless || s.head_method || empty;
         s.queue = true;
         if whole {
@@ -493,7 +496,7 @@ impl Fast {
 
     pub(crate) fn trailers(&mut self, stream: u64, trailers: HeaderMap) -> Result<(), Fail> {
         known(self.highest, stream)?;
-        if let Some(s) = self.this(stream).filter(|s| s.queue) {
+        if let Some(s) = self.this(stream).filter(|s| s.queue && !s.ended) {
             s.trailers = Some(trailers);
         }
         Ok(())

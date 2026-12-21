@@ -462,10 +462,17 @@ impl hyper::rt::Write for Replayed {
     }
 }
 
-fn upgrade_protocol(value: &HeaderValue) -> Option<String> {
-    let text = value.to_str().ok()?;
-    let token = text.split(',').next()?.split('/').next()?.trim();
-    (!token.is_empty()).then(|| token.to_ascii_lowercase())
+fn upgrade_protocols(headers: &http::HeaderMap) -> Vec<String> {
+    headers
+        .get_all(http::header::UPGRADE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|text| text.split(','))
+        .filter_map(|item| {
+            let token = item.split('/').next()?.trim();
+            (!token.is_empty()).then(|| token.to_ascii_lowercase())
+        })
+        .collect()
 }
 
 struct Accept {
@@ -529,13 +536,11 @@ impl hyper::service::Service<Request<Incoming>> for Accept {
         }
         let end = body.is_end_stream();
         // Disallow upgrade when a request carries a body so body bytes are not duplicated as LEFTOVER.
-        let upgrade = if end {
-            parts
-                .headers
-                .get(http::header::UPGRADE)
-                .and_then(upgrade_protocol)
+        // RFC 9110 §7.8: servers must ignore Upgrade on HTTP/1.0 requests (and HTTP/2 forbids 101).
+        let upgrade = if end && parts.version == http::Version::HTTP_11 {
+            upgrade_protocols(&parts.headers)
         } else {
-            None
+            Vec::new()
         };
         let served = Served {
             upgrade,
@@ -547,7 +552,7 @@ impl hyper::service::Service<Request<Incoming>> for Accept {
         let wire_stream = body.wire_stream();
         let id = {
             let mut st = self.hub.lock();
-            let asks = served.upgrade.is_some();
+            let asks = !served.upgrade.is_empty();
             let id = match parts.version {
                 http::Version::HTTP_2 => {
                     let wire = wire_stream.unwrap_or(st.request_wire);
@@ -585,6 +590,23 @@ impl hyper::service::Service<Request<Incoming>> for Accept {
             hub: self.hub.clone(),
             stream: id,
             over: false,
+        }
+    }
+}
+
+fn tell_trailers(hub: &Hub, id: u64, trailers: &http::HeaderMap) -> bool {
+    match wire::pairs(trailers) {
+        Ok(pairs) => {
+            hub.tell(Event::Trailers { stream: id, pairs });
+            true
+        }
+        Err(_) => {
+            hub.tell(Event::Reset {
+                stream: id,
+                code: RESET_PROTOCOL,
+                flags: 0,
+            });
+            false
         }
     }
 }
@@ -635,8 +657,8 @@ pub(crate) async fn pump(
                 }
                 Err(frame) => {
                     if let Ok(trailers) = frame.into_trailers() {
-                        if let Ok(pairs) = wire::pairs(&trailers) {
-                            hub.tell(Event::Trailers { stream: id, pairs });
+                        if !tell_trailers(hub, id, &trailers) {
+                            return None;
                         }
                     }
                 }
@@ -690,7 +712,10 @@ fn refusal_status(arg: u32) -> Result<StatusCode, Fail> {
 }
 
 fn bodiless(status: StatusCode) -> bool {
-    status == StatusCode::NO_CONTENT || status == StatusCode::NOT_MODIFIED
+    matches!(
+        status,
+        StatusCode::NO_CONTENT | StatusCode::RESET_CONTENT | StatusCode::NOT_MODIFIED
+    )
 }
 
 impl ServerSession {
@@ -1249,11 +1274,21 @@ impl ServerSession {
                     "an upgrade is taken only on a conn's first request",
                 ));
             }
-            return st
+            let offered = st
                 .served(stream)
-                .and_then(|s| s.as_ref()?.upgrade.clone())
-                .map(Some)
-                .ok_or_else(|| invalid("a 101 answers only a request that asked to upgrade"));
+                .and_then(|s| s.as_ref())
+                .filter(|s| !s.upgrade.is_empty())
+                .ok_or_else(|| invalid("a 101 answers only a request that asked to upgrade"))?;
+            let selected = upgrade_protocols(&head.headers);
+            let protocol = if selected.is_empty() {
+                offered.upgrade[0].clone()
+            } else {
+                selected
+                    .into_iter()
+                    .find(|p| offered.upgrade.contains(p))
+                    .ok_or_else(|| invalid("a 101 must select a protocol offered by the request"))?
+            };
+            return Ok(Some(protocol));
         }
         let status = StatusCode::from_u16(head.status)
             .ok()

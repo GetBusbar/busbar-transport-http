@@ -21,7 +21,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::fast::{grow_wiped, known, put, wipe_free, HOLD_MAX};
 use crate::h1::{at, span, NameGroups};
-use crate::hub::{Call, Event, Wire, HIGH_WATER, RESET_PROTOCOL, RESET_TIMEOUT};
+use crate::hub::{Call, Event, Wire, HIGH_WATER, JOIN_BELOW, RESET_PROTOCOL, RESET_TIMEOUT};
 use crate::settings::Settings;
 use crate::{h1, invalid, target, wire};
 use crate::{Put, WireOutput};
@@ -391,6 +391,7 @@ fn decode_chunked(
     acc: &mut Vec<u8>,
     eof: bool,
     late: Option<Late>,
+    mut on_chunk: impl FnMut(&[u8]),
 ) -> Result<bool, ()> {
     loop {
         match ck.st {
@@ -404,12 +405,27 @@ fn decode_chunked(
                 if let Some(late) = late {
                     n = n.min(late.buffered(*at, buf.len()) - *at);
                 }
-                grow_wiped(acc, n);
-                acc.extend_from_slice(&buf[*at..*at + n]);
+                let chunk = &buf[*at..*at + n];
                 *at += n;
                 ck.size -= n as u64;
                 if ck.size == 0 {
                     ck.st = Ck::BodyCr;
+                }
+                if chunk.len() >= JOIN_BELOW {
+                    if !acc.is_empty() {
+                        on_chunk(acc);
+                        acc.as_mut_slice().zeroize();
+                        acc.clear();
+                    }
+                    on_chunk(chunk);
+                } else {
+                    if !acc.is_empty() && acc.len() + chunk.len() > PIECE {
+                        on_chunk(acc);
+                        acc.as_mut_slice().zeroize();
+                        acc.clear();
+                    }
+                    grow_wiped(acc, chunk.len());
+                    acc.extend_from_slice(chunk);
                 }
                 if late.is_some() {
                     // hyper's exchange took this one frame before its sleep ended it.
@@ -721,6 +737,20 @@ impl Dial {
         wipe_free(&mut self.rbuf);
     }
 
+    fn expire_if_due(&mut self, now: u64) {
+        if self.over {
+            return;
+        }
+        if let Some(id) = self.ex.as_ref().filter(|e| now >= e.deadline).map(|e| e.id) {
+            self.events.owed.push_back(Event::Reset {
+                stream: id,
+                code: RESET_TIMEOUT,
+                flags: 0,
+            });
+            self.close_conn();
+        }
+    }
+
     // Returns `Ok(false)` to hand off an unsupported request untouched to hyper.
     pub(crate) fn emit(
         &mut self,
@@ -799,6 +829,7 @@ impl Dial {
             if pieces & piece::END != 0 {
                 known(self.highest, stream)?;
             }
+            self.expire_if_due(now);
             self.finish(mio, out, now, Call::Emit, false)?;
             return Ok(true);
         }
@@ -835,6 +866,7 @@ impl Dial {
             }
             _ => return Err(Fail::unsupported()),
         }
+        self.expire_if_due(now);
         self.finish(mio, out, now, Call::Emit, false)?;
         Ok(true)
     }
@@ -1303,7 +1335,23 @@ impl Dial {
             Some(late) => late.buffered(*at, total) - *at,
             None => total - *at,
         };
-        let mut direct: Option<(usize, usize)> = None;
+        let id = ex.id;
+        let events = &mut self.events;
+        let groups = &mut self.groups;
+        let acc = &mut self.acc;
+        let rbuf = &self.rbuf;
+        let mut emit_body = |bytes: &[u8]| {
+            for piece in bytes.chunks(PIECE) {
+                events.tell(
+                    out,
+                    &Told::Body {
+                        stream: id,
+                        bytes: piece,
+                    },
+                    groups,
+                );
+            }
+        };
         let r = match &mut ex.phase {
             Phase::Body(Dec::Length(rem)) => {
                 let n = usize::try_from(*rem).map_or(avail, |r| r.min(avail));
@@ -1311,7 +1359,7 @@ impl Dial {
                 *at += n;
                 *rem -= n as u64;
                 if n > 0 {
-                    direct = Some((start, start + n));
+                    emit_body(&rbuf[start..start + n]);
                 }
                 if *rem == 0 {
                     Ok(true)
@@ -1322,45 +1370,28 @@ impl Dial {
                 }
             }
             Phase::Body(Dec::Eof) => {
+                let n = if late.is_some() {
+                    avail.min(READ_FIRST)
+                } else {
+                    avail
+                };
                 let start = *at;
-                *at += avail;
-                if avail > 0 {
-                    direct = Some((start, start + avail));
+                *at += n;
+                if n > 0 {
+                    emit_body(&rbuf[start..start + n]);
                 }
-                Ok(eof)
+                Ok(eof && *at == total)
             }
             Phase::Body(Dec::Chunked(ck)) => {
-                decode_chunked(ck, &self.rbuf, at, &mut self.acc, eof, late)
+                decode_chunked(ck, rbuf, at, acc, eof, late, &mut emit_body)
             }
             Phase::Head { .. } => Ok(false),
         };
-        if let Some((start, end)) = direct {
-            debug_assert!(self.acc.is_empty());
-            for piece in self.rbuf[start..end].chunks(PIECE) {
-                self.events.tell(
-                    out,
-                    &Told::Body {
-                        stream: ex.id,
-                        bytes: piece,
-                    },
-                    &mut self.groups,
-                );
-            }
-        } else if !self.acc.is_empty() {
-            let mut acc = std::mem::take(&mut self.acc);
-            for piece in acc.chunks(PIECE) {
-                self.tell(
-                    out,
-                    &Told::Body {
-                        stream: ex.id,
-                        bytes: piece,
-                    },
-                );
-            }
+        if !acc.is_empty() {
+            emit_body(acc);
             // Zeroize only the populated slice; spare capacity is never written outside `grow_wiped`.
             acc.as_mut_slice().zeroize();
             acc.clear();
-            self.acc = acc;
         }
         match r {
             Err(()) => Outcome::Fail,
@@ -1430,7 +1461,7 @@ impl Dial {
         if deferred {
             // MemIo may own an unwritten WIRE_END even after Leaving retired its request.
             let control = self.over
-                || self.notice.pending()
+                || self.notice.needs(self.no_new && !self.over)
                 || self.ex.is_some()
                 || !self.reqs.is_empty()
                 || !self.ends.is_empty()

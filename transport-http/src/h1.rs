@@ -22,9 +22,11 @@ pub(crate) const FIRST_READ: usize = 8192;
 const MAX_LINES: usize = 64;
 const NAME_MAX: usize = 64;
 const DATE_LEN: usize = 29;
-// Matches `http::HeaderMap` MAX_SIZE.
-const MAP_MAX: usize = 1 << 15;
+// Matches `http::HeaderMap` `usable_capacity(MAX_SIZE)` (`32_768 - 32_768 / 4`).
+const MAP_USABLE_MAX: usize = (1 << 15) - ((1 << 15) / 4);
 const NAME_LEN_MAX: usize = (1 << 16) - 1;
+// Matches `http::uri::PathAndQuery` MAX_LEN (`u16::MAX - 1`).
+const TARGET_MAX: usize = (u16::MAX - 1) as usize;
 
 // Returns `(offset, len)` of `part` within `whole`, saturating to all-ones on overflow.
 pub(crate) fn span<T>(whole: &[u8], part: &[u8]) -> (T, T)
@@ -97,7 +99,8 @@ pub(crate) fn field_value(value: &[u8]) -> bool {
 
 // Origin-form targets that `http::uri::PathAndQuery` accepts verbatim without re-encoding.
 pub(crate) fn plain_target(path: &[u8]) -> bool {
-    path.first() == Some(&b'/')
+    path.len() <= TARGET_MAX
+        && path.first() == Some(&b'/')
         && path
             .iter()
             .all(|&b| b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@/%?".contains(&b))
@@ -271,6 +274,14 @@ impl NameGroups {
         self.heads.iter().map(|&(first, _)| first as usize)
     }
 
+    fn group_count(&self) -> usize {
+        self.heads.len()
+    }
+
+    fn last_first(&self) -> usize {
+        self.heads.last().map_or(0, |&(first, _)| first as usize)
+    }
+
     pub(crate) fn members(&self, first: usize) -> impl Iterator<Item = usize> + '_ {
         std::iter::successors(Some(first), move |&i| {
             let next = self.next[i];
@@ -421,9 +432,6 @@ impl Lines {
                             "a head line's value holds a byte an HTTP field cannot carry",
                         ));
                     }
-                    if self.spans.len() >= MAP_MAX {
-                        return Err(invalid("too many HTTP header fields"));
-                    }
                     let len = |b: &[u8]| u32::try_from(b.len()).unwrap_or(u32::MAX);
                     self.spans.push([
                         offset(name.as_bytes()),
@@ -433,6 +441,23 @@ impl Lines {
                     ]);
                 }
                 _ => {}
+            }
+        }
+        if self.spans.len() >= MAP_USABLE_MAX {
+            let spans = &self.spans;
+            self.groups.build(spans.len(), |i| {
+                let [at, len, ..] = spans[i];
+                head.get(at as usize..(at + len) as usize)
+                    .unwrap_or_default()
+            });
+            let distinct = self.groups.group_count();
+            if distinct > MAP_USABLE_MAX
+                || (distinct == MAP_USABLE_MAX
+                    && (self.groups.last_first() + 1 < spans.len()
+                        || (status.is_some_and(|s| (200..=599).contains(&s))
+                            && needs_chunked_append(head, spans))))
+            {
+                return Err(invalid("too many HTTP header fields"));
             }
         }
         status.ok_or_else(|| invalid("a response head states no H_STATUS"))
@@ -512,6 +537,12 @@ pub(crate) fn encode_head(
         dst.extend_from_slice(b"\r\n");
     }
     let bodiless = matches!(status.as_u16(), 204 | 304);
+    // RFC 9110 §15.3.6: 205 Reset Content carries no content while keeping zero-length framing.
+    let body = if status == StatusCode::RESET_CONTENT {
+        BodyLen::None
+    } else {
+        body
+    };
     let can_chunked = !head_method && !bodiless;
     let can_length = !bodiless;
     let implicit_zero = can_length && !head_method;
@@ -693,6 +724,22 @@ pub(crate) fn encode_head(
         *fields = Some(names);
     }
     Ok(Head { enc, last: is_last })
+}
+
+fn needs_chunked_append(head: &[u8], spans: &[[u32; 4]]) -> bool {
+    spans
+        .iter()
+        .rev()
+        .find(|[at, len, ..]| {
+            head.get(*at as usize..(*at + *len) as usize)
+                .is_some_and(|n| n.eq_ignore_ascii_case(b"transfer-encoding"))
+        })
+        .is_some_and(|[.., at, len]| {
+            let value = head
+                .get(*at as usize..(*at + *len) as usize)
+                .unwrap_or_default();
+            !is_chunked(value)
+        })
 }
 
 pub(crate) fn push_u64(dst: &mut Vec<u8>, mut n: u64) {

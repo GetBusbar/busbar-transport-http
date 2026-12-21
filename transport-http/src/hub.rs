@@ -55,7 +55,7 @@ pub(crate) const HIGH_WATER: usize = 256 * 1024;
 const LOW_WATER: usize = 64 * 1024;
 const PIECE: usize = 16 * 1024;
 // Coalesce consecutive short body chunks for the same stream up to `PIECE` to avoid per-frame overhead.
-const JOIN_BELOW: usize = 1024;
+pub(crate) const JOIN_BELOW: usize = 1024;
 pub(crate) const RUN_BUDGET: u32 = 256;
 
 pub(crate) const FIRST_STREAM: u64 = 1;
@@ -255,12 +255,12 @@ impl OutQueue {
     }
 
     fn drained(&self) -> bool {
-        self.ended && self.is_empty()
+        self.ended && self.is_empty() && self.trailers.is_none()
     }
 }
 
 pub(crate) struct Served {
-    pub(crate) upgrade: Option<String>,
+    pub(crate) upgrade: Vec<String>,
     pub(crate) head_method: bool,
 }
 
@@ -449,6 +449,10 @@ impl CloseNotice {
         self == Self::Pending
     }
 
+    pub(crate) fn needs(self, announce: bool) -> bool {
+        self.pending() || (self == Self::Unsent && announce)
+    }
+
     pub(crate) fn write(
         &mut self,
         wire: &mut WireOutput<'_, impl Put>,
@@ -457,7 +461,7 @@ impl CloseNotice {
         control: bool,
         fresh_room: bool,
     ) -> Result<bool, Fail> {
-        if call == Call::Ingest && (self.pending() || (*self == Self::Unsent && announce)) {
+        if call == Call::Ingest && self.needs(announce) {
             wire.reserve = control;
             if records::put_no_new_streams(wire).is_ok() {
                 *self = Self::Sent;
@@ -868,11 +872,13 @@ impl State {
                 .entry(wire)
                 .or_insert(u32::from(reason));
         }
-        if s.served.is_some() || s.held.is_some() {
+        let answered = s.answer.take();
+        let held = s.held.take();
+        let unconsumed = answered.is_some();
+        if s.served.is_some() || held.is_some() || unconsumed {
             s.abort_reason = Some(reason);
         }
         s.served = None;
-        let held = s.held.take();
         if let Some(asker) = s.asker.take() {
             asker.wake();
         }
@@ -881,7 +887,7 @@ impl State {
             q.sender.take().or_else(|| q.waker.take())
         });
         let reader = s.reader.take();
-        if s.wire.open() && (!s.wire.handed || s.wire.serializer.is_some()) {
+        if s.wire.open() && (!s.wire.handed || unconsumed || s.wire.serializer.is_some()) {
             s.wire.ended = true;
             s.wire.serializer = None;
             self.ends.push(WireEnd {
@@ -895,7 +901,8 @@ impl State {
         if let Some(r) = reader {
             r.wake();
         }
-        (waker, held)
+        debug_assert!(held.is_none() || answered.is_none());
+        (waker, held.or(answered))
     }
 
     pub(crate) fn exchanged(&mut self, stream: u64, reset: Option<(u32, u32)>) {
@@ -1667,7 +1674,7 @@ impl Body for OutBody {
         self.hub
             .lock()
             .out(self.id)
-            .is_none_or(|q| q.drained() && q.trailers.is_none() && q.reset.is_none())
+            .is_none_or(|q| q.drained() && q.reset.is_none())
     }
 
     fn size_hint(&self) -> SizeHint {
@@ -1743,11 +1750,12 @@ pub(crate) fn finish(
         // already closed both halves owes no local RST_STREAM.
         st.resets.requested.clear();
     }
+    let announce = !st.over && (st.no_new || st.sender.as_ref().is_some_and(Sender::is_closed));
     let mut progressed = false;
     if call == Call::Ingest {
         let control = st.over
-            || st.notice.pending()
-            || ran == Ran::Closed
+            || st.notice.needs(announce)
+            || ran != Ran::Idle
             || !st.ends.is_empty()
             || mio.next_wake().is_some()
             || !mio.is_settled();
@@ -1835,8 +1843,7 @@ pub(crate) fn finish(
         call == Call::Ingest && !progressed && !waiting,
     )?;
     let pending = waiting || left.full || ends_left;
-    let announce = !st.over && (st.no_new || st.sender.as_ref().is_some_and(Sender::is_closed));
-    let control = pending || st.over || ran == Ran::Closed || mio.next_wake().is_some();
+    let control = pending || st.over || ran != Ran::Idle || mio.next_wake().is_some();
     let notice = st
         .notice
         .write(&mut wire, call, announce, control, !progressed && !pending)?;
