@@ -4,6 +4,23 @@
 //! Zero-map HTTP/1.1 server-side fast-path request parser and response encoder matching hyper's wire output.
 //! Messages outside the single-buffer keep-alive subset return `None` to fall back to hyper.
 
+// busbar:request-path
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
+
 use std::cell::RefCell;
 use std::io::Write as _;
 use std::mem::MaybeUninit;
@@ -53,22 +70,115 @@ fn ascii(bytes: &[u8]) -> &str {
     std::str::from_utf8(bytes).unwrap_or_default()
 }
 
+const TCHAR_LUT: [bool; 256] = {
+    let mut lut = [false; 256];
+    let mut b = 0usize;
+    while b < 256 {
+        let c = b as u8;
+        lut[b] = c.is_ascii_alphanumeric()
+            || matches!(
+                c,
+                b'!' | b'#'
+                    | b'$'
+                    | b'%'
+                    | b'&'
+                    | b'\''
+                    | b'*'
+                    | b'+'
+                    | b'-'
+                    | b'.'
+                    | b'^'
+                    | b'_'
+                    | b'`'
+                    | b'|'
+                    | b'~'
+            );
+        b += 1;
+    }
+    lut
+};
+
+const FIELD_VALUE_LUT: [bool; 256] = {
+    let mut lut = [false; 256];
+    let mut b = 0usize;
+    while b < 256 {
+        let c = b as u8;
+        lut[b] = (c >= 32 && c != 127) || c == b'\t';
+        b += 1;
+    }
+    lut
+};
+
+const PLAIN_TARGET_LUT: [bool; 256] = {
+    let mut lut = [false; 256];
+    let mut b = 0usize;
+    while b < 256 {
+        let c = b as u8;
+        lut[b] = c.is_ascii_alphanumeric()
+            || matches!(
+                c,
+                b'-' | b'.'
+                    | b'_'
+                    | b'~'
+                    | b'!'
+                    | b'$'
+                    | b'&'
+                    | b'\''
+                    | b'('
+                    | b')'
+                    | b'*'
+                    | b'+'
+                    | b','
+                    | b';'
+                    | b'='
+                    | b':'
+                    | b'@'
+                    | b'/'
+                    | b'%'
+                    | b'?'
+            );
+        b += 1;
+    }
+    lut
+};
+
+const FAST_NAME_LUT: [bool; 256] = {
+    let mut lut = [false; 256];
+    let mut b = 0usize;
+    while b < 256 {
+        let c = b as u8;
+        lut[b] = c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.');
+        b += 1;
+    }
+    lut
+};
+
 pub(crate) fn visible(bytes: &[u8]) -> bool {
     bytes.iter().all(|&b| b == b'\t' || (32..127).contains(&b))
 }
 
-pub(crate) fn to_str(bytes: &[u8]) -> Option<&str> {
-    visible(bytes).then(|| ascii(bytes))
-}
-
 pub(crate) fn has_token(value: &[u8], needle: &str) -> bool {
-    to_str(value).is_some_and(|s| s.split(',').any(|t| t.trim().eq_ignore_ascii_case(needle)))
+    if !visible(value) {
+        return false;
+    }
+    let needle = needle.as_bytes();
+    if !value.contains(&b',') {
+        return value.trim_ascii().eq_ignore_ascii_case(needle);
+    }
+    value
+        .split(|&b| b == b',')
+        .any(|t| t.trim_ascii().eq_ignore_ascii_case(needle))
 }
 
 pub(crate) fn is_chunked(value: &[u8]) -> bool {
-    to_str(value)
-        .and_then(|s| s.rsplit(',').next())
-        .is_some_and(|e| e.trim().eq_ignore_ascii_case("chunked"))
+    if !visible(value) {
+        return false;
+    }
+    let tail = match value.iter().rposition(|&b| b == b',') {
+        Some(i) => &value[i + 1..],
+        None => value,
+    };
+    tail.trim_ascii().eq_ignore_ascii_case(b"chunked")
 }
 
 pub(crate) fn from_digits(bytes: &[u8]) -> Option<u64> {
@@ -85,25 +195,21 @@ pub(crate) fn from_digits(bytes: &[u8]) -> Option<u64> {
     Some(n)
 }
 
-fn tchar(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
-}
-
 pub(crate) fn field_name(name: &[u8]) -> bool {
-    !name.is_empty() && name.len() <= NAME_LEN_MAX && name.iter().all(|&b| tchar(b))
+    !name.is_empty()
+        && name.len() <= NAME_LEN_MAX
+        && name.iter().all(|&b| TCHAR_LUT[usize::from(b)])
 }
 
 pub(crate) fn field_value(value: &[u8]) -> bool {
-    value.iter().all(|&b| (b >= 32 && b != 127) || b == b'\t')
+    value.iter().all(|&b| FIELD_VALUE_LUT[usize::from(b)])
 }
 
 // Origin-form targets that `http::uri::PathAndQuery` accepts verbatim without re-encoding.
 pub(crate) fn plain_target(path: &[u8]) -> bool {
     path.len() <= TARGET_MAX
         && path.first() == Some(&b'/')
-        && path
-            .iter()
-            .all(|&b| b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@/%?".contains(&b))
+        && path.iter().all(|&b| PLAIN_TARGET_LUT[usize::from(b)])
 }
 
 pub(crate) struct Request {
@@ -208,11 +314,7 @@ pub(crate) fn parse_request(bytes: &[u8]) -> Option<Request> {
     let mut seen_host = false;
     for h in req.headers.iter() {
         let (name, value) = (h.name.as_bytes(), h.value);
-        if name.len() > NAME_MAX
-            || !name
-                .iter()
-                .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-        {
+        if name.len() > NAME_MAX || !name.iter().all(|&b| FAST_NAME_LUT[usize::from(b)]) {
             return None;
         }
         let is = |want: &str| name.eq_ignore_ascii_case(want.as_bytes());
@@ -661,10 +763,10 @@ pub(crate) fn encode_head(
                     dst.extend_from_slice(b", ");
                 }
                 dst.extend_from_slice(value);
-                if let Some(text) = to_str(value) {
-                    let names = text
-                        .split(',')
-                        .filter_map(|s| HeaderName::from_bytes(s.trim().as_bytes()).ok());
+                if visible(value) {
+                    let names = value
+                        .split(|&b| b == b',')
+                        .filter_map(|s| HeaderName::from_bytes(s.trim_ascii()).ok());
                     allowed.get_or_insert_with(Vec::new).extend(names);
                 }
                 continue;
@@ -756,8 +858,7 @@ pub(crate) fn push_u64(dst: &mut Vec<u8>, mut n: u64) {
     dst.extend_from_slice(&buf[i..]);
 }
 
-pub(crate) fn chunk_size(dst: &mut Vec<u8>, mut len: usize) {
-    let mut buf = [0u8; 18];
+pub(crate) fn format_chunk_size(mut len: usize, buf: &mut [u8; 18]) -> &[u8] {
     let mut i = 16;
     buf[16] = b'\r';
     buf[17] = b'\n';
@@ -769,7 +870,12 @@ pub(crate) fn chunk_size(dst: &mut Vec<u8>, mut len: usize) {
             break;
         }
     }
-    dst.extend_from_slice(&buf[i..]);
+    &buf[i..]
+}
+
+pub(crate) fn chunk_size(dst: &mut Vec<u8>, len: usize) {
+    let mut buf = [0u8; 18];
+    dst.extend_from_slice(format_chunk_size(len, &mut buf));
 }
 
 // RFC 9110 §6.5.1 / hyper disallowed trailer fields.
@@ -798,31 +904,24 @@ fn trailer_field(name: &HeaderName) -> bool {
 pub(crate) fn encode_trailers(
     dst: &mut Vec<u8>,
     allowed: &[HeaderName],
-    trailers: HeaderMap,
+    trailers: &HeaderMap,
 ) -> bool {
-    let mut kept = HeaderMap::new();
-    let mut current = None;
+    let mut wrote = false;
     for (name, value) in trailers {
-        if let Some(name) = name {
-            current = Some(name);
-        }
-        let Some(name) = current.as_ref() else {
-            continue;
-        };
         if allowed.contains(name) && trailer_field(name) {
-            kept.append(name.clone(), value);
+            if !wrote {
+                dst.clear();
+                dst.extend_from_slice(b"0\r\n");
+                wrote = true;
+            }
+            dst.extend_from_slice(name.as_str().as_bytes());
+            dst.extend_from_slice(b": ");
+            dst.extend_from_slice(value.as_bytes());
+            dst.extend_from_slice(b"\r\n");
         }
     }
-    if kept.is_empty() {
+    if !wrote {
         return false;
-    }
-    dst.clear();
-    dst.extend_from_slice(b"0\r\n");
-    for (name, value) in &kept {
-        dst.extend_from_slice(name.as_str().as_bytes());
-        dst.extend_from_slice(b": ");
-        dst.extend_from_slice(value.as_bytes());
-        dst.extend_from_slice(b"\r\n");
     }
     dst.extend_from_slice(b"\r\n");
     true

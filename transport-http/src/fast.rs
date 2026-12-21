@@ -12,7 +12,9 @@ use busbar_plugin_sdk::fail::{
     failed::{F_LIMIT, F_PROTOCOL},
     refused, Fail,
 };
-use busbar_plugin_sdk::memio::records::{WireEnd, END_FAILED, WIRE_CONTROL};
+use busbar_plugin_sdk::memio::records::{
+    WireEnd, END_FAILED, PART_MAX, WIRE_CONTROL, WIRE_PAYLOAD,
+};
 use busbar_plugin_sdk::memio::{Ended, MemIo, MemLabels, MemStream, Shape};
 use busbar_plugin_sdk::typed::transport::{close, piece, HeadBuf};
 use http::{HeaderMap, StatusCode};
@@ -21,7 +23,7 @@ use zeroize::Zeroize;
 
 use crate::h1::{self, BodyLen, Enc, HeadLines, LineSet, Lines, RefusalLines};
 use crate::hub::{Call, Event, Wire, FIRST_STREAM, HIGH_WATER, RESET_CANCEL};
-use crate::{invalid, Put, WireOutput};
+use crate::{invalid, wire_part_size, Put, WireOutput, WIRE_END_SIZE};
 
 const HEAD_TIMEOUT_NS: u64 = 30_000_000_000;
 
@@ -60,6 +62,7 @@ pub(crate) struct Fast {
     closing: bool,
     events: VecDeque<Event>,
     wire_pending: bool,
+    mio_dirty: bool,
     ends: Vec<WireEnd>,
     // Bytes arriving while a message is in flight; zeroized when drained.
     pending: Vec<u8>,
@@ -154,6 +157,39 @@ pub(crate) fn put(
     let _ = Pin::new(io).poll_write(&mut cx, bytes);
 }
 
+pub(crate) fn parts_wire_size(len: usize) -> Option<usize> {
+    if len == 0 {
+        return Some(0);
+    }
+    let full = len / PART_MAX;
+    let rem = len % PART_MAX;
+    let mut total = full.checked_mul(wire_part_size(PART_MAX)?)?;
+    if rem > 0 {
+        total = total.checked_add(wire_part_size(rem)?)?;
+    }
+    Some(total)
+}
+
+fn put_dirty(
+    io: &mut MemStream,
+    labels: &MemLabels,
+    dirty: &mut bool,
+    stream: u64,
+    payload: bool,
+    bytes: &[u8],
+) {
+    if bytes.is_empty() {
+        return;
+    }
+    *dirty = true;
+    put(io, labels, stream, payload, bytes);
+}
+
+fn end_dirty(labels: &MemLabels, dirty: &mut bool, stream: u64, how: Ended) {
+    *dirty = true;
+    labels.end(stream, how);
+}
+
 // Grow `v` by copying into a fresh buffer and zeroizing the old backing allocation before free.
 pub(crate) fn grow_wiped(v: &mut Vec<u8>, more: usize) {
     if v.capacity() - v.len() >= more {
@@ -183,6 +219,7 @@ impl Fast {
             closing: false,
             events: VecDeque::new(),
             wire_pending: false,
+            mio_dirty: false,
             ends: Vec::new(),
             pending: Vec::new(),
             piped: false,
@@ -225,6 +262,10 @@ impl Fast {
         !self.pending.is_empty() || self.piped
     }
 
+    pub(crate) fn has_mio_pending(&self) -> bool {
+        self.mio_dirty
+    }
+
     // Buffer pipelined bytes up to `HOLD_MAX`; overflow spills into `MemIo` for hyper handover.
     pub(crate) fn hold(&mut self, mio: &mut MemIo, bytes: &[u8]) {
         if !self.piped && self.pending.len().saturating_add(bytes.len()) <= HOLD_MAX {
@@ -235,18 +276,21 @@ impl Fast {
         if !self.piped {
             self.piped = true;
             if !self.pending.is_empty() {
+                self.mio_dirty = true;
                 mio.feed(&self.pending);
             }
             wipe_free(&mut self.pending);
         }
         // Empty `mio.feed` signals EOF; only feed non-empty slices here.
         if !bytes.is_empty() {
+            self.mio_dirty = true;
             mio.feed(bytes);
         }
     }
 
     pub(crate) fn hold_eof(&mut self, mio: &mut MemIo) {
         if self.piped && !self.eof {
+            self.mio_dirty = true;
             mio.feed(&[]);
         }
         self.eof = true;
@@ -323,6 +367,7 @@ impl Fast {
         self.highest = self.highest.max(highest);
         self.since = since;
         self.armed = false;
+        self.mio_dirty = false;
     }
 
     fn this(&mut self, stream: u64) -> Option<&mut Stream> {
@@ -362,6 +407,37 @@ impl Fast {
         let later = later || !self.events.is_empty();
         let (_, groups) = self.lines.split();
         let control = wire_pending || !self.ends.is_empty();
+        // When no control record is owed on a request with a body, check the full
+        // HEAD + BODY + END batch once so the hot path avoids separate per-record probes.
+        let batch_fits = !later
+            && !control
+            && !whole
+            && req
+                .head_record_size(bytes)
+                .and_then(|head_need| {
+                    let body_need = 16usize.checked_add(body.len()).and_then(HeadBuf::room)?;
+                    head_need.checked_add(body_need)?.checked_add(16)
+                })
+                .is_some_and(|total| out.has_room(total));
+        if batch_fits
+            && out
+                .head_with(id, false, |n| req.write(bytes, tls, groups, n))
+                .is_ok()
+        {
+            if let Some(s) = self.stream.as_mut() {
+                s.wire.told = true;
+            }
+            if out.body(id, 0, body).is_err() {
+                self.events.push_back(Event::Body {
+                    stream: id,
+                    bytes: bytes::Bytes::from_owner(zeroize::Zeroizing::new(body.to_vec())),
+                });
+                self.events.push_back(Event::End(id));
+            } else if out.stream_end(id).is_err() {
+                self.events.push_back(Event::End(id));
+            }
+            return Ok(());
+        }
         if !later
             && ((!control && whole)
                 || req
@@ -551,7 +627,7 @@ impl Fast {
                 self.over = true;
             }
             Phase::Writing(_) => {
-                self.labels.end(stream, Ended::Failed(0));
+                end_dirty(&self.labels, &mut self.mio_dirty, stream, Ended::Failed(0));
                 self.over = true;
             }
             Phase::Done => {
@@ -620,6 +696,7 @@ impl Fast {
         head: &'a [u8],
         body: Option<&'a [u8]>,
         text: &'a [u8],
+        out: &mut impl Put,
     ) {
         let Some(s) = self.stream.as_mut().filter(|s| s.id == stream) else {
             return;
@@ -681,8 +758,40 @@ impl Fast {
                 Ok(h) => {
                     s.last = h.last;
                     if h.enc == Enc::Length(0) {
-                        put(&mut self.io, &self.labels, id, false, &self.buf);
-                        self.labels.end(id, Ended::Flush);
+                        let direct = !self.mio_dirty
+                            && self.ends.is_empty()
+                            && self.events.is_empty()
+                            && s.wire.open()
+                            && parts_wire_size(self.buf.len())
+                                .and_then(|p| {
+                                    p.checked_add(if s.wire.engine_ended {
+                                        WIRE_END_SIZE
+                                    } else {
+                                        0
+                                    })
+                                })
+                                .is_some_and(|need| out.fits_before_control(need));
+                        if direct {
+                            let (as_stream, as_class) = s.wire.label(id, WIRE_CONTROL);
+                            for piece in self.buf.chunks(PART_MAX) {
+                                let _ = out.part(as_stream, as_class, piece);
+                                s.wire.wrote(WIRE_CONTROL, piece.len());
+                            }
+                            if let Some((how, arg)) = s.wire.end(Ended::Flush) {
+                                let _ = out.end(id, how, arg);
+                            }
+                            self.wire_pending = false;
+                        } else {
+                            put_dirty(
+                                &mut self.io,
+                                &self.labels,
+                                &mut self.mio_dirty,
+                                id,
+                                false,
+                                &self.buf,
+                            );
+                            end_dirty(&self.labels, &mut self.mio_dirty, id, Ended::Flush);
+                        }
                         self.message_done(now);
                         return;
                     }
@@ -690,7 +799,7 @@ impl Fast {
                     write_head = true;
                 }
                 Err(h1::Refused) => {
-                    self.labels.end(id, Ended::Failed(0));
+                    end_dirty(&self.labels, &mut self.mio_dirty, id, Ended::Failed(0));
                     if len != BodyLen::None {
                         self.events.push_back(Event::Reset {
                             stream: id,
@@ -719,15 +828,161 @@ impl Fast {
             {
                 // The final write fails before flushing this call's head or body. A span for
                 // either would wait forever for discarded bytes and block the failure mark.
-                self.labels.end(id, Ended::Failed(0));
+                end_dirty(&self.labels, &mut self.mio_dirty, id, Ended::Failed(0));
                 s.phase = Phase::Done;
                 s.queue = false;
                 self.over = true;
                 return;
             }
         }
+        let can_direct =
+            !self.mio_dirty && self.ends.is_empty() && self.events.is_empty() && s.wire.open();
+        // Direct H1 fast path: emit WIRE_PART + WIRE_END atomically into `out`, bypassing
+        // MemIo SecureVec copies and mutex locks, falling back to MemIo on Full.
+        if can_direct {
+            match enc {
+                Enc::Length(rest) => {
+                    if let Some(chunk) = body.filter(|b| !b.is_empty()) {
+                        let owed = *rest;
+                        let n = usize::try_from(owed).map_or(chunk.len(), |o| o.min(chunk.len()));
+                        let completes = (chunk.len() as u64) >= owed;
+                        let head_need = if write_head {
+                            parts_wire_size(self.buf.len())
+                        } else {
+                            Some(0)
+                        };
+                        let total = head_need
+                            .and_then(|h| h.checked_add(parts_wire_size(n)?))
+                            .and_then(|t| {
+                                t.checked_add(if completes && s.wire.engine_ended {
+                                    WIRE_END_SIZE
+                                } else {
+                                    0
+                                })
+                            });
+                        if total.is_some_and(|need| out.fits_before_control(need)) {
+                            if write_head {
+                                let (as_stream, as_class) = s.wire.label(id, WIRE_CONTROL);
+                                for piece in self.buf.chunks(PART_MAX) {
+                                    let _ = out.part(as_stream, as_class, piece);
+                                    s.wire.wrote(WIRE_CONTROL, piece.len());
+                                }
+                            }
+                            let (as_stream, as_class) = s.wire.label(id, WIRE_PAYLOAD);
+                            for piece in chunk[..n].chunks(PART_MAX) {
+                                let _ = out.part(as_stream, as_class, piece);
+                                s.wire.wrote(WIRE_PAYLOAD, piece.len());
+                            }
+                            *rest = owed.saturating_sub(n as u64);
+                            self.wire_pending = false;
+                            if completes {
+                                if let Some((how, arg)) = s.wire.end(Ended::Flush) {
+                                    let _ = out.end(id, how, arg);
+                                }
+                                self.message_done(now);
+                                return;
+                            }
+                            if !s.ended {
+                                return;
+                            }
+                            // Incomplete length with END already received falls through to failure.
+                            write_head = false;
+                            body = None;
+                        }
+                    } else if write_head
+                        && !s.ended
+                        && parts_wire_size(self.buf.len())
+                            .is_some_and(|need| out.fits_before_control(need))
+                    {
+                        let (as_stream, as_class) = s.wire.label(id, WIRE_CONTROL);
+                        for piece in self.buf.chunks(PART_MAX) {
+                            let _ = out.part(as_stream, as_class, piece);
+                            s.wire.wrote(WIRE_CONTROL, piece.len());
+                        }
+                        self.wire_pending = false;
+                        return;
+                    }
+                }
+                Enc::Chunked(_) => {
+                    if let Some(chunk) =
+                        body.filter(|b| !b.is_empty() && (!s.ended || s.trailers.is_none()))
+                    {
+                        let eos = s.ended;
+                        let mut sz_buf = [0u8; 18];
+                        let sz = h1::format_chunk_size(chunk.len(), &mut sz_buf);
+                        let tail: &[u8] = if eos { b"\r\n0\r\n\r\n" } else { b"\r\n" };
+                        let prefix_len = if write_head {
+                            self.buf.len().saturating_add(sz.len())
+                        } else {
+                            sz.len()
+                        };
+                        if prefix_len <= PART_MAX {
+                            let total = wire_part_size(prefix_len)
+                                .and_then(|p| p.checked_add(parts_wire_size(chunk.len())?))
+                                .and_then(|p| p.checked_add(wire_part_size(tail.len())?))
+                                .and_then(|p| {
+                                    p.checked_add(if eos && s.wire.engine_ended {
+                                        WIRE_END_SIZE
+                                    } else {
+                                        0
+                                    })
+                                });
+                            if total.is_some_and(|need| out.fits_before_control(need)) {
+                                let (ctrl_s, ctrl_c) = s.wire.label(id, WIRE_CONTROL);
+                                if write_head {
+                                    let _ = out.parts(ctrl_s, ctrl_c, &[&self.buf, sz]);
+                                    s.wire.wrote(WIRE_CONTROL, prefix_len);
+                                } else {
+                                    let _ = out.part(ctrl_s, ctrl_c, sz);
+                                    s.wire.wrote(WIRE_CONTROL, sz.len());
+                                }
+                                let (pay_s, pay_c) = s.wire.label(id, WIRE_PAYLOAD);
+                                for piece in chunk.chunks(PART_MAX) {
+                                    let _ = out.part(pay_s, pay_c, piece);
+                                    s.wire.wrote(WIRE_PAYLOAD, piece.len());
+                                }
+                                let _ = out.part(ctrl_s, ctrl_c, tail);
+                                s.wire.wrote(WIRE_CONTROL, tail.len());
+                                self.wire_pending = false;
+                                if eos {
+                                    if let Some((how, arg)) = s.wire.end(Ended::Flush) {
+                                        let _ = out.end(id, how, arg);
+                                    }
+                                    self.message_done(now);
+                                    return;
+                                }
+                                if !s.ended {
+                                    return;
+                                }
+                                write_head = false;
+                                body = None;
+                            }
+                        }
+                    } else if write_head
+                        && !s.ended
+                        && parts_wire_size(self.buf.len())
+                            .is_some_and(|need| out.fits_before_control(need))
+                    {
+                        let (as_stream, as_class) = s.wire.label(id, WIRE_CONTROL);
+                        for piece in self.buf.chunks(PART_MAX) {
+                            let _ = out.part(as_stream, as_class, piece);
+                            s.wire.wrote(WIRE_CONTROL, piece.len());
+                        }
+                        self.wire_pending = false;
+                        return;
+                    }
+                }
+            }
+        }
         if write_head {
-            put(&mut self.io, &self.labels, id, false, &self.buf);
+            put_dirty(
+                &mut self.io,
+                &self.labels,
+                &mut self.mio_dirty,
+                id,
+                false,
+                &self.buf,
+            );
         }
         if let Some(chunk) = body.filter(|b| !b.is_empty()) {
             let eos = s.ended && s.trailers.is_none();
@@ -735,10 +990,17 @@ impl Fast {
                 Enc::Length(rest) => {
                     let owed = *rest;
                     let n = usize::try_from(owed).map_or(chunk.len(), |o| o.min(chunk.len()));
-                    put(&mut self.io, &self.labels, id, true, &chunk[..n]);
+                    put_dirty(
+                        &mut self.io,
+                        &self.labels,
+                        &mut self.mio_dirty,
+                        id,
+                        true,
+                        &chunk[..n],
+                    );
                     *rest = owed.saturating_sub(n as u64);
                     if (chunk.len() as u64) >= owed {
-                        self.labels.end(id, Ended::Flush);
+                        end_dirty(&self.labels, &mut self.mio_dirty, id, Ended::Flush);
                         self.message_done(now);
                         return;
                     }
@@ -747,15 +1009,43 @@ impl Fast {
                     self.buf.clear();
                     grow_wiped(&mut self.buf, 24);
                     h1::chunk_size(&mut self.buf, chunk.len());
-                    put(&mut self.io, &self.labels, id, false, &self.buf);
-                    put(&mut self.io, &self.labels, id, true, chunk);
+                    put_dirty(
+                        &mut self.io,
+                        &self.labels,
+                        &mut self.mio_dirty,
+                        id,
+                        false,
+                        &self.buf,
+                    );
+                    put_dirty(
+                        &mut self.io,
+                        &self.labels,
+                        &mut self.mio_dirty,
+                        id,
+                        true,
+                        chunk,
+                    );
                     if eos {
-                        put(&mut self.io, &self.labels, id, false, b"\r\n0\r\n\r\n");
-                        self.labels.end(id, Ended::Flush);
+                        put_dirty(
+                            &mut self.io,
+                            &self.labels,
+                            &mut self.mio_dirty,
+                            id,
+                            false,
+                            b"\r\n0\r\n\r\n",
+                        );
+                        end_dirty(&self.labels, &mut self.mio_dirty, id, Ended::Flush);
                         self.message_done(now);
                         return;
                     }
-                    put(&mut self.io, &self.labels, id, false, b"\r\n");
+                    put_dirty(
+                        &mut self.io,
+                        &self.labels,
+                        &mut self.mio_dirty,
+                        id,
+                        false,
+                        b"\r\n",
+                    );
                 }
             }
         }
@@ -771,9 +1061,16 @@ impl Fast {
                     + 8;
                 self.buf.clear();
                 grow_wiped(&mut self.buf, need);
-                if h1::encode_trailers(&mut self.buf, allowed, trailers) {
-                    put(&mut self.io, &self.labels, id, false, &self.buf);
-                    self.labels.end(id, Ended::Flush);
+                if h1::encode_trailers(&mut self.buf, allowed, &trailers) {
+                    put_dirty(
+                        &mut self.io,
+                        &self.labels,
+                        &mut self.mio_dirty,
+                        id,
+                        false,
+                        &self.buf,
+                    );
+                    end_dirty(&self.labels, &mut self.mio_dirty, id, Ended::Flush);
                     self.message_done(now);
                     return;
                 }
@@ -781,12 +1078,19 @@ impl Fast {
         }
         match enc {
             Enc::Chunked(_) => {
-                put(&mut self.io, &self.labels, id, false, b"0\r\n\r\n");
-                self.labels.end(id, Ended::Flush);
+                put_dirty(
+                    &mut self.io,
+                    &self.labels,
+                    &mut self.mio_dirty,
+                    id,
+                    false,
+                    b"0\r\n\r\n",
+                );
+                end_dirty(&self.labels, &mut self.mio_dirty, id, Ended::Flush);
                 self.message_done(now);
             }
             Enc::Length(_) => {
-                self.labels.end(id, Ended::Failed(0));
+                end_dirty(&self.labels, &mut self.mio_dirty, id, Ended::Failed(0));
                 s.phase = Phase::Done;
                 s.queue = false;
                 self.over = true;
@@ -844,15 +1148,21 @@ impl Fast {
             return Ok(false);
         }
         let mut wire = WireOutput::new(out);
-        let left = {
+        let (left_full, left_held, left_fault) = if self.mio_dirty {
             let mut leaving = Leaving {
                 stream: &mut self.stream,
                 finishing: &mut self.finishing,
             };
-            mio.flush(&mut wire, &mut leaving)
+            let left = mio.flush(&mut wire, &mut leaving);
+            if !left.full && left.held == 0 && !left.fault {
+                self.mio_dirty = false;
+            }
+            (left.full, left.held, left.fault)
+        } else {
+            (false, 0, false)
         };
         self.settle();
-        if left.fault {
+        if left_fault {
             return Err(Fail::failed_because(
                 F_PROTOCOL,
                 "the serializer wrote a byte it stated no label for",
@@ -868,7 +1178,7 @@ impl Fast {
         if wire.wrote {
             self.wire_pending = false;
         }
-        Ok(self.ends.is_empty() && !left.full && left.held == 0 && self.stream.is_none())
+        Ok(self.ends.is_empty() && !left_full && left_held == 0 && self.stream.is_none())
     }
 
     pub(crate) fn owed(&mut self) -> (VecDeque<Event>, Vec<(u64, Wire)>) {
@@ -926,7 +1236,7 @@ impl Fast {
                 || self.has_pending()
                 || self.next_wake().is_some()
                 || !self.ends.is_empty()
-                || !mio.is_settled();
+                || self.mio_dirty;
             self.drain_events(out, control)?;
             self.wire_pending = false;
         }
@@ -952,22 +1262,28 @@ impl Fast {
         revoked: bool,
     ) -> Result<(), Fail> {
         let mut wire = WireOutput::new(out);
-        let left = {
+        let (left_full, left_held, left_fault) = if self.mio_dirty {
             let mut leaving = Leaving {
                 stream: &mut self.stream,
                 finishing: &mut self.finishing,
             };
-            mio.flush(&mut wire, &mut leaving)
+            let left = mio.flush(&mut wire, &mut leaving);
+            if !left.full && left.held == 0 && !left.fault {
+                self.mio_dirty = false;
+            }
+            (left.full, left.held, left.fault)
+        } else {
+            (false, 0, false)
         };
         self.settle();
-        if left.fault {
+        if left_fault {
             return Err(Fail::failed_because(
                 F_PROTOCOL,
                 "the serializer wrote a byte it stated no label for",
             ));
         }
         if call == Call::Goodbye {
-            if left.full {
+            if left_full {
                 return Err(Fail::failed_because(
                     F_LIMIT,
                     "the goodbye answer cannot fit all pending output",
@@ -988,11 +1304,11 @@ impl Fast {
             !self.events.is_empty() || (self.stream.is_none() && self.has_pending() && !self.over);
         wire.check_retry(
             &mut self.wire_pending,
-            left.full || ends_left,
+            left_full || ends_left,
             call == Call::Ingest,
         )?;
-        let unfinished = waiting || left.full || ends_left;
-        let closed = self.over && !unfinished && left.held == 0;
+        let unfinished = waiting || left_full || ends_left;
+        let closed = self.over && !unfinished && left_held == 0;
         match call {
             Call::Goodbye => {
                 if ends_left {

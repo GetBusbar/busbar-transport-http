@@ -11,7 +11,9 @@ use busbar_plugin_sdk::fail::{
     failed::{F_LIMIT, F_PROTOCOL},
     Fail,
 };
-use busbar_plugin_sdk::memio::records::{self, piece, WireEnd, END_FAILED, WIRE_CONTROL};
+use busbar_plugin_sdk::memio::records::{
+    self, piece, WireEnd, END_FAILED, END_FLUSH, PART_MAX, WIRE_CONTROL, WIRE_PAYLOAD,
+};
 use busbar_plugin_sdk::memio::{Ended, MemIo, MemLabels, MemStream, Shape};
 use busbar_plugin_sdk::typed::transport::{
     close, piece as pc, Backlog, Head, HeadBuf, HeadWrite, Name,
@@ -19,12 +21,12 @@ use busbar_plugin_sdk::typed::transport::{
 use busbar_plugin_sdk::typed::Full;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::fast::{grow_wiped, known, put, wipe_free, HOLD_MAX};
+use crate::fast::{grow_wiped, known, parts_wire_size, put, wipe_free, HOLD_MAX};
 use crate::h1::{at, span, NameGroups};
 use crate::hub::{Call, Event, Wire, HIGH_WATER, JOIN_BELOW, RESET_PROTOCOL, RESET_TIMEOUT};
 use crate::settings::Settings;
 use crate::{h1, invalid, target, wire};
-use crate::{Put, WireOutput};
+use crate::{Put, WireOutput, WIRE_END_SIZE, WIRE_SEALED_SIZE};
 
 const READ_FIRST: usize = h1::FIRST_READ;
 const READ_MAX: usize = HOLD_MAX;
@@ -680,6 +682,7 @@ pub(crate) struct Dial {
     pub(crate) v10: bool,
     events: Events,
     wire_pending: bool,
+    mio_dirty: bool,
     ends: Vec<WireEnd>,
     buf: Vec<u8>,
     acc: Vec<u8>,
@@ -707,6 +710,7 @@ impl Dial {
             v10: false,
             events: Events::default(),
             wire_pending: false,
+            mio_dirty: false,
             ends: Vec::new(),
             buf: Vec::new(),
             acc: Vec::new(),
@@ -813,6 +817,14 @@ impl Dial {
                     return Ok(false);
                 };
                 out.opened(id)?;
+                let sent = if whole {
+                    &[][..]
+                } else {
+                    body.unwrap_or_default()
+                };
+                if !self.emit_direct(id, sent, out) {
+                    self.enqueue_memio(id, sent);
+                }
                 self.finish(mio, out, now, Call::Emit, false)?;
                 return Ok(true);
             }
@@ -1016,27 +1028,6 @@ impl Dial {
 
         let id = self.highest + 1;
         self.highest = id;
-        let mut was = 0usize;
-        for (slot, (mark, len)) in self.marks.iter().enumerate() {
-            put(&mut self.io, &self.labels, id, false, &self.buf[was..*mark]);
-            self.labels
-                .sealed(id, u32::try_from(slot).unwrap_or(u32::MAX), 0, *len);
-            was = *mark;
-        }
-        put(&mut self.io, &self.labels, id, false, &self.buf[was..]);
-        let sent = if whole { &[][..] } else { body };
-        put(&mut self.io, &self.labels, id, true, sent);
-        self.labels.end(id, Ended::Flush);
-        self.reqs.push((
-            id,
-            Wire {
-                told: true,
-                handed: true,
-                engine_ended: true,
-                body_given: if whole { 0 } else { m },
-                ..Wire::default()
-            },
-        ));
         let limit = u64::try_from(settings.request_timeout.as_nanos()).unwrap_or(u64::MAX);
         self.ex = Some(Exchange {
             id,
@@ -1046,6 +1037,79 @@ impl Dial {
             keep_alive: true,
         });
         Some(id)
+    }
+
+    fn direct_wire_size(&self, sent: &[u8]) -> Option<usize> {
+        let mut total = 0usize;
+        let mut was = 0usize;
+        for &(mark, _) in &self.marks {
+            total = total.checked_add(parts_wire_size(mark - was)?)?;
+            total = total.checked_add(WIRE_SEALED_SIZE)?;
+            was = mark;
+        }
+        total = total.checked_add(parts_wire_size(self.buf.len() - was)?)?;
+        total = total.checked_add(parts_wire_size(sent.len())?)?;
+        total.checked_add(WIRE_END_SIZE)
+    }
+
+    // Emit direct WIRE_PART + WIRE_SEALED + WIRE_END records atomically into `out` when the whole
+    // request fits with the 16-byte trailing control reserve; otherwise fall back to MemIo.
+    fn emit_direct(&mut self, id: u64, sent: &[u8], out: &mut impl Put) -> bool {
+        if self.mio_dirty
+            || !self.ends.is_empty()
+            || !self.reqs.is_empty()
+            || !self.events.owed.is_empty()
+            || self.marks.iter().any(|(_, len)| *len == 0)
+        {
+            return false;
+        }
+        let Some(need) = self.direct_wire_size(sent) else {
+            return false;
+        };
+        if !out.fits_before_control(need) {
+            return false;
+        }
+        let mut was = 0usize;
+        for (slot, &(mark, len)) in self.marks.iter().enumerate() {
+            for piece in self.buf[was..mark].chunks(PART_MAX) {
+                let _ = out.part(id, WIRE_CONTROL, piece);
+            }
+            let _ = out.sealed(id, u32::try_from(slot).unwrap_or(u32::MAX), 0, len);
+            was = mark;
+        }
+        for piece in self.buf[was..].chunks(PART_MAX) {
+            let _ = out.part(id, WIRE_CONTROL, piece);
+        }
+        for piece in sent.chunks(PART_MAX) {
+            let _ = out.part(id, WIRE_PAYLOAD, piece);
+        }
+        let _ = out.end(id, END_FLUSH, 0);
+        self.wire_pending = false;
+        true
+    }
+
+    fn enqueue_memio(&mut self, id: u64, sent: &[u8]) {
+        self.mio_dirty = true;
+        let mut was = 0usize;
+        for (slot, &(mark, len)) in self.marks.iter().enumerate() {
+            put(&mut self.io, &self.labels, id, false, &self.buf[was..mark]);
+            self.labels
+                .sealed(id, u32::try_from(slot).unwrap_or(u32::MAX), 0, len);
+            was = mark;
+        }
+        put(&mut self.io, &self.labels, id, false, &self.buf[was..]);
+        put(&mut self.io, &self.labels, id, true, sent);
+        self.labels.end(id, Ended::Flush);
+        self.reqs.push((
+            id,
+            Wire {
+                told: true,
+                handed: true,
+                engine_ended: true,
+                body_given: sent.len() as u64,
+                ..Wire::default()
+            },
+        ));
     }
 
     pub(crate) fn ingest(
@@ -1231,14 +1295,21 @@ impl Dial {
                 let mut bad = false;
                 for value in named("content-length") {
                     any = true;
-                    let Some(text) = h1::to_str(value) else {
+                    if !h1::visible(value) {
                         bad = true;
                         break;
-                    };
-                    for v in text.split(',') {
-                        match h1::from_digits(v.trim().as_bytes()) {
+                    }
+                    if !value.contains(&b',') {
+                        match h1::from_digits(value.trim_ascii()) {
                             Some(n) if length.is_none_or(|l| l == n) => length = Some(n),
                             _ => bad = true,
+                        }
+                    } else {
+                        for v in value.split(|&b| b == b',') {
+                            match h1::from_digits(v.trim_ascii()) {
+                                Some(n) if length.is_none_or(|l| l == n) => length = Some(n),
+                                _ => bad = true,
+                            }
                         }
                     }
                 }
@@ -1465,26 +1536,32 @@ impl Dial {
                 || self.ex.is_some()
                 || !self.reqs.is_empty()
                 || !self.ends.is_empty()
-                || !mio.is_settled();
+                || self.mio_dirty;
             self.events.drain(out, control)?;
         }
         let progressed = std::mem::take(&mut self.events.wrote) || deferred;
         let waiting = !self.events.owed.is_empty();
         let mut wire = WireOutput::new(out);
-        let left = {
+        let (left_full, left_held, left_fault) = if self.mio_dirty {
             let mut leaving = Leaving {
                 reqs: &mut self.reqs,
             };
-            mio.flush(&mut wire, &mut leaving)
+            let left = mio.flush(&mut wire, &mut leaving);
+            if !left.full && left.held == 0 && !left.fault {
+                self.mio_dirty = false;
+            }
+            (left.full, left.held, left.fault)
+        } else {
+            (false, 0, false)
         };
-        if left.fault {
+        if left_fault {
             return Err(Fail::failed_because(
                 F_PROTOCOL,
                 "the serializer wrote a byte it stated no label for",
             ));
         }
         if call == Call::Goodbye {
-            if left.full {
+            if left_full {
                 return Err(Fail::failed_because(
                     F_LIMIT,
                     "the goodbye answer cannot fit all pending output",
@@ -1512,10 +1589,10 @@ impl Dial {
         }
         wire.check_retry(
             &mut self.wire_pending,
-            left.full || ends_left,
+            left_full || ends_left,
             call == Call::Ingest && !progressed && !waiting,
         )?;
-        let pending = waiting || left.full || ends_left;
+        let pending = waiting || left_full || ends_left;
         let notice = self.notice.write(
             &mut wire,
             call,
@@ -1524,7 +1601,7 @@ impl Dial {
             !progressed && !pending,
         )?;
         let unfinished = pending || notice;
-        let closed = self.over && !unfinished && left.held == 0;
+        let closed = self.over && !unfinished && left_held == 0;
         match call {
             Call::Goodbye => {
                 if ends_left {
