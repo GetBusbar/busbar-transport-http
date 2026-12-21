@@ -151,3 +151,15 @@ fn name_groups_swar_hash_preserves_order_and_bit_collisions() {
         .collect();
     assert_eq!(actual, vec![vec![0, 2], vec![1], vec![3, 4], vec![5, 6]]);
 }
+
+#[test]
+fn fits_before_control_does_not_write_probe_pad_into_fixed_sink() {
+    let mut room = vec![0xAAu8; 256];
+    let mut out = Fixed::new(&mut room);
+    assert!(out.fits_before_control(64));
+    assert_eq!(out.len(), 0);
+    assert!(
+        room.iter().all(|&b| b == 0xAA),
+        "fits_before_control must not copy PROBE_PAD and wipe untouched sink bytes"
+    );
+}

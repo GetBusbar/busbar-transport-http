@@ -157,7 +157,7 @@ fn call_into(
     s: &mut ClientSession,
     now: u64,
     c: &Call,
-    out: &mut impl Writer,
+    out: &mut impl crate::Put,
 ) -> Result<(), busbar_plugin_sdk::fail::Fail> {
     match c {
         Call::Ingest(bytes) => s.ingest(now, bytes, out),
