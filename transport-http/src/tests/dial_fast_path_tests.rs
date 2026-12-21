@@ -1732,3 +1732,121 @@ fn completed_requests_must_match_their_declared_body_length_before_opening() {
             .any(|(tag, _)| *tag == tag::STREAM_OPENED));
     }
 }
+
+#[test]
+fn oversized_request_target_matches_hyper_rejection() {
+    let ok_path = format!("/{}", "a".repeat(65_533));
+    let too_long_path = format!("/{}", "a".repeat(65_534));
+    let ok_head = req("GET", &ok_path);
+    let bad_head = req("GET", &too_long_path);
+    golden("oversized target", &[(2, whole(&bad_head))]);
+    for hyper in [false, true] {
+        let mut out = Reply::new();
+        let mut s = if hyper {
+            ClientSession::begin_hyper_only("", false, Settings::default(), 1, &mut out)
+        } else {
+            ClientSession::begin("", false, Settings::default(), 1, &mut out)
+        }
+        .unwrap();
+        let err = call_into(&mut s, 2, &whole(&bad_head), &mut Reply::new()).unwrap_err();
+        assert_eq!(
+            err.code(),
+            busbar_plugin_sdk::fail::refused::R_INVALID,
+            "hyper={hyper}"
+        );
+        call_into(&mut s, 3, &whole(&ok_head), &mut Reply::new()).expect("65534-byte target fits");
+    }
+}
+
+#[test]
+fn two_1024_byte_chunks_deliver_across_tight_answers_without_f_limit() {
+    let mut response = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n".to_vec();
+    response.extend_from_slice(b"400\r\n");
+    response.extend(std::iter::repeat_n(b'a', 1024));
+    response.extend_from_slice(b"\r\n400\r\n");
+    response.extend(std::iter::repeat_n(b'b', 1024));
+    response.extend_from_slice(b"\r\n0\r\n\r\n");
+
+    fn collect(bytes: &[u8], got: &mut Vec<u8>, saw_end: &mut bool) {
+        for (t, body) in records(bytes) {
+            if t == tag::STREAM_BODY {
+                got.extend_from_slice(&body[16..]);
+            } else if t == tag::STREAM_END {
+                *saw_end = true;
+            }
+        }
+    }
+
+    for hyper in [false, true] {
+        let mut s = open_get(hyper);
+        let mut room = vec![0u8; 1200];
+        let mut out = Fixed::new(&mut room);
+        s.ingest(3, &response, &mut out).expect("tight ingest");
+        let mut got = Vec::new();
+        let mut saw_end = false;
+        collect(out.as_bytes(), &mut got, &mut saw_end);
+        for tick in 4..10 {
+            if saw_end {
+                break;
+            }
+            let mut out = Fixed::new(&mut room);
+            s.timer(tick, &mut out)
+                .unwrap_or_else(|e| panic!("hyper={hyper} tick={tick} failed: {e:?}"));
+            collect(out.as_bytes(), &mut got, &mut saw_end);
+        }
+        assert!(saw_end, "hyper={hyper}: stream did not end");
+        assert_eq!(got.len(), 2048, "hyper={hyper}");
+        assert!(got[..1024].iter().all(|&b| b == b'a'));
+        assert!(got[1024..].iter().all(|&b| b == b'b'));
+    }
+}
+
+#[test]
+fn late_close_delimited_response_limits_frame_to_8192_bytes() {
+    let settings = Settings {
+        request_timeout: std::time::Duration::from_secs(10),
+        ..Settings::default()
+    };
+    let mut head_and_first = b"HTTP/1.1 200 OK\r\n\r\n".to_vec();
+    head_and_first.extend(std::iter::repeat_n(b'a', 8192));
+    let second = vec![b'b'; 16_384];
+    let late = vec![b'c'; 16_384];
+    let get = req("GET", "/eof");
+    golden_with(
+        "late close-delimited response",
+        "",
+        false,
+        settings,
+        &[
+            (2, whole(&get)),
+            (3, ingest(&head_and_first)),
+            (4, ingest(&second)),
+            (2 + 10 * SECOND, ingest(&late)),
+        ],
+    );
+}
+
+#[test]
+fn non_head_emit_after_deadline_expires_exchange_before_late_response() {
+    let settings = Settings {
+        request_timeout: std::time::Duration::from_secs(10),
+        ..Settings::default()
+    };
+    let get = req("GET", "/late");
+    for (name, late_emit) in [
+        ("late END", emit(1, END, 0, &[])),
+        ("late BODY", emit(1, BODY, 0, &[b"x"])),
+    ] {
+        golden_with(
+            name,
+            "",
+            false,
+            settings,
+            &[
+                (2, whole(&get)),
+                (2 + 10 * SECOND + 1, late_emit),
+                (2 + 10 * SECOND + 2, ingest(OK)),
+            ],
+        );
+    }
+}
