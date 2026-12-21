@@ -192,8 +192,8 @@ impl Request {
 
 /// Reads `bytes` as ONE whole request the fast path takes, in one walk. `None`: hyper's (a head not whole,
 /// a body not all here, bytes after the message, HTTP/1.0, CONNECT, an upgrade, an expectation, a
-/// `connection: close`, a transfer coding, more than one length, a target or a line name off the plain
-/// set, anything hyper would refuse).
+/// `connection: close`, a transfer coding, more than one length, missing or repeated `host`, a target or a
+/// line name off the plain set, anything hyper would refuse).
 pub(crate) fn parse_request(bytes: &[u8]) -> Option<Request> {
     if bytes.is_empty() || bytes.len() >= FIRST_READ || matches!(bytes[0], b'\r' | b'\n') {
         return None;
@@ -245,7 +245,10 @@ pub(crate) fn parse_request(bytes: &[u8]) -> Option<Request> {
         if is("te") && has_token(value, "trailers") {
             taken.te_trailers = true;
         }
-        if is("host") && !seen_host {
+        if is("host") {
+            if seen_host {
+                return None;
+            }
             seen_host = true;
             if visible(value) {
                 taken.host = Some(span(bytes, value));
@@ -253,6 +256,9 @@ pub(crate) fn parse_request(bytes: &[u8]) -> Option<Request> {
         }
         taken.lines[taken.n] = (span(bytes, name), span(bytes, value));
         taken.n += 1;
+    }
+    if !seen_host {
+        return None;
     }
     let whole = u64::try_from(head_len)
         .ok()?

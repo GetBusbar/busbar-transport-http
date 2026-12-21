@@ -563,28 +563,47 @@ struct Accept {
 /// and an answer given later is dropped, which tells the engine.
 ///
 /// [`State::take_answer`]: crate::hub::State::take_answer
-struct Answered {
-    hub: Arc<Hub>,
-    stream: u64,
-    /// The answer was taken, or the stream ended without one: nothing is left to give up.
-    over: bool,
+enum Answered {
+    /// The request was announced to the engine and waits for its answer.
+    Pending {
+        hub: Arc<Hub>,
+        stream: u64,
+        /// The answer was taken, or the stream ended without one: nothing is left to give up.
+        over: bool,
+    },
+    /// A framer-generated `400 Bad Request` (`Connection: close`), answered directly without
+    /// opening an engine stream (RFC 9112 §3.2 `Host` cardinality violations).
+    BadRequest(Arc<Hub>),
 }
 
 impl Future for Answered {
     type Output = Result<Response<OutBody>, Aborted>;
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let polled = self.hub.lock().take_answer(self.stream, cx.waker());
-        if polled.is_ready() {
-            self.over = true;
+        match &mut *self {
+            Answered::Pending { hub, stream, over } => {
+                let polled = hub.lock().take_answer(*stream, cx.waker());
+                if polled.is_ready() {
+                    *over = true;
+                }
+                polled
+            }
+            Answered::BadRequest(hub) => {
+                let mut resp = Response::new(OutBody::empty(hub.clone()));
+                *resp.status_mut() = StatusCode::BAD_REQUEST;
+                resp.headers_mut()
+                    .insert(http::header::CONNECTION, HeaderValue::from_static("close"));
+                Poll::Ready(Ok(resp))
+            }
         }
-        polled
     }
 }
 
 impl Drop for Answered {
     fn drop(&mut self) {
-        if !self.over {
-            self.hub.abandon(self.stream);
+        if let Answered::Pending { hub, stream, over } = self {
+            if !*over {
+                hub.abandon(*stream);
+            }
         }
     }
 }
@@ -596,6 +615,10 @@ impl hyper::service::Service<Request<Incoming>> for Accept {
 
     fn call(&self, req: Request<Incoming>) -> Answered {
         let (parts, body) = req.into_parts();
+        if !wire::valid_request_host(&parts) {
+            self.hub.lock().recording = false;
+            return Answered::BadRequest(self.hub.clone());
+        }
         let end = body.is_end_stream();
         // A request with a body asks no upgrade: the bytes kept after its head start with that body, which
         // hyper decodes for the engine, so a 101 would hand the same bytes on again as LEFTOVER.
@@ -653,7 +676,7 @@ impl hyper::service::Service<Request<Incoming>> for Accept {
                 }
             });
         }
-        Answered {
+        Answered::Pending {
             hub: self.hub.clone(),
             stream: id,
             over: false,

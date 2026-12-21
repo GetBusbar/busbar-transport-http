@@ -1784,6 +1784,16 @@ impl OutBody {
             reports_cancel,
         }
     }
+
+    /// An immediately empty body not bound to any engine stream (used for framer-generated 400s).
+    pub(crate) fn empty(hub: Arc<Hub>) -> Self {
+        OutBody {
+            hub,
+            id: 0,
+            done: true,
+            reports_cancel: false,
+        }
+    }
 }
 
 impl Body for OutBody {
@@ -1796,6 +1806,9 @@ impl Body for OutBody {
     ) -> Poll<Option<Result<Frame<OutData>, Self::Error>>> {
         let this = &mut *self;
         let id = this.id;
+        if id == 0 {
+            return Poll::Ready(None);
+        }
         let mut guard = this.hub.lock();
         // Another body poll means the previous DATA was accepted by h2.
         guard.sending = None;
@@ -1872,6 +1885,9 @@ impl Body for OutBody {
     }
 
     fn is_end_stream(&self) -> bool {
+        if self.id == 0 {
+            return true;
+        }
         self.hub
             .lock()
             .out(self.id)
@@ -1879,6 +1895,9 @@ impl Body for OutBody {
     }
 
     fn size_hint(&self) -> SizeHint {
+        if self.id == 0 {
+            return SizeHint::with_exact(0);
+        }
         match self.hub.lock().out(self.id) {
             Some(OutQueue {
                 exact: Some(n),
@@ -1892,6 +1911,9 @@ impl Body for OutBody {
 
 impl Drop for OutBody {
     fn drop(&mut self) {
+        if self.id == 0 {
+            return;
+        }
         let mut st = self.hub.lock();
         if st.sending == Some(self.id) {
             st.sending = None;

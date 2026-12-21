@@ -25,6 +25,13 @@ fn lines_room(lines: &HeaderMap) -> usize {
         .sum()
 }
 
+/// RFC 9112 §3.2: an HTTP/1.1 request must carry exactly one `Host` header field.
+/// HTTP/1.0 and HTTP/2 have different authority rules and are not restricted here.
+pub(crate) fn valid_request_host(parts: &http::request::Parts) -> bool {
+    parts.version != http::Version::HTTP_11
+        || parts.headers.get_all(http::header::HOST).iter().count() == 1
+}
+
 /// The target, authority and scheme of an accepted request's head.
 fn request_line(parts: &http::request::Parts, tls: bool) -> (&str, Option<&str>, &str) {
     let target = parts
