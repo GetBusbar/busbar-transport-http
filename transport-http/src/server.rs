@@ -1007,10 +1007,12 @@ impl ServerSession {
             }
             // hyper serves the conn. Between messages, a request the fast path takes whole lets hyper's
             // connection go first, on the idle notice's conditions, and is served without it.
-            if let Some(req) = h1::parse_request(bytes) {
-                if !self.hyper_grows && self.retire() {
-                    self.read_tail(bytes);
-                    return self.fast_take(now, bytes, &req, out, Call::Ingest);
+            if !self.hyper_grows && self.tail.is_none_or(|t| t == HEAD_END) {
+                if let Some(req) = h1::parse_request(bytes) {
+                    if self.retire() {
+                        self.read_tail(bytes);
+                        return self.fast_take(now, bytes, &req, out, Call::Ingest);
+                    }
                 }
             }
         }

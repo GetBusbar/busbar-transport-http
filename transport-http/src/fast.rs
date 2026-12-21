@@ -332,7 +332,8 @@ impl Fast {
 
     /// Wipes read bytes and keeps their block.
     pub(crate) fn wipe_pending(&mut self, mut read: Vec<u8>) {
-        read.zeroize();
+        // Spare capacity is never written without passing through `grow_wiped`.
+        read.as_mut_slice().zeroize();
         read.clear();
         if self.pending.is_empty() {
             self.pending = read;
@@ -445,7 +446,9 @@ impl Fast {
         let control = wire_pending || !self.ends.is_empty();
         if !later
             && ((!control && whole)
-                || out.fits_head_with_before_control(|n| req.write(bytes, tls, groups, n)))
+                || req
+                    .head_record_size(bytes)
+                    .is_some_and(|need| out.fits_before_control(need)))
             && out
                 .head_with(id, whole, |n| req.write(bytes, tls, groups, n))
                 .is_ok()
@@ -544,7 +547,9 @@ impl Fast {
             // Kept until END; the body pieces of such a message are counted and dropped.
             s.ended = true;
             s.phase = Phase::Held(status);
-            self.held.zeroize();
+            // Spare capacity is never written without passing through `grow_wiped`.
+            self.held.as_mut_slice().zeroize();
+            self.held.clear();
             grow_wiped(&mut self.held, bytes.len());
             self.held.extend_from_slice(bytes);
             self.lines_stale = false;

@@ -52,8 +52,8 @@ use busbar_plugin_sdk::fail::{
 use busbar_plugin_sdk::host::HostExt;
 use busbar_plugin_sdk::memio::records::RecordPut;
 use busbar_plugin_sdk::typed::transport::{
-    scheme, Conn, Declare, Emit, HeadBuf, HeadOut, HeadWrite, Methods, Role, Sides, Sink,
-    Transport, Wire,
+    piece, scheme, Conn, Declare, Emit, HeadBuf, HeadWrite, Methods, Role, Sides, Sink, Transport,
+    Wire,
 };
 use busbar_plugin_sdk::typed::{Ctx, Full, Plugin};
 
@@ -101,24 +101,6 @@ pub(crate) trait Put: Sink + RecordPut<Full = Full> {
                 probe.text(&PROBE_PAD[..take])?;
                 rem -= 8 + take;
             }
-            fits = true;
-            Err(Full)
-        });
-        fits
-    }
-
-    /// Probe a streamed `STREAM_HEAD` written via `head_with` with room for a trailing WAKE_AT or CLOSE.
-    /// Outer `trailers_with` accounts for the 16-byte control record; `status(0)` (16 bytes) + `text("")`
-    /// (8 bytes) account for `STREAM_HEAD`'s 24-byte header + prefix.
-    fn fits_head_with_before_control(
-        &mut self,
-        fill: impl FnOnce(&mut HeadOut<'_, '_>) -> Result<(), Full>,
-    ) -> bool {
-        let mut fits = false;
-        let _ = self.trailers_with(0, |probe| {
-            probe.status(0)?;
-            probe.text("")?;
-            fill(probe)?;
             fits = true;
             Err(Full)
         });
@@ -260,10 +242,7 @@ impl Transport for Http {
         put_taken(out, rx.len())?;
         let now = cx.services().mono_ns();
         match s {
-            Session::Server(s) => {
-                s.wall(cx.services().now_s());
-                s.ingest(now, rx, out)
-            }
+            Session::Server(s) => s.ingest(now, rx, out),
             Session::Client(s) => s.ingest(now, rx, out),
         }
     }
@@ -284,7 +263,9 @@ impl Transport for Http {
         let args = (e.arg, e.credit);
         match s {
             Session::Server(s) => {
-                s.wall(cx.services().now_s());
+                if e.pieces & (piece::HEAD | piece::END | piece::REFUSE) != 0 {
+                    s.wall(cx.services().now_s());
+                }
                 s.emit(now, e.stream, e.pieces, args, &lent[..n], out)
             }
             Session::Client(s) => s.emit(now, e.stream, e.pieces, args, &lent[..n], out),
@@ -296,10 +277,7 @@ impl Transport for Http {
         put_taken(out, 0)?;
         let now = cx.services().mono_ns();
         match s {
-            Session::Server(s) => {
-                s.wall(cx.services().now_s());
-                s.timer(now, out)
-            }
+            Session::Server(s) => s.timer(now, out),
             Session::Client(s) => s.timer(now, out),
         }
     }

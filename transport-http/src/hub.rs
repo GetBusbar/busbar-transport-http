@@ -158,11 +158,7 @@ impl Event {
     pub(crate) fn fits_before_control(&self, out: &mut impl Put) -> bool {
         let need = match self {
             Event::Head { head, .. } => 16usize.checked_add(head.len()).and_then(HeadBuf::room),
-            Event::Request { parts, tls, .. } => {
-                return out.fits_head_with_before_control(|nested| {
-                    wire::write_request_head(nested, parts, *tls)
-                });
-            }
+            Event::Request { parts, tls, .. } => wire::request_head_record_size(parts, *tls),
             Event::Body { bytes, .. } => 16usize
                 .checked_add(bytes.len().min(PIECE))
                 .and_then(HeadBuf::room),

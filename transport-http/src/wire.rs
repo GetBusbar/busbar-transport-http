@@ -78,6 +78,30 @@ pub(crate) fn write_request_head(
     Ok(())
 }
 
+/// Exact byte length of the `STREAM_HEAD` record [`write_request_head`] emits, computed arithmetically
+/// so capacity checks do not encode the request head twice.
+pub(crate) fn request_head_record_size(parts: &http::request::Parts, tls: bool) -> Option<usize> {
+    let (target, authority, scheme) = request_line(parts, tls);
+    // STREAM_HEAD outer header (8) + StreamHead prefix (16).
+    let mut total = 24usize
+        .checked_add(HeadBuf::room(parts.method.as_str().len())?)?
+        .checked_add(HeadBuf::room(target.len())?)?
+        .checked_add(HeadBuf::room(scheme.len())?)?;
+    if let Some(authority) = authority {
+        total = total.checked_add(HeadBuf::room(authority.len())?)?;
+    }
+    for (name, value) in &parts.headers {
+        if name == http::header::HOST {
+            continue;
+        }
+        let pair = 8usize
+            .checked_add(name.as_str().len())?
+            .checked_add(value.len())?;
+        total = total.checked_add(HeadBuf::room(pair)?)?;
+    }
+    Some(total)
+}
+
 /// The head of a dialled exchange's response: H_STATUS then every field line as a PAIR.
 pub(crate) fn response_head(parts: &http::response::Parts) -> Result<HeadBuf, Full> {
     let mut w = HeadBuf::with_capacity(room(8) + lines_room(&parts.headers));
