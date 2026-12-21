@@ -1,12 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The conformance lab's ML-DSA-65 credentials (busbar-conformance-mint, rcgen over aws-lc-rs, the engine's minter), held
-//! to what TLSfuzzer needs. The test runs the minter binary exactly as tlsfuzzer.sh does and reads the minted files back
-//! with its own small DER reader (an oracle independent of the minter's):
-//! - profile 1's client leaf: issued by the lab client CA that tlsfuzzer.sh makes with host openssl (its issuer is that
-//!   CA's subject, byte for byte, and its signature that CA's sha256WithRSAEncryption), CA:FALSE, clientAuth, an
-//!   ML-DSA-65 public key and an ML-DSA-65 PKCS#8 private key;
-//! - profile 14's server certificate: self-issued, CA:FALSE, serverAuth, the lab name and 127.0.0.1, ML-DSA-65;
-//! - a minting failure exits 1 with its reason (the launcher records a LAB GAP), never a panic or a partial success.
+//! End-to-end DER verification of `busbar-conformance-mint` ML-DSA-65 client and server credentials.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -23,7 +16,6 @@ const SUBJECT_ALT_NAME: &[u8] = &[0x55, 0x1d, 0x11];
 const CLIENT_AUTH: &[u8] = &[0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02];
 const SERVER_AUTH: &[u8] = &[0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01];
 
-/// One TLV: (tag, contents, whole encoding), and what follows it.
 fn tlv(input: &[u8]) -> (u8, &[u8], &[u8], &[u8]) {
     let tag = input[0];
     let (len, head) = match input[1] {
@@ -50,7 +42,6 @@ fn children(mut content: &[u8]) -> Vec<(u8, &[u8], &[u8])> {
     out
 }
 
-/// Standard base64, as PEM bodies use it.
 fn base64(text: &str) -> Vec<u8> {
     let value = |c: u8| match c {
         b'A'..=b'Z' => u32::from(c - b'A'),
@@ -76,7 +67,6 @@ fn base64(text: &str) -> Vec<u8> {
     out
 }
 
-/// The DER of the PEM block `label` in the file `path`.
 fn pem(path: &Path, label: &str) -> Vec<u8> {
     let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     let begin = format!("-----BEGIN {label}-----");
@@ -88,7 +78,6 @@ fn pem(path: &Path, label: &str) -> Vec<u8> {
     base64(&text[start..stop])
 }
 
-/// The fields of a certificate this test checks.
 struct Cert {
     issuer: Vec<u8>,
     subject: Vec<u8>,
@@ -138,7 +127,6 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }
 
-/// The algorithm OID of a PKCS#8 private key (PrivateKeyInfo.privateKeyAlgorithm.algorithm).
 fn pkcs8_algorithm(path: &Path) -> Vec<u8> {
     let der = pem(path, "PRIVATE KEY");
     let (_, info, _, _) = tlv(&der);
@@ -152,7 +140,6 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
-/// The lab client CA exactly as tlsfuzzer.sh makes it: host openssl, RSA 2048, /CN=tlsfuzzer-lab-client-ca.
 fn lab_ca(dir: &Path) {
     let out = Command::new("openssl")
         .args([
@@ -171,9 +158,8 @@ fn lab_ca(dir: &Path) {
     );
 }
 
-/// busbar-conformance-mint with tlsfuzzer.sh's arguments.
 fn mint(dir: &Path, ca_key: &Path, not_before: &str) -> Output {
-    // option_env!, not env!: at a revision without the binary this test compiles and fails, it does not refuse to build.
+    // Use option_env! so the test compiles and fails cleanly if the binary is absent.
     let Some(minter) = option_env!("CARGO_BIN_EXE_busbar-conformance-mint") else {
         panic!("this package builds no busbar-conformance-mint binary");
     };

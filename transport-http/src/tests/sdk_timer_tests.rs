@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The same sessions at a stated time past thirty seconds, as an engine that has been up that long states it.
+//! Verifies session timeouts and keep-alive behavior when `mono_ns` starts past 30 seconds.
 
 use busbar_plugin_sdk::records::{tag as generic, Records, Reply, U32Rec, Writer};
 use busbar_plugin_sdk::transport::{tag, E_HEAD, SH_END_STREAM};
@@ -29,7 +29,6 @@ fn heads(reply: &Reply) -> usize {
         .count()
 }
 
-/// A kept-alive HTTP/1.1 conn accepted a minute after the process's first clock reading serves a second request.
 #[test]
 fn a_kept_alive_conn_serves_a_second_request_a_minute_in() {
     let mut out = Reply::new();
@@ -60,7 +59,6 @@ fn a_kept_alive_conn_serves_a_second_request_a_minute_in() {
     );
 }
 
-/// A request head that arrives in two reads a minute in is served.
 #[test]
 fn a_head_split_across_two_reads_is_served_a_minute_in() {
     let mut out = Reply::new();
@@ -78,7 +76,6 @@ fn a_head_split_across_two_reads_is_served_a_minute_in() {
     );
 }
 
-/// An HTTP/2 dial a minute in keeps its exchange: no keep-alive timeout before any time has passed.
 #[test]
 fn an_h2_exchange_is_not_reset_by_keep_alive_a_minute_in() {
     let mut out = Reply::new();

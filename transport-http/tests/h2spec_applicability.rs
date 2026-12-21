@@ -1,13 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! h2spec 3.5/2 ("Sends invalid connection preface") sends `INVALID CONNECTION PREFACE\r\n\r\n`
-//! (h2spec v2.6.0 http2/3_5_http2_connection_preface.go). The cleartext leg is a dual-protocol listener: HTTP/1.1 and
-//! h2c prior knowledge on one port, auto-detected. A stream that does not begin with the h2 preface prefix
-//! `PRI * HTTP/2.0` never committed to HTTP/2, so it is HTTP/1.1 and the listener rightly answers 400 (RFC 9112); RFC
-//! 9113 §3.4 applies only once the client has sent that prefix (PM ruling, 1 Dec). So on the cleartext leg 3.5/2 is NOT
-//! APPLICABLE, counted as not-run, and only while the subject gives that 400 to h2spec's own bytes; it stays applicable
-//! on the tls leg (ALPN h2 only). The upstream JUnit stays pristine (#39.2).
+//! Verifies h2spec 3.5/2 (invalid preface without `PRI * HTTP/2.0`) is marked not applicable only
+//! on the dual-protocol cleartext leg (RFC 9112 400 vs. RFC 9113 §3.4), never on ALPN `h2` TLS.
 
 use std::path::PathBuf;
 

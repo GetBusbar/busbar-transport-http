@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The settings document: its four keys, their defaults, what is refused, and the ALPN offer they choose.
+//! Unit tests for settings parsing, validation errors, schema alignment, and ALPN selection.
 
 use std::{collections::BTreeSet, time::Duration};
 
@@ -9,7 +9,6 @@ use busbar_plugin_sdk::fail::refused::R_CONFIG;
 
 use crate::settings::{load, offer_for, Settings};
 
-/// Empty bytes, blank bytes and `{}` are the defaults.
 #[test]
 fn empty_blank_and_empty_object_are_the_defaults() {
     for text in ["", "  \n", "{}"] {
@@ -25,7 +24,6 @@ fn empty_blank_and_empty_object_are_the_defaults() {
     assert_eq!(d.body_max, 33_554_432);
 }
 
-/// Every key is read at its 1.5.5 path.
 #[test]
 fn every_key_is_read() {
     let s = load(
@@ -38,7 +36,6 @@ fn every_key_is_read() {
     assert_eq!(s.body_max, u64::MAX);
 }
 
-/// An unknown key, `null`, a wrong type and a zero count are refused (REFUSED R_CONFIG), as 1.5.5 refused them.
 #[test]
 fn bad_documents_are_refused() {
     for text in [
@@ -60,8 +57,6 @@ fn bad_documents_are_refused() {
     }
 }
 
-/// A refusal names the key of a count or flag of the wrong type, calls an unknown key one, and never quotes
-/// the document (an unknown key is the operator's text, as a value is).
 #[test]
 fn a_refusal_names_the_key_and_quotes_nothing() {
     for (text, says) in [
@@ -93,7 +88,6 @@ fn a_refusal_names_the_key_and_quotes_nothing() {
     }
 }
 
-/// The offer: both ids by default, h2 only on prior knowledge, http/1.1 only under `http1_only` (which wins).
 #[test]
 fn the_offer_follows_the_two_keys() {
     assert_eq!(offer_for(false, false), ["h2", "http/1.1"]);
@@ -102,7 +96,6 @@ fn the_offer_follows_the_two_keys() {
     assert_eq!(offer_for(true, true), ["http/1.1"]);
 }
 
-/// The schema file states exactly the keys the parser reads.
 #[test]
 fn the_schema_names_the_parsers_keys() {
     let schema: serde_json::Value =

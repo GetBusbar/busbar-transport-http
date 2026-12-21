@@ -1,18 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The conformance lab's ML-DSA-65 credentials, minted per run with the engine's own minter: rcgen 0.14 over aws-lc-rs
-//! (busbar-crypto-backend's `rcgen` row, the same crate, version and backend). Host openssl stays the lab's minter for
-//! the classic algorithms the nginx control peers and testssl also load; ML-DSA-65 is minted here, so no OpenSSL with
-//! ML-DSA has to exist on the runner and none is staged.
-//!
-//! - [`ml_dsa_65_client_leaf`]: TLSfuzzer profile 1's client credential (upstream's tests/serverMldsa65Key.pem and
-//!   Cert.pem are replaced by it): a leaf issued by the run's lab client CA (the subject's `client_ca`), so it joins the
-//!   one existing client chain. The CA's subject is copied attribute by attribute with its own string types, so the
-//!   leaf's issuer matches it byte for byte.
-//! - [`ml_dsa_65_server_cert`]: profile 14's server credential, shaped like boot.sh's `lab_cert` (the lab name,
-//!   localhost and 127.0.0.1, a CRL distribution point), for an ML-DSA-65 subject.
-//!
-//! Keys are PKCS#8 (aws-lc `to_pkcs8v1`), which tlslite-ng (dilithium-py `sk_from_der`) and the subject (aws-lc
-//! `PqdsaKeyPair::from_pkcs8`) both read. Nothing is committed: the launcher mints into the run's temporary directory.
+//! Mints ephemeral ML-DSA-65 credentials using `rcgen` over `aws-lc-rs`.
 
 use std::net::{IpAddr, Ipv4Addr};
 
@@ -25,25 +12,21 @@ use rcgen::{
 
 use crate::der;
 
-/// A minted certificate and its private key, both PEM.
+/// Minted PEM certificate and PKCS#8 private key.
 #[derive(Clone, Debug)]
 pub struct Minted {
-    /// The certificate, PEM "CERTIFICATE".
     pub cert_pem: String,
-    /// The PKCS#8 private key, PEM "PRIVATE KEY".
     pub key_pem: String,
 }
 
-/// The validity period, as calendar dates (UTC midnight).
+/// UTC midnight validity bounds `(year, month, day)`.
 #[derive(Clone, Copy, Debug)]
 pub struct Validity {
-    /// notBefore.
     pub not_before: (i32, u8, u8),
-    /// notAfter.
     pub not_after: (i32, u8, u8),
 }
 
-/// A `YYYY-MM-DD` date.
+/// Parse a `YYYY-MM-DD` calendar date.
 pub fn date(text: &str) -> Result<(i32, u8, u8), String> {
     let bad = || format!("{text} is not a YYYY-MM-DD date");
     let mut parts = text.split('-');
@@ -58,7 +41,7 @@ pub fn date(text: &str) -> Result<(i32, u8, u8), String> {
     if !(1..=12).contains(&m) || !(1..=31).contains(&d) || !(1970..=9999).contains(&y) {
         return Err(bad());
     }
-    // A day the month does not have is refused here: rcgen's date_time_ymd panics on it.
+    // Validate calendar day here because rcgen's date_time_ymd panics on out-of-range days.
     let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
     let days = match m {
         2 if leap => 29,
@@ -86,7 +69,7 @@ fn params(common_name: &str, validity: &Validity) -> CertificateParams {
     params
 }
 
-/// The CA's subject, attribute by attribute, each with the string type the CA's certificate uses.
+// Copy CA subject attributes with original DER string tags so issuer matches byte-for-byte.
 fn subject_of(ca_cert_pem: &str) -> Result<DistinguishedName, String> {
     let der = der::pem(ca_cert_pem, "CERTIFICATE")?;
     let mut dn = DistinguishedName::new();
@@ -115,8 +98,7 @@ fn minted(cert: &rcgen::Certificate, key: &KeyPair) -> Minted {
     }
 }
 
-/// An ML-DSA-65 client leaf (CA:FALSE, digitalSignature, clientAuth) issued by the lab client CA, whose certificate and
-/// PKCS#8 RSA key (as `openssl req -x509 -newkey rsa:2048 -nodes` writes them) are given.
+/// Mint an ML-DSA-65 clientAuth leaf signed by the given RSA lab CA.
 pub fn ml_dsa_65_client_leaf(
     ca_cert_pem: &str,
     ca_key_pem: &str,
@@ -138,8 +120,7 @@ pub fn ml_dsa_65_client_leaf(
     Ok(minted(&cert, &key))
 }
 
-/// A self-issued ML-DSA-65 server certificate (CA:FALSE, digitalSignature, serverAuth) for `name`, localhost and
-/// 127.0.0.1, with boot.sh's lab CRL distribution point.
+/// Mint a self-signed ML-DSA-65 serverAuth certificate for `name`, `localhost`, and `127.0.0.1`.
 pub fn ml_dsa_65_server_cert(name: &str, validity: &Validity) -> Result<Minted, String> {
     let key = KeyPair::generate_for(&PKCS_ML_DSA_65)
         .map_err(|e| format!("ML-DSA-65 key generation: {e}"))?;

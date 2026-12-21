@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Hyper asks h2 for just one byte of capacity before handing it an entire DATA buffer.
-//! Once that buffer carries END_STREAM, the body is gone and cannot signal a reset.
-//! Limit what the body releases to the peer's available credit, keeping any suffix
-//! in OutQueue where RESET can still interrupt it. h2 still validates every frame.
+//! Peer send-window and stream-admission tracking for HTTP/2 so DATA release respects peer credit
+//! and unsent suffixes remain in `OutQueue` where RESET can still interrupt them.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::task::{Poll, Waker};
@@ -24,9 +22,7 @@ const INITIAL_WINDOW_SIZE: u16 = 4;
 /// Match the initial limit passed to hyper until the first peer SETTINGS.
 pub(crate) const INITIAL_STREAMS: usize = 100;
 
-/// Hyper retains a request (including its HEADERS) when h2 assigns a stream
-/// number but cannot open it yet. Keep the queue on our side of send_request
-/// so dropping the exchange always drops a waiting request.
+// Queue pending dial opens above `send_request` so dropping an exchange drops waiting requests.
 #[derive(Default)]
 pub(super) struct Opens {
     limit: Option<usize>,

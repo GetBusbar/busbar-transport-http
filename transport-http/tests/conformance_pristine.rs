@@ -1,15 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The third-party suites this repository owns run pristine (owner rulings M1, M3, M4; K-AUDIT-tls/h2). This replaces
-//! the engine's tools/ci-checks conformance_pristine_tests.rs, retired with the engine's TLS rigs (engine !3477), over
-//! this repository's own launchers in testing/conformance/:
-//! - tls (testssl.sh): the default full check set. The invocation carries only output, batch, trust and target options,
-//!   never a check selection (`-p -e -E -S -P -h -U ...`), and no threshold of ours decides the row (that is tls-assert, OURS).
-//! - h2 (h2spec): every test group at upstream's default timeout. No `--timeout`, no group selection, no allow-list on
-//!   the subject (the control baseline is the control's only).
-//!
-//! TLSfuzzer protocol conformance moved to GetBusbar/busbar (busbar-host owns the production TLS listener and carrier).
+//! Verifies the third-party conformance launchers (`testssl.sh`, `h2spec.sh`) run full upstream
+//! check sets with default timeouts and no subject allow-lists or subset filters.
 
 use std::fs;
 use std::path::PathBuf;
@@ -21,15 +14,12 @@ fn conformance(file: &str) -> String {
     fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
 }
 
-/// The shell lines that are not comments.
 fn code(text: &str) -> Vec<&str> {
     text.lines()
         .filter(|l| !l.trim_start().starts_with('#'))
         .collect()
 }
 
-/// The option words (`-x`, `--long`, `--long=value` as `--long`) of the first code line holding `marker`, together with
-/// its backslash continuation lines.
 fn options_of(text: &str, marker: &str) -> Vec<String> {
     let lines = code(text);
     let at = lines
@@ -129,7 +119,6 @@ fn h2spec_runs_every_group_at_its_default_timeout() {
         !text.contains("CONTROL_KNOWN"),
         "no control allow-list (M3)"
     );
-    // The baseline file is read only by the control leg and named in the report's control field.
     for line in code(&text).into_iter().filter(|l| l.contains("$BASE")) {
         assert!(
             line.contains("BASE=")

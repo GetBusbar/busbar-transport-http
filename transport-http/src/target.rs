@@ -1,13 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The request target as the URL parser serialises it: a space in a path goes out as `%20`,
-//! never refused. Core hands the framer `H_PATH` (path and query as core stated them);
-//! this is the one place it becomes the bytes of a request line.
+//! Single-pass request-target normalization and percent-encoding for HTTP request lines.
 
 use std::borrow::Cow;
 
-/// Why a target cannot be written.
+/// Error reason returned when a request target contains CR, LF, or NUL.
 pub const REFUSED: &str = "a request target holds CR, LF or NUL";
 
 fn hex(out: &mut Vec<u8>, b: u8) {
@@ -34,7 +32,6 @@ fn is_dot_dot(seg: &[u8]) -> bool {
             .any(|d| seg.eq_ignore_ascii_case(d))
 }
 
-/// Whether the target is origin form and contains only bytes literal in both path and query, with no dots.
 fn literal_origin_form(target: &[u8]) -> bool {
     target.starts_with(b"/")
         && target.iter().all(|&b| {
@@ -43,17 +40,15 @@ fn literal_origin_form(target: &[u8]) -> bool {
         })
 }
 
-/// `target` as written on the request line, built in one pass into the one buffer it returns: no copy of the
-/// stated target (a query can carry a credential) is made on the way.
+/// Normalize and percent-encode `target` in one pass without intermediate copies (queries may hold credentials).
 ///
 /// # Errors
 ///
-/// [`REFUSED`]: the target holds CR, LF or NUL.
+/// Returns [`REFUSED`] if `target` contains CR, LF, or NUL.
 pub fn encode_target(target: &[u8]) -> Result<Vec<u8>, &'static str> {
     encode_target_borrowed(target).map(Cow::into_owned)
 }
 
-/// Like [`encode_target`], borrowing an already encoded literal origin-form target.
 pub(crate) fn encode_target_borrowed(target: &[u8]) -> Result<Cow<'_, [u8]>, &'static str> {
     if literal_origin_form(target) {
         return Ok(Cow::Borrowed(target));
@@ -78,7 +73,6 @@ pub(crate) fn encode_target_borrowed(target: &[u8]) -> Result<Cow<'_, [u8]>, &'s
     };
 
     let mut out: Vec<u8> = Vec::with_capacity(kept.len().saturating_mul(3).saturating_add(1));
-    // The path without its tabs, `\` read as `/`, after the leading `/` (a relative path is given one).
     let mut bytes = path
         .iter()
         .filter(|b| **b != b'\t')
@@ -86,9 +80,7 @@ pub(crate) fn encode_target_borrowed(target: &[u8]) -> Result<Cow<'_, [u8]>, &'s
     if matches!(path.first(), Some(b'/' | b'\\')) {
         bytes.next();
     }
-    // Each segment is written as `/` and its encoded bytes, and resolved when it ends: a `.` is taken back,
-    // a `..` is taken back with the segment before it (to that one's `/`; no encoded byte is a `/`). Encoding
-    // changes neither spelling of a dot, so the written segment is the one judged.
+    // Percent-encoding never alters `.`, `..`, or `%2e`, so dot segments can be resolved in place.
     loop {
         let at = out.len();
         out.push(b'/');

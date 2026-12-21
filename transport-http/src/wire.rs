@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Heads and trailers between hyper's types and the transport kind's records (IF §3, §8.7): nested head records
-//! (H_METHOD, H_PATH, H_AUTHORITY, H_SCHEME or H_STATUS, then PAIR*, plus the core-written H_BUDGET_NS and
-//! H_BODY_LEN on a dial) and PAIR trailers.
+//! Conversion between `http` header types and SDK transport head/trailer records.
 
 use busbar_plugin_sdk::fail::Fail;
 use busbar_plugin_sdk::typed::transport::{Head, HeadBuf, HeadWrite, Name, Value};
@@ -12,12 +10,10 @@ use http::{HeaderMap, HeaderName, HeaderValue};
 
 use crate::invalid;
 
-/// Room for one record of `len` body bytes: its head, a pair's prefix and the padding to the next record.
 const fn room(len: usize) -> usize {
     len + 24
 }
 
-/// Room for every line of `lines` as a PAIR, so the buffer a head is written into is allocated once.
 fn lines_room(lines: &HeaderMap) -> usize {
     lines
         .iter()
@@ -32,7 +28,6 @@ pub(crate) fn valid_request_host(parts: &http::request::Parts) -> bool {
         || parts.headers.get_all(http::header::HOST).iter().count() == 1
 }
 
-/// The target, authority and scheme of an accepted request's head.
 fn request_line(parts: &http::request::Parts, tls: bool) -> (&str, Option<&str>, &str) {
     let target = parts
         .uri
@@ -54,9 +49,7 @@ fn request_line(parts: &http::request::Parts, tls: bool) -> (&str, Option<&str>,
     (target, authority, scheme)
 }
 
-/// Writes the head of an accepted request as STREAM_HEAD's nested records. `tls` = the conn came in over TLS
-/// (the scheme an HTTP/1.1 head does not carry). Every field line but `host` (the authority carries it) is a
-/// PAIR.
+// Omit `host` from PAIR records because authority already carries it.
 pub(crate) fn write_request_head(
     w: &mut impl HeadWrite,
     parts: &http::request::Parts,
@@ -78,8 +71,7 @@ pub(crate) fn write_request_head(
     Ok(())
 }
 
-/// Exact byte length of the `STREAM_HEAD` record [`write_request_head`] emits, computed arithmetically
-/// so capacity checks do not encode the request head twice.
+// Exact STREAM_HEAD record byte length so capacity probes avoid double-encoding.
 pub(crate) fn request_head_record_size(parts: &http::request::Parts, tls: bool) -> Option<usize> {
     let (target, authority, scheme) = request_line(parts, tls);
     // STREAM_HEAD outer header (8) + StreamHead prefix (16).
@@ -102,14 +94,12 @@ pub(crate) fn request_head_record_size(parts: &http::request::Parts, tls: bool) 
     Some(total)
 }
 
-/// The head of a dialled exchange's response: H_STATUS then every field line as a PAIR.
 pub(crate) fn response_head(parts: &http::response::Parts) -> Result<HeadBuf, Full> {
     let mut w = HeadBuf::with_capacity(room(8) + lines_room(&parts.headers));
     write_response_head(&mut w, parts)?;
     Ok(w)
 }
 
-/// Writes a response head into any head writer.
 pub(crate) fn write_response_head(
     w: &mut impl HeadWrite,
     parts: &http::response::Parts,
@@ -121,14 +111,12 @@ pub(crate) fn write_response_head(
     Ok(())
 }
 
-/// Trailers as PAIR records.
 pub(crate) fn pairs(trailers: &HeaderMap) -> Result<HeadBuf, Full> {
     let mut w = HeadBuf::with_capacity(lines_room(trailers));
     write_pairs(&mut w, trailers)?;
     Ok(w)
 }
 
-/// Writes trailers into any head writer.
 pub(crate) fn write_pairs(w: &mut impl HeadWrite, trailers: &HeaderMap) -> Result<(), Full> {
     for (name, value) in trailers {
         w.pair(name.as_str(), value.as_bytes())?;
@@ -136,7 +124,6 @@ pub(crate) fn write_pairs(w: &mut impl HeadWrite, trailers: &HeaderMap) -> Resul
     Ok(())
 }
 
-/// One PAIR record read as a header line, refused when its name or value is not one this wire can carry.
 fn field(name: &str, value: &[u8]) -> Result<(HeaderName, HeaderValue), Fail> {
     let n = HeaderName::from_bytes(name.as_bytes())
         .map_err(|_| invalid("a head line's name is not an HTTP field name"))?;
@@ -152,7 +139,6 @@ fn append_field(headers: &mut HeaderMap, name: HeaderName, value: HeaderValue) -
     Ok(())
 }
 
-/// PAIR records (a trailers piece) as a header map.
 pub(crate) fn read_pairs(bytes: &[u8]) -> Result<HeaderMap, Fail> {
     let mut map = HeaderMap::new();
     for rec in Head::of(bytes).fields() {
@@ -170,16 +156,12 @@ pub(crate) fn read_pairs(bytes: &[u8]) -> Result<HeaderMap, Fail> {
     Ok(map)
 }
 
-/// The head core wrote for a response to an accepted request (`emit(E_HEAD)`, ROLE_SERVER): H_STATUS and the
-/// response lines core supplied.
 pub(crate) struct ResponseHead {
     pub(crate) status: u16,
     pub(crate) headers: HeaderMap,
 }
 
-/// Reads `bytes` as a response head. The head is copied once, and every line's value is a view of that one
-/// copy (one block for all the values, not one per line); the name of a line outside the standard names
-/// is its own.
+// Copy `bytes` once so every HeaderValue shares a slice of the single backing buffer.
 pub(crate) fn read_response_head(bytes: &[u8]) -> Result<ResponseHead, Fail> {
     let mut status = None;
     let mut headers = HeaderMap::new();
@@ -201,13 +183,11 @@ pub(crate) fn read_response_head(bytes: &[u8]) -> Result<ResponseHead, Fail> {
                     .map_err(|_| invalid("a head line is not a pair"))?;
                 let n = HeaderName::from_bytes(name.as_bytes())
                     .map_err(|_| invalid("a head line's name is not an HTTP field name"))?;
-                // `value` is read from the copy: a view of it, no block of its own.
                 let v = HeaderValue::from_maybe_shared(copy.slice_ref(value)).map_err(|_| {
                     invalid("a head line's value holds a byte an HTTP field cannot carry")
                 })?;
                 append_field(&mut headers, n, v)?;
             }
-            // H_BUDGET_NS and H_BODY_LEN are a dial's facts; a response head carries neither.
             _ => {}
         }
     }
@@ -215,8 +195,6 @@ pub(crate) fn read_response_head(bytes: &[u8]) -> Result<ResponseHead, Fail> {
     Ok(ResponseHead { status, headers })
 }
 
-/// The head core wrote for a dialled request (`emit(E_HEAD)`, ROLE_CLIENT), already merged with the offer's
-/// default lines and signed.
 pub(crate) struct RequestHead<'a> {
     pub(crate) method: http::Method,
     pub(crate) path: &'a [u8],
@@ -224,26 +202,21 @@ pub(crate) struct RequestHead<'a> {
     pub(crate) scheme: Option<&'a str>,
     pub(crate) headers: HeaderMap,
     pub(crate) body_len: Option<u64>,
-    /// Sealed query pairs, in slot order (slots 0..): the percent-encoded name and the value's length.
     pub(crate) sealed_queries: Vec<(&'a [u8], u32)>,
-    /// The `host` line, when it was kept aside (`drop_host`).
     pub(crate) host: Option<HeaderValue>,
 }
 
-/// The byte a sealed value's filler is made of. It never reaches the wire and says nothing about the value.
+// Placeholder byte for sealed slots; replaced with WIRE_SEALED before bytes leave the plugin.
 const FILLER: u8 = b'x';
 
-/// Reads a sealed record: the name and the sealed value's length.
 fn sealed<'a>(value: &Value<'a>) -> Result<(&'a [u8], u32), Fail> {
     value.sealed().ok_or_else(|| {
         invalid("a sealed head record is not a name length, a value length and a name")
     })
 }
 
-/// Reads `bytes` as a dialled request's head. The path, authority and scheme are lent from `bytes`.
-/// `drop_host`: the wire states the authority itself (HTTP/2): a `host` line is kept aside, never among the
-/// lines. (It is not removed afterwards: removing a line moves the last line into its place, which would
-/// reorder the sealed lines, and sealed slots are covered in the order the engine declared them.)
+// When `drop_host` is set (HTTP/2), skip inserting `host` into `headers` rather than removing it
+// afterward, because `HeaderMap::remove` swaps the last bucket and would reorder sealed slots.
 pub(crate) fn read_request_head(bytes: &[u8], drop_host: bool) -> Result<RequestHead<'_>, Fail> {
     let mut host = None;
     let mut method = None;
@@ -254,15 +227,12 @@ pub(crate) fn read_request_head(bytes: &[u8], drop_host: bool) -> Result<Request
     let mut headers = HeaderMap::new();
     let mut sealed_queries = Vec::new();
     let mut saw_sealed_pair = false;
-    // The head is copied once, and every plain line's value is a view of that one copy (as in
-    // `read_response_head`); the path, authority and scheme stay lent from `bytes`. Both walks read the
-    // same records in the same order.
+    // Share one copy for all plain HeaderValues while keeping path/authority/scheme borrowed from `bytes`.
     let copy = bytes::Bytes::copy_from_slice(bytes);
     for (rec, kept) in Head::of(bytes).fields().zip(Head::of(&copy).fields()) {
         let rec = rec.map_err(|_| invalid("the head is not well-formed records"))?;
         match rec.name {
-            // The wire carries the target before the lines, and sealed slots are covered in slot order
-            // (rule L9): a sealed query after a sealed line could never be covered in order.
+            // Request target precedes headers on the wire, so sealed queries must precede sealed headers.
             Name::SealedQuery => {
                 if saw_sealed_pair {
                     return Err(invalid(
@@ -271,8 +241,7 @@ pub(crate) fn read_request_head(bytes: &[u8], drop_host: bool) -> Result<Request
                 }
                 sealed_queries.push(sealed(&rec.value)?);
             }
-            // The serializer writes lines in the order of their names' first appearance: a sealed line
-            // whose name already appeared would be written before the sealed lines declared ahead of it.
+            // Reject duplicate names for sealed headers because HeaderMap groups by first insertion order.
             Name::SealedPair => {
                 let (name, len) = sealed(&rec.value)?;
                 let name = HeaderName::from_bytes(name)
@@ -348,7 +317,6 @@ pub(crate) fn read_request_head(bytes: &[u8], drop_host: bool) -> Result<Request
                 }
                 append_field(&mut headers, n, v)?;
             }
-            // H_BUDGET_NS is the exchange's deadline: core enforces it; this wire states no deadline line.
             _ => {}
         }
     }
@@ -364,8 +332,7 @@ pub(crate) fn read_request_head(bytes: &[u8], drop_host: bool) -> Result<Request
     })
 }
 
-/// Appends the sealed query pairs to an encoded target, each as `name=` and a filler of the value's
-/// length, and returns where each filler sits (offset and length in the target), in slot order.
+// Appends sealed query fillers (`name=<filler>`) and returns `(offset, len)` spans in slot order.
 pub(crate) fn seal_target<'a>(
     target: &mut Vec<u8>,
     queries: impl ExactSizeIterator<Item = (&'a [u8], u32)>,

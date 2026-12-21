@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-//! A minimal DER reader for busbar-conformance-mint: definite lengths only. It reads the lab client CA's subject, so the
-//! minted leaf's issuer copies it attribute by attribute with the same string types. It parses nothing a peer sends.
+//! Minimal definite-length DER reader for copying the lab client CA subject into minted leaves.
 
 use base64::Engine as _;
 
-/// One TLV: its tag, its contents, and its whole encoding.
 #[derive(Clone, Copy, Debug)]
 struct Tlv<'a> {
     tag: u8,
@@ -12,7 +10,6 @@ struct Tlv<'a> {
     raw: &'a [u8],
 }
 
-/// The first TLV of `input`, and what follows it.
 fn read(input: &[u8]) -> Result<(Tlv<'_>, &[u8]), String> {
     let (&tag, rest) = input.split_first().ok_or("DER: no tag")?;
     if tag & 0x1f == 0x1f {
@@ -44,7 +41,6 @@ fn read(input: &[u8]) -> Result<(Tlv<'_>, &[u8]), String> {
     Ok((Tlv { tag, content, raw }, after))
 }
 
-/// Every TLV of a constructed value's `content`, in order.
 fn children(mut content: &[u8]) -> Result<Vec<Tlv<'_>>, String> {
     let mut out = Vec::new();
     while !content.is_empty() {
@@ -55,7 +51,7 @@ fn children(mut content: &[u8]) -> Result<Vec<Tlv<'_>>, String> {
     Ok(out)
 }
 
-/// The DER of the first PEM block labelled `label` in `text`.
+/// Decode the first PEM block labelled `label` into DER bytes.
 pub fn pem(text: &str, label: &str) -> Result<Vec<u8>, String> {
     let begin = format!("-----BEGIN {label}-----");
     let end = format!("-----END {label}-----");
@@ -78,7 +74,7 @@ pub fn pem(text: &str, label: &str) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("{label} PEM: {e}"))
 }
 
-/// The subject Name (whole encoding) of a DER X.509 certificate.
+/// Extract the raw DER-encoded subject Name from an X.509 certificate.
 pub fn subject(der: &[u8]) -> Result<&[u8], String> {
     let (outer, _) = read(der)?;
     let tbs = children(outer.content)?;
@@ -88,10 +84,10 @@ pub fn subject(der: &[u8]) -> Result<&[u8], String> {
     Ok(tbs.get(at + 4).ok_or("certificate: no subject")?.raw)
 }
 
-/// One attribute of a Name: its type OID (contents octets), its string tag, and its value octets.
+/// `(oid_bytes, string_tag, value_bytes)` for a single Name attribute.
 pub type Attribute<'a> = (&'a [u8], u8, &'a [u8]);
 
-/// The attributes of a Name (whole encoding), RDN by RDN.
+/// Parse all RDN attributes from a DER-encoded X.509 Name.
 pub fn name(raw: &[u8]) -> Result<Vec<Attribute<'_>>, String> {
     let (seq, _) = read(raw)?;
     let mut out = Vec::new();
@@ -107,7 +103,7 @@ pub fn name(raw: &[u8]) -> Result<Vec<Attribute<'_>>, String> {
     Ok(out)
 }
 
-/// The arcs of an OID's contents octets.
+/// Decode DER OID content octets into numeric arcs.
 pub fn arcs(oid: &[u8]) -> Result<Vec<u64>, String> {
     let mut out = Vec::new();
     let mut acc: u64 = 0;

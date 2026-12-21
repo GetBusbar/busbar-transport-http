@@ -1,17 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The reference transport as a loadable image: `busbar_plugin_sdk::memio::reference::Line` behind the
-//! transport kind's trait. THE BOUNDARY TEST, engine side: the engine's transport adapter is driven against
-//! this image, so the adapter proves alone, with no HTTP, no hyper and no fork in the picture.
-//!
-//! The protocol is one line per message (see `Line`). The image's one setting chooses the rule it breaks:
-//! the settings bag `{}` keeps every rule; `{"break":"L5"}` breaks that one (`L1` to `L7`, `L9`). A breaking instance is what the adapter's fault tests load: each must end the session
-//! with FAULT BadRecords naming that rule, write nothing of the breaching answer, and charge the plugin.
-//!
-//! A head's sealed slot: the first H_SEALED_PAIR or H_SEALED_QUERY record of an E_HEAD entry (head
-//! vocabulary 0x0027, 0x0028; body `{ name_len: u32, len: u32 }` then the name) is covered by one
-//! WIRE_SEALED between the head's bytes and the `|` that ends it.
+//! Loadable reference transport wrapping `busbar_plugin_sdk::memio::reference::Line` for adapter
+//! boundary and fault-injection tests (`{"break":"L1"}`..`L7`/`L9`).
 
 #![forbid(unsafe_code)]
 #![doc(test(attr(forbid(unsafe_code))))]
@@ -27,15 +18,12 @@ use busbar_plugin_sdk::transport::{self, ConnInfo};
 use busbar_plugin_sdk::types::{Bytes, Slice};
 use busbar_plugin_sdk::Transport;
 
-/// One opened instance: the rule its sessions break, if any.
+/// Reference transport instance with optional fault-injection rule.
 #[derive(Debug)]
 pub struct Reference {
     breaks: Option<Break>,
 }
 
-/// The rule a settings bag names. The bag is JSON as every instance's is: `{}` keeps every rule, and
-/// `{"break":"L5"}` breaks that one. It is read by looking for the rule's name between quotes: a test image
-/// needs no JSON reader, and nothing else may appear in its bag.
 fn rule(config: &[u8]) -> Result<Option<Break>, Fail> {
     const RULES: [(&[u8], Break); 8] = [
         (b"\"L1\"", Break::L1),
@@ -47,7 +35,6 @@ fn rule(config: &[u8]) -> Result<Option<Break>, Fail> {
         (b"\"L7\"", Break::L7),
         (b"\"L9\"", Break::L9),
     ];
-    /// The one key a breaking bag names.
     const KEY: &[u8] = b"\"break\"";
     let named = RULES
         .iter()
@@ -62,8 +49,6 @@ fn rule(config: &[u8]) -> Result<Option<Break>, Fail> {
     Ok(named)
 }
 
-/// Row 18 (interface move): the one TAKEN of an `ingest` or `timer` answer, the bytes of its input the
-/// session consumed.
 fn taken(out: &mut Out<'_>, n: usize) -> Result<(), Fail> {
     let value = u32::try_from(n)
         .map_err(|_| Fail::refused_because(R_INVALID, "an input longer than TAKEN can state"))?;
@@ -71,7 +56,6 @@ fn taken(out: &mut Out<'_>, n: usize) -> Result<(), Fail> {
     Ok(())
 }
 
-/// The value length of the first sealed record of a head, if it has one.
 fn sealed_len(head: &[u8]) -> Option<u32> {
     Answer::new(head).find_map(|rec| match rec {
         Ok(busbar_plugin_sdk::memio::records::Rec::Other(
@@ -107,8 +91,7 @@ impl Transport for Reference {
         bytes: Bytes<'_>,
         out: &mut Out<'_>,
     ) -> Result<(), Fail> {
-        // Row 18: `Line` keeps every byte (a line not yet ended waits in it), so the answer states TAKEN of
-        // the whole input, first.
+        // `Line` buffers incomplete lines internally, so report the entire input as consumed.
         taken(out, bytes.get().len())?;
         s.ingest(bytes.get(), out)?;
         Ok(())
@@ -133,13 +116,11 @@ impl Transport for Reference {
         let sealed = (pieces & transport::E_HEAD != 0)
             .then(|| sealed_len(lent[0]))
             .flatten();
-        // The reference protocol writes the head's status text, not its records: the bytes of the first
-        // record's body (H_STATUS as the engine wrote it) stand for the head.
+        // `Line` encodes the first H_STATUS record body rather than raw header records.
         s.emit(stream, pieces, &lent[..n], sealed, out)?;
         Ok(())
     }
 
-    /// Row 18: a timer has no input; its answer states TAKEN 0.
     fn timer(&self, _h: &Host, _s: &mut Line, out: &mut Out<'_>) -> Result<(), Fail> {
         taken(out, 0)
     }

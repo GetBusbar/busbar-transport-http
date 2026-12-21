@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Heads between hyper's types and the kind's records: an accepted request's head records, a dial's response
-//! head, trailer pairs, and core's heads read back.
+//! Unit tests for head/trailer record encoding and decoding.
 
 use busbar_plugin_sdk::records::{tag as generic, Records, Reply, U32Rec, U64Rec, Writer};
 
@@ -35,8 +34,6 @@ fn parts(req: http::Request<()>) -> http::request::Parts {
     req.into_parts().0
 }
 
-/// An HTTP/1.1 request: method, target, authority from `host`, scheme from the conn's security, every other line
-/// as a PAIR (`host` is the authority, not a line).
 #[test]
 fn an_accepted_request_head_is_records() {
     let req = http::Request::builder()
@@ -72,7 +69,6 @@ fn an_accepted_request_head_is_records() {
     );
 }
 
-/// A cleartext conn's HTTP/1.1 head states `http`.
 #[test]
 fn a_cleartext_head_states_http() {
     let req = http::Request::builder().uri("/").body(()).unwrap();
@@ -84,7 +80,6 @@ fn a_cleartext_head_states_http() {
     assert_eq!(scheme.text().unwrap(), "http");
 }
 
-/// A dial's response head: H_STATUS then the lines.
 #[test]
 fn a_response_head_is_status_then_pairs() {
     let resp = http::Response::builder()
@@ -102,7 +97,6 @@ fn a_response_head_is_status_then_pairs() {
     assert!(recs.next().is_none());
 }
 
-/// Trailers survive a round trip, repeats in order.
 #[test]
 fn trailers_round_trip() {
     let mut t = http::HeaderMap::new();
@@ -114,7 +108,6 @@ fn trailers_round_trip() {
     assert_eq!(back, t);
 }
 
-/// Core's response head is read: the status, and the plane's lines, repeats kept.
 #[test]
 fn core_response_head_is_read() {
     let mut w = Reply::new();
@@ -130,7 +123,6 @@ fn core_response_head_is_read() {
     assert_eq!(head.headers["content-type"], "text/event-stream");
 }
 
-/// A response head with no status, a bad field name, or a bad value is refused (R_INVALID).
 #[test]
 fn a_bad_response_head_is_refused() {
     let mut none = Reply::new();
@@ -149,7 +141,6 @@ fn a_bad_response_head_is_refused() {
     assert!(read_response_head(value.as_bytes()).is_err());
 }
 
-/// A dialled request head: method, path, authority, scheme, the lines, H_BODY_LEN; H_BUDGET_NS is core's.
 #[test]
 fn core_request_head_is_read() {
     let mut w = Reply::new();
@@ -166,13 +157,11 @@ fn core_request_head_is_read() {
     assert_eq!(head.method, http::Method::POST);
     assert_eq!(head.path, b"/x/submitted");
     assert_eq!(head.authority, Some("api.example"));
-    // Read as handed: the dial states it lowercased (`a_dialled_h2_request_is_pinned`).
     assert_eq!(head.scheme, Some("HTTPS"));
     assert_eq!(head.body_len, Some(42));
     assert_eq!(head.headers["accept"], "*/*");
 }
 
-/// A dialled head with no method or no path is refused.
 #[test]
 fn a_dialled_head_needs_a_method_and_a_path() {
     let mut no_path = Reply::new();
@@ -183,7 +172,6 @@ fn a_dialled_head_needs_a_method_and_a_path() {
     assert!(read_request_head(no_method.as_bytes(), false).is_err());
 }
 
-/// One sealed head record: `{ name_len: u32, len: u32 }` then the name.
 fn sealed_record(name: &[u8], len: u32) -> Vec<u8> {
     let mut body = Vec::new();
     body.extend_from_slice(&(name.len() as u32).to_le_bytes());
@@ -202,9 +190,6 @@ fn sealed_head(records: &[(u16, Vec<u8>)]) -> Reply {
     w
 }
 
-/// A sealed value never enters the image: the head carries a filler of the stated length under the
-/// stated name, marked sensitive (the serializer writes no byte of a sensitive value on a labelled conn),
-/// and a sealed query pair is appended to the target as `name=` and a filler whose place is returned.
 #[test]
 fn sealed_head_records_become_fillers_marked_sensitive_in_slot_order() {
     let head = sealed_head(&[
@@ -223,9 +208,6 @@ fn sealed_head_records_become_fillers_marked_sensitive_in_slot_order() {
     assert_eq!(spans, [(17, 5)]);
 }
 
-/// Slots are covered in the order the engine declared them, and the wire carries the target before the
-/// lines and each line where its name first appeared: a head whose order the wire could not keep is
-/// refused when it is read, never discovered as an uncovered slot.
 #[test]
 fn a_sealed_order_the_wire_cannot_keep_is_refused() {
     let query_after_line = sealed_head(&[
@@ -249,7 +231,6 @@ fn a_sealed_order_the_wire_cannot_keep_is_refused() {
     assert!(read_request_head(zero.as_bytes(), false).is_err());
 }
 
-/// A plain line that comes after a sealed line of the same name is refused, with the reason stated.
 #[test]
 fn a_plain_line_repeating_an_earlier_sealed_name_is_refused() {
     let mut head = sealed_head(&[(generic::H_SEALED_PAIR, sealed_record(b"authorization", 9))]);
@@ -264,8 +245,6 @@ fn a_plain_line_repeating_an_earlier_sealed_name_is_refused() {
     );
 }
 
-/// HTTP/2 states the authority itself: a `host` line is kept aside when the head is read, so no line is
-/// removed afterwards (a removal would move the last line, and with it a sealed slot's place).
 #[test]
 fn a_host_line_is_kept_aside_for_http2() {
     let mut w = Reply::new();
@@ -284,7 +263,7 @@ fn a_host_line_is_kept_aside_for_http2() {
     assert!(kept.headers.get("host").is_some() && kept.host.is_none());
 }
 
-/// RFC 9112 §3.2: HTTP/1.1 requests require exactly one `Host` header; HTTP/1.0 and HTTP/2 are unaffected.
+// RFC 9112 §3.2
 #[test]
 fn http11_host_cardinality_requires_exactly_one_host() {
     let missing = http::Request::builder()

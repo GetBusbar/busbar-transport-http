@@ -1,13 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Compile-time Zero-Shadow-Crypto gate (Layer 1B).
-//!
-//! Fails compilation if any banned crypto or TLS crate enters this plugin via:
-//! 1. Direct `[dependencies]` or `[build-dependencies]` in `Cargo.toml` (plus `[dev-dependencies]`
-//!    when `BUSBAR_SHADOW_CRYPTO_INCLUDE_DEV=1`),
-//! 2. Transitive normal/build dependency edges in the workspace `Cargo.lock`, or
-//! 3. Production source imports under `src/**/*.rs` outside `#[cfg(test)]`.
+//! Compile-time gate rejecting banned crypto/TLS crates in manifests, `Cargo.lock`, and non-test `src/`.
 
 #![forbid(unsafe_code)]
 #![doc(test(attr(forbid(unsafe_code))))]
