@@ -2444,3 +2444,42 @@ fn a_deferred_request_that_cannot_fit_fails_instead_of_waking_forever() {
     let err = s.timer(3, &mut Fixed::new(&mut room)).unwrap_err();
     assert_eq!(err.code(), busbar_plugin_sdk::fail::failed::F_LIMIT);
 }
+
+#[test]
+fn golden_http11_host_cardinality_violations() {
+    serves(
+        "missing host with body",
+        b"POST /x HTTP/1.1\r\ncontent-length: 2\r\n\r\nhi",
+    );
+    serves(
+        "duplicate host with body",
+        b"POST /x HTTP/1.1\r\nhost: a\r\nhost: b\r\ncontent-length: 2\r\n\r\nhi",
+    );
+    golden(
+        "pipelined valid then missing host",
+        "",
+        false,
+        &[
+            (
+                2,
+                ingest(&[GET, &b"GET /bad HTTP/1.1\r\n\r\n"[..]].concat()),
+            ),
+            (3, emit(1, HEAD | END, 0, &[&status(200, &[])])),
+            (4, Call::Timer),
+        ],
+    );
+    golden(
+        "held duplicate host behind fast request",
+        "",
+        false,
+        &[
+            (2, ingest(GET)),
+            (
+                3,
+                ingest(b"GET /bad HTTP/1.1\r\nhost: a\r\nhost: b\r\n\r\n"),
+            ),
+            (4, emit(1, HEAD | END, 0, &[&status(200, &[])])),
+            (5, Call::Timer),
+        ],
+    );
+}
