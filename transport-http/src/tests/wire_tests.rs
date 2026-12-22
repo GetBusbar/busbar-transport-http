@@ -232,6 +232,28 @@ fn a_sealed_order_the_wire_cannot_keep_is_refused() {
 }
 
 #[test]
+fn a_sealed_query_name_with_injection_bytes_is_refused() {
+    for bad in [
+        &b""[..],
+        &b"k\r\nX-Injected: 1"[..],
+        &b"k\n"[..],
+        &b"k\0"[..],
+        &b"k HTTP/1.1"[..],
+        &b"k#frag"[..],
+        &b"k&other=1"[..],
+        &b"k=val"[..],
+        &b"k?q"[..],
+    ] {
+        let head = sealed_head(&[(generic::H_SEALED_QUERY, sealed_record(bad, 4))]);
+        assert!(
+            read_request_head(head.as_bytes(), false).is_err(),
+            "expected refusal for sealed query name {:?}",
+            bad
+        );
+    }
+}
+
+#[test]
 fn a_plain_line_repeating_an_earlier_sealed_name_is_refused() {
     let mut head = sealed_head(&[(generic::H_SEALED_PAIR, sealed_record(b"authorization", 9))]);
     head.put_pair(generic::PAIR, "authorization", b"plain")
