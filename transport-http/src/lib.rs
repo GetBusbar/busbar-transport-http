@@ -25,8 +25,8 @@ use busbar_plugin_sdk::fail::{
 use busbar_plugin_sdk::host::HostExt;
 use busbar_plugin_sdk::memio::records::RecordPut;
 use busbar_plugin_sdk::typed::transport::{
-    piece, scheme, Backlog, Conn, Declare, Emit, HeadBuf, HeadWrite, Methods, Role, Sides, Sink,
-    Transport, Wire,
+    piece, scheme, Backlog, Conn, Declare, Emit, HeadBuf, Methods, Role, Sides, Sink, Transport,
+    Wire,
 };
 use busbar_plugin_sdk::typed::{Ctx, Full, Plugin};
 
@@ -73,48 +73,6 @@ pub(crate) const fn checked_before_control(need: usize) -> Option<usize> {
     }
 }
 
-// 1024-byte (8-byte aligned) padding for fallback probing on opaque host `Wire` sinks until the
-// SDK exposes `Sink::has_room` directly.
-const PROBE_PAD: &str = concat!(
-    "................................................................",
-    "................................................................",
-    "................................................................",
-    "................................................................",
-    "................................................................",
-    "................................................................",
-    "................................................................",
-    "................................................................",
-    "................................................................",
-    "................................................................",
-    "................................................................",
-    "................................................................",
-    "................................................................",
-    "................................................................",
-    "................................................................",
-    "................................................................",
-);
-
-fn probe_has_room(sink: &mut impl Sink, need: usize) -> bool {
-    if need == 0 {
-        return true;
-    }
-    let Some(aligned) = aligned_size(need) else {
-        return false;
-    };
-    let mut rem = aligned.saturating_sub(CONTROL_RESERVE);
-    let mut fits = false;
-    let _ = sink.trailers_with(0, |probe| {
-        while rem > 0 {
-            let take = (rem - 8).min(PROBE_PAD.len());
-            probe.text(&PROBE_PAD[..take])?;
-            rem -= 8 + take;
-        }
-        fits = true;
-        Err(Full)
-    });
-    fits
-}
-
 pub(crate) trait Put: Sink + RecordPut<Full = Full> {
     // Returns whether `need` bytes fit in the sink without mutating committed records.
     fn has_room(&mut self, need: usize) -> bool;
@@ -129,7 +87,7 @@ pub(crate) trait Put: Sink + RecordPut<Full = Full> {
 impl Put for Wire<'_, '_> {
     #[inline]
     fn has_room(&mut self, need: usize) -> bool {
-        probe_has_room(self, need)
+        aligned_size(need).is_some_and(|n| self.room(n).is_ok())
     }
 }
 
