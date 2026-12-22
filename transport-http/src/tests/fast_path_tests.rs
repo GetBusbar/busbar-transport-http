@@ -2427,3 +2427,29 @@ fn golden_http11_host_cardinality_violations() {
         ],
     );
 }
+
+#[test]
+fn golden_small_requests_after_one_with_a_body_that_hyper_took() {
+    let ok = status(200, &[("content-length", "2")]);
+    let large = padded(9_000, 5_000);
+    let small = padded(300, 100);
+    for (name, parts) in [
+        ("large", vec![&large[..]]),
+        ("large split", vec![&large[..6_000], &large[6_000..]]),
+        ("small split", vec![&small[..250], &small[250..]]),
+    ] {
+        let mut script: Vec<(u64, Call)> = (2..).zip(parts.into_iter().map(ingest)).collect();
+        script.extend([
+            (10, emit(1, HEAD | BODY | END, 0, &[&ok, b"ok"])),
+            (11, Call::Timer),
+            (12, ingest(GET)),
+            (13, emit(2, HEAD | BODY | END, 0, &[&ok, b"ok"])),
+            (14, Call::Timer),
+            (15, ingest(&small)),
+            (16, emit(3, HEAD | BODY | END, 0, &[&ok, b"ok"])),
+            (17, Call::Timer),
+            (31 * SECOND, Call::Timer),
+        ]);
+        golden(name, "", false, &script);
+    }
+}
