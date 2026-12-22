@@ -658,3 +658,31 @@ fn the_wire_is_the_recorded_golden() {
         "the wire moved; this image answers:\n<<<GOLDEN\n{wire}GOLDEN>>>"
     );
 }
+
+fn taken(log: &str, step: &str) -> u32 {
+    let line = log
+        .lines()
+        .find(|line| line.starts_with(step))
+        .expect("the step ran");
+    let hex = line.rsplit(' ').next().expect("an answer");
+    let byte = |i: usize| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).expect("hex");
+    assert_eq!(u16::from_le_bytes([byte(0), byte(1)]), tp::tag::TAKEN);
+    u32::from_le_bytes([byte(8), byte(9), byte(10), byte(11)])
+}
+
+#[test]
+fn input_behind_an_unanswered_request_is_taken_only_up_to_the_held_bound() {
+    let flood = vec![b'F'; 600 * 1024];
+    let log = transport(
+        &busbar_transport_http::PLUGIN,
+        b"{}",
+        &[
+            Step::Begin(conn(tp::ROLE_SERVER, "")),
+            Step::Ingest(b"GET /a HTTP/1.1\r\nhost: t\r\n\r\n"),
+            Step::Ingest(&flood),
+            Step::Ingest(&flood),
+        ],
+    );
+    assert_eq!(taken(&log, "2.ingest "), 8192 + 4096 * 100);
+    assert_eq!(taken(&log, "3.ingest "), 0);
+}
