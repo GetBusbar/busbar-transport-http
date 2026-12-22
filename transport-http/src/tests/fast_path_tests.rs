@@ -2466,6 +2466,62 @@ fn golden_small_requests_after_one_with_a_body_that_hyper_took() {
 }
 
 #[test]
+fn names_that_differ_only_in_bit_five_of_a_symbol_group_linearly() {
+    let mut groups = crate::h1::NameGroups::default();
+    let mixed: [&[u8]; 8] = [
+        b"X-Abc", b"x-1", b"x-2", b"x-3", b"x-4", b"x-5", b"x-6", b"x-aBC",
+    ];
+    groups.build(mixed.len(), |i| mixed[i]);
+    assert_eq!(groups.firsts().count(), 7);
+    assert_eq!(groups.members(0).collect::<Vec<_>>(), [0, 7]);
+
+    // Every 7-byte name over `^` (0x5e) and `~` (0x7e).
+    let symbol = |bits: u8, k: usize| b'^' | (((bits >> k) & 1) << 5);
+    let names: Vec<[u8; 7]> = (0..128)
+        .map(|bits| std::array::from_fn(|k| symbol(bits, k)))
+        .collect();
+    let calls = std::cell::Cell::new(0usize);
+    groups.build(names.len(), |i| {
+        calls.set(calls.get() + 1);
+        &names[i][..]
+    });
+    assert_eq!(groups.firsts().count(), names.len());
+    assert!(
+        calls.get() <= names.len() * 4,
+        "expected linear field grouping visits, got {} for {} names",
+        calls.get(),
+        names.len()
+    );
+}
+
+#[test]
+fn the_first_date_of_a_thread_is_rendered_even_for_the_last_possible_second() {
+    // The date cache is per thread: a new thread starts with an empty one.
+    let head = std::thread::spawn(|| {
+        let mut dst = Vec::new();
+        crate::h1::encode_head(
+            &mut dst,
+            http::StatusCode::OK,
+            &crate::h1::RefusalLines,
+            &mut crate::h1::NameGroups::default(),
+            crate::h1::BodyLen::None,
+            false,
+            u64::MAX,
+        )
+        .expect("encoded");
+        dst
+    })
+    .join()
+    .expect("the encoding thread");
+    let text = String::from_utf8_lossy(&head);
+    assert!(!head.contains(&0), "{text:?}");
+    assert!(
+        text.contains("\r\ndate: Fri, 31 Dec 9999 23:59:59 GMT\r\n"),
+        "{text:?}"
+    );
+}
+
+#[test]
 fn the_date_mask_covers_only_a_generated_date() {
     let masked = |bytes: &[u8]| {
         let mut w = Reply::new();
