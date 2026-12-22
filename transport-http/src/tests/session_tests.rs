@@ -1047,6 +1047,97 @@ fn answer_200(s: &mut ServerSession, now: u64, stream: u64) -> Answer {
     all
 }
 
+fn json_post(len: usize) -> Vec<u8> {
+    let mut post = format!(
+        "POST /v1/chat HTTP/1.1\r\nhost: t\r\ncontent-type: application/json\r\ncontent-length: {len}\r\n\r\n"
+    )
+    .into_bytes();
+    let end = post.len() + len;
+    post.push(b'{');
+    post.resize(end - 1, b' ');
+    post.push(b'}');
+    post
+}
+
+#[test]
+fn a_json_post_hyper_took_returns_the_conn_to_the_fast_path() {
+    let cases: [(usize, &[usize]); 5] = [
+        (9_000, &[]),
+        (9_000, &[40]),
+        (9_000, &[5_000]),
+        (100, &[140]),
+        (40_000, &[16_384, 32_768]),
+    ];
+    for (len, cuts) in cases {
+        let post = json_post(len);
+        let end = post.len();
+        let mut s = accepted(1);
+        let mut told = Answer::new();
+        let (mut at, mut now) = (0, 2);
+        for &cut in cuts.iter().chain([&end]) {
+            told.extend(ingest(&mut s, now, &post[at..cut]));
+            at = cut;
+            now += 1;
+        }
+        assert_eq!(heads(&told), [(1, false)], "{len} {cuts:?}");
+        assert_eq!(count(&told, tag::STREAM_END), 1, "{len} {cuts:?}");
+        assert!(s.holders() > 1, "{len} {cuts:?}: hyper did not take it");
+        answer_200(&mut s, 10, 1);
+        assert_eq!(s.streams(), 0);
+        assert_eq!(heads(&ingest(&mut s, 11, GET_A)), [(2, true)]);
+        assert_eq!(s.holders(), 1, "{len} {cuts:?}: the conn stayed on hyper");
+    }
+}
+
+#[test]
+fn an_idle_conn_lets_go_of_hyper_after_a_request_with_a_body() {
+    let mut s = accepted(1);
+    ingest(&mut s, 2, &json_post(9_000));
+    answer_200(&mut s, 3, 1);
+    assert_eq!(idle(&mut s, 4), Answer::new());
+    assert_eq!(s.holders(), 1, "hyper's buffers outlived the idle notice");
+}
+
+#[test]
+fn a_head_begun_behind_a_body_is_never_let_go() {
+    let post = json_post(9_000);
+    for cut in 1..GET_B.len() {
+        let mut s = accepted(1);
+        ingest(&mut s, 2, &[&post[..], &GET_B[..cut]].concat());
+        answer_200(&mut s, 3, 1);
+        assert_eq!(idle(&mut s, 4), Answer::new());
+        assert!(s.holders() > 1, "a head part-read was let go at byte {cut}");
+        let rest = ingest(&mut s, 5, &GET_B[cut..]);
+        assert_eq!(heads(&rest), [(2, true)], "cut {cut}");
+    }
+}
+
+#[test]
+fn input_over_the_held_bound_stays_with_the_host_and_is_not_lost() {
+    let bound = crate::fast::HOLD_MAX;
+    let post = json_post(600_000);
+    let offer = |s: &mut ServerSession, now: u64, rest: &[u8]| {
+        let mut out = Reply::new();
+        s.ingest_bounded(now, rest, &mut out).expect("ingest");
+        read(&out)
+    };
+    let mut s = accepted(1);
+    ingest(&mut s, 2, GET_A);
+    let first = offer(&mut s, 3, &post);
+    assert_eq!(taken(&first), [len32(&post[..bound])]);
+    assert_eq!(taken(&offer(&mut s, 4, &post[bound..])), [0]);
+    let next = answer_200(&mut s, 5, 1);
+    let rest = offer(&mut s, 6, &post[bound..]);
+    assert_eq!(taken(&rest), [len32(&post[bound..])]);
+    let got: Vec<u8> = next
+        .iter()
+        .chain(&rest)
+        .filter(|(t, _)| *t == tag::STREAM_BODY)
+        .flat_map(|(_, body)| body[16..].iter().copied())
+        .collect();
+    assert!(got == post[post.len() - 600_000..], "held input was lost");
+}
+
 #[test]
 fn a_pipelined_pair_survives_an_idle_notice_while_the_first_is_open() {
     let mut s = accepted(1);

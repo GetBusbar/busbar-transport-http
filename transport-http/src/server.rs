@@ -21,10 +21,10 @@ use hyper::body::{Body as _, Incoming};
 use hyper::rt::{Read as _, Timer as _, Write as _};
 use zeroize::Zeroize;
 
-use crate::fast::{grow_wiped, Fast};
+use crate::fast::{grow_wiped, Fast, HOLD_MAX};
 use crate::hub::{
-    finish, Aborted, Call, Event, Hub, OutBody, OutQueue, Served, Sink, FIRST_STREAM, H2_SESSION,
-    RESET_PROTOCOL, RUN_BUDGET,
+    finish, put_taken, Aborted, Call, Event, Hub, OutBody, OutQueue, Served, Sink, FIRST_STREAM,
+    H2_SESSION, RESET_PROTOCOL, RUN_BUDGET,
 };
 use crate::{h1, invalid, wire, Put};
 
@@ -49,9 +49,7 @@ pub struct ServerSession {
     tail: Option<u32>,
     retired: Option<Retired>,
     fast: Fast,
-    // True once hyper may have grown its read buffer beyond `FIRST_READ`; keep it until idle so
-    // re-creating it doesn't shrink the read buffer and split subsequent large requests.
-    hyper_grows: bool,
+    framing: Framing,
     #[cfg(test)]
     force_hyper: bool,
 }
@@ -134,6 +132,55 @@ impl UpgradeCapture {
             self.leftover.put(&bytes[at..])?;
         }
         Ok(true)
+    }
+}
+
+// Counts what hyper was fed of one message: the bytes after the blank line that ends its head.
+// When that equals the length hyper decoded from the head, hyper's read buffer holds nothing more.
+#[derive(Default)]
+struct Framing {
+    // The stream this message must become; 0 never matches one.
+    stream: u64,
+    started: bool,
+    line_nonempty: bool,
+    past: Option<u64>,
+}
+
+impl Framing {
+    fn of(stream: u64) -> Self {
+        Framing {
+            stream,
+            started: false,
+            line_nonempty: false,
+            past: None,
+        }
+    }
+
+    fn put(&mut self, bytes: &[u8]) {
+        let mut rest = bytes;
+        while self.past.is_none() {
+            let Some((&byte, after)) = rest.split_first() else {
+                return;
+            };
+            rest = after;
+            match byte {
+                b'\n' if self.started && !self.line_nonempty => self.past = Some(0),
+                b'\n' => self.line_nonempty = false,
+                b'\r' => {}
+                _ => {
+                    self.started = true;
+                    self.line_nonempty = true;
+                }
+            }
+        }
+        if let Some(past) = self.past.as_mut() {
+            *past = past.saturating_add(rest.len() as u64);
+        }
+    }
+
+    fn whole(&self, framed: Option<(u64, u64)>) -> bool {
+        self.past
+            .is_some_and(|past| framed == Some((self.stream, past)))
     }
 }
 
@@ -555,6 +602,7 @@ impl hyper::service::Service<Request<Incoming>> for Accept {
         crate::hub::cost::walked_in(2);
         let parts = Box::new(parts);
         let wire_stream = body.wire_stream();
+        let length = body.size_hint().exact();
         let id = {
             let mut st = self.hub.lock();
             let asks = !served.upgrade.is_empty();
@@ -567,7 +615,11 @@ impl hyper::service::Service<Request<Incoming>> for Accept {
                     st.open_at(id, None, Some(served), u32::from(!end));
                     id
                 }
-                _ => st.open(None, Some(served), u32::from(!end)),
+                _ => {
+                    let id = st.open(None, Some(served), u32::from(!end));
+                    st.framed = length.map(|n| (id, n));
+                    id
+                }
             };
             if !asks || id != FIRST_STREAM {
                 st.recording = false;
@@ -774,7 +826,7 @@ impl ServerSession {
             tail: None,
             retired,
             fast,
-            hyper_grows: false,
+            framing: Framing::default(),
             #[cfg(test)]
             force_hyper: false,
         })
@@ -812,33 +864,39 @@ impl ServerSession {
         false
     }
 
-    // Retire idle HTTP/1.1 hyper tasks only when the last 4 bytes prove a clean message boundary
-    // (no unread bytes can sit past a fixed-length body).
-    fn retire(&mut self) -> bool {
-        if self.retired.is_some() || self.multiplex {
+    // Whether a live HTTP/1.1 hyper task holds no byte of the conn. A partial head inside hyper's own
+    // read buffer is invisible to `MemIo` and the hub, so the fed bytes must prove there is none:
+    // they end in a blank line (hyper would have parsed the head it ends), or they fill exactly the
+    // length hyper decoded.
+    fn between_messages(&self) -> bool {
+        if self.retired.is_some()
+            || self.multiplex
+            || self.hub.closing.load(Ordering::Acquire)
+            || !self.mio.is_settled()
+        {
             return false;
         }
-        let (since, http1, highest) = {
-            let mut st = self.hub.lock();
-            let carried = st.carried();
-            let whole = if carried {
-                self.tail == Some(HEAD_END)
-            } else {
-                self.tail.is_none()
-            };
-            if st.h2_server
-                || !st.quiet()
-                || !whole
-                || self.hub.closing.load(Ordering::Acquire)
-                || !self.mio.is_settled()
-            {
-                return false;
-            }
-            let timeout = u64::try_from(HEADER_READ_TIMEOUT.as_nanos()).unwrap_or(u64::MAX);
-            let since = self.mio.next_wake().map(|at| at.saturating_sub(timeout));
-            st.shrink();
-            (since, carried, st.highest())
+        let st = self.hub.lock();
+        let whole = if st.carried() {
+            self.tail == Some(HEAD_END) || self.framing.whole(st.framed)
+        } else {
+            self.tail.is_none()
         };
+        whole && !st.h2_server && st.quiet()
+    }
+
+    // Drop hyper's task and its buffers, and hand the conn back to the fast path.
+    fn retire(&mut self) -> bool {
+        if !self.between_messages() {
+            return false;
+        }
+        let (http1, highest) = {
+            let mut st = self.hub.lock();
+            st.shrink();
+            (st.carried(), st.highest())
+        };
+        let timeout = u64::try_from(HEADER_READ_TIMEOUT.as_nanos()).unwrap_or(u64::MAX);
+        let since = self.mio.next_wake().map(|at| at.saturating_sub(timeout));
         if http1 {
             self.raw = None;
         }
@@ -854,7 +912,7 @@ impl ServerSession {
     // Re-spawn hyper and poll once at `retired.since` so its header-read deadline does not drift.
     fn again(&mut self, retired: Retired) {
         debug_assert!(retired.since.is_none() || retired.http1);
-        self.hyper_grows = false;
+        self.framing = Framing::of(self.hub.lock().highest() + 1);
         serve(
             &mut self.mio,
             &self.hub,
@@ -882,17 +940,44 @@ impl ServerSession {
         Arc::strong_count(&self.hub)
     }
 
+    // Input bytes this session may take now. HTTP/2 is bounded by its own flow control.
+    fn room(&self) -> usize {
+        if self.fast_mode() {
+            return self.fast.room();
+        }
+        if self.multiplex || self.hub.lock().h2_server {
+            return usize::MAX;
+        }
+        HOLD_MAX.saturating_sub(self.mio.held())
+    }
+
+    // States TAKEN first, then ingests that much of `rx`; the rest stays with the host.
+    pub(crate) fn ingest_bounded(
+        &mut self,
+        now: u64,
+        rx: &[u8],
+        out: &mut impl Put,
+    ) -> Result<(), Fail> {
+        let taken = rx.len().min(self.room());
+        put_taken(out, taken)?;
+        if taken == 0 && !rx.is_empty() {
+            // An empty ingest means EOF, so a call that takes nothing only drives the session.
+            return self.timer(now, out);
+        }
+        self.ingest(now, &rx[..taken], out)
+    }
+
     pub(crate) fn ingest(
         &mut self,
         now: u64,
         bytes: &[u8],
         out: &mut impl Put,
     ) -> Result<(), Fail> {
-        if !self.multiplex && !self.forced_hyper() {
-            if self.retired.is_some() {
-                return self.fast_ingest(now, bytes, out);
-            }
-            if !self.hyper_grows && self.tail.is_none_or(|t| t == HEAD_END) {
+        if self.fast_mode() {
+            return self.fast_ingest(now, bytes, out);
+        }
+        if self.between_messages() {
+            if !self.forced_hyper() {
                 if let Some(req) = h1::parse_request_into(bytes, &mut self.fast.req_lines) {
                     if self.retire() {
                         self.read_tail(bytes);
@@ -900,6 +985,7 @@ impl ServerSession {
                     }
                 }
             }
+            self.framing = Framing::of(self.hub.lock().highest() + 1);
         }
         self.read_tail(bytes);
         self.hyper_ingest(now, bytes, false, false, Call::Ingest, out)
@@ -1024,10 +1110,13 @@ impl ServerSession {
         if let Some(retired) = self.retired.take() {
             self.again(retired);
         }
-        if fed || bytes.len() >= h1::FIRST_READ || !self.hub.lock().quiet() {
-            self.hyper_grows = true;
-        }
-        if !fed {
+        if fed {
+            // Spilled bytes were never counted, so only a blank line can prove the next boundary.
+            self.framing = Framing::default();
+        } else {
+            if !self.multiplex {
+                self.framing.put(bytes);
+            }
             self.mio.feed(bytes);
             if eof && !bytes.is_empty() {
                 self.mio.feed(&[]);

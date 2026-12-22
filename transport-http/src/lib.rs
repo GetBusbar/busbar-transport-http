@@ -262,12 +262,14 @@ impl Transport for Http {
         rx: &[u8],
         out: &mut Wire<'_, '_>,
     ) -> Result<(), Fail> {
-        // TAKEN must be the first record in every ingest answer; hyper consumes all of `rx`.
-        put_taken(out, rx.len())?;
         let now = cx.services().mono_ns();
         match s {
-            Session::Server(s) => s.ingest(now, rx, out),
-            Session::Client(s) => s.ingest(now, rx, out),
+            Session::Server(s) => s.ingest_bounded(now, rx, out),
+            Session::Client(s) => {
+                // A dialled session takes all of `rx`: the host closes it on unconsumed bytes.
+                put_taken(out, rx.len())?;
+                s.ingest(now, rx, out)
+            }
         }
     }
 
