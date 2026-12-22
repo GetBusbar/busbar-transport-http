@@ -38,12 +38,21 @@ fn scan(src: &str) -> Vec<(usize, String)> {
     let toks = tokens(src);
     let mut found = Vec::new();
     for i in 0..toks.len() {
-        if toks[i].1 == Tok::Word(ROOT.into()) && toks.get(i + 1).is_some_and(|t| t.1 == Tok::Path)
-        {
+        if toks[i].1 != Tok::Word(ROOT.into()) {
+            continue;
+        }
+        if toks.get(i + 1).is_some_and(|t| t.1 == Tok::Path) {
             walk_tree(&toks, i + 2, &mut vec![ROOT.to_owned()], &mut found);
+        } else if renamed(&toks, i) {
+            found.push((toks[i].0, format!("{ROOT} as")));
         }
     }
     found
+}
+
+// A renamed root would hide every path under the new name, so the rename itself is a finding.
+fn renamed(toks: &[(usize, Tok)], at: usize) -> bool {
+    matches!(toks.get(at + 1), Some((_, Tok::Word(word))) if word == "as")
 }
 
 fn walk_tree(
@@ -57,6 +66,8 @@ fn walk_tree(
             prefix.push(seg.clone());
             if banned(&prefix[1..]) {
                 found.push((*line, prefix.join("::")));
+            } else if prefix.len() == 2 && seg == "self" && renamed(toks, at) {
+                found.push((*line, format!("{ROOT}::self as")));
             }
             let end = if toks.get(at + 1).is_some_and(|t| t.1 == Tok::Path) {
                 walk_tree(toks, at + 2, prefix, found)
@@ -123,9 +134,15 @@ fn tokens(src: &str) -> Vec<(usize, Tok)> {
                     while chars.next_if_eq(&'#').is_some() {
                         hashes += 1;
                     }
-                    chars.next();
-                    skip_string(&mut chars, &mut line, hashes);
-                    continue;
+                    if chars.next_if_eq(&'"').is_some() {
+                        skip_string(&mut chars, &mut line, hashes);
+                        continue;
+                    }
+                    // `r#name` is a raw identifier: its word is the name.
+                    word.clear();
+                    while let Some(c) = chars.next_if(|c| c.is_alphanumeric() || *c == '_') {
+                        word.push(c);
+                    }
                 }
                 out.push((line, Tok::Word(word)));
             }
@@ -181,6 +198,26 @@ fn scan_dir(dir: &std::path::Path, found: &mut Vec<String>) {
             }
         }
     }
+}
+
+#[test]
+fn a_renamed_sdk_root_is_found() {
+    for src in [
+        "use busbar_plugin_sdk as sdk;\nuse sdk::wire::X;",
+        "use busbar_plugin_sdk::{self as sdk};\nuse sdk::ffi::Y;",
+        "extern crate busbar_plugin_sdk as sdk;\nuse sdk::records::Z;",
+    ] {
+        assert!(!scan(src).is_empty(), "the rename hid the path:\n{src}");
+    }
+    assert!(scan("use busbar_plugin_sdk::fail::Fail as F;").is_empty());
+}
+
+#[test]
+fn a_raw_identifier_does_not_hide_the_source_after_it() {
+    let raw_string = r##"const S: &str = r#"busbar_plugin_sdk::wire"#;"##;
+    assert!(scan(raw_string).is_empty());
+    let raw_identifier = "fn r#type() {}\nuse busbar_plugin_sdk::wire::X;";
+    assert!(!scan(raw_identifier).is_empty());
 }
 
 #[test]

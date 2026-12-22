@@ -51,7 +51,11 @@ fn emit(stream: u64, pieces: u32, arg: u32, blobs: &[&[u8]]) -> Call {
     )
 }
 
-// Mask 29-byte generated `date:` values so hyper and fast-path replies compare deterministically.
+// The date the tests give in a response head. It is never masked.
+const GIVEN_DATE: &str = "Mon, 01 Jan 2024 00:00:00 GMT";
+
+// Mask generated `date:` values so hyper and fast-path replies compare deterministically. A value
+// that is not a whole HTTP date, or that a test gave, is compared as it is.
 fn records(answer: &[u8]) -> Vec<(u16, Vec<u8>)> {
     Records::new(answer)
         .map(|rec| {
@@ -65,8 +69,18 @@ fn records(answer: &[u8]) -> Vec<(u16, Vec<u8>)> {
                 .map(|i| i + at)
             {
                 let from = i + needle.len();
-                let to = (from + 29).min(body.len());
-                body[from..to].fill(b'X');
+                let to = body[from..]
+                    .windows(2)
+                    .position(|w| w == b"\r\n")
+                    .map_or(body.len(), |n| from + n);
+                let generated = std::str::from_utf8(&body[from..to]).is_ok_and(|value| {
+                    value.len() == GIVEN_DATE.len()
+                        && value != GIVEN_DATE
+                        && httpdate::parse_http_date(value).is_ok()
+                });
+                if generated {
+                    body[from..to].fill(b'X');
+                }
                 at = to;
             }
             (rec.tag, body)
@@ -263,7 +277,7 @@ fn golden_lines_are_grouped_lowered_and_framing_lines_are_hypers() {
             ("x-b", "2"),
             ("x-a", "3"),
             ("Content-Type", "text/plain"),
-            ("date", "Mon, 01 Jan 2024 00:00:00 GMT"),
+            ("date", GIVEN_DATE),
             ("Content-Length", "2"),
             ("content-length", "2"),
         ],
@@ -1051,10 +1065,7 @@ fn framing_heads() -> Vec<(&'static str, Vec<u8>)> {
                 &[("transfer-encoding", "chunked"), ("trailer", "x-sum")],
             ),
         ),
-        (
-            "date given",
-            status(200, &[("date", "Mon, 01 Jan 2024 00:00:00 GMT")]),
-        ),
+        ("date given", status(200, &[("date", GIVEN_DATE)])),
         ("Date mixed", status(200, &[("Date", "x")])),
         ("date empty", status(200, &[("date", "")])),
         (
@@ -2452,4 +2463,79 @@ fn golden_small_requests_after_one_with_a_body_that_hyper_took() {
         ]);
         golden(name, "", false, &script);
     }
+}
+
+#[test]
+fn names_that_differ_only_in_bit_five_of_a_symbol_group_linearly() {
+    let mut groups = crate::h1::NameGroups::default();
+    let mixed: [&[u8]; 8] = [
+        b"X-Abc", b"x-1", b"x-2", b"x-3", b"x-4", b"x-5", b"x-6", b"x-aBC",
+    ];
+    groups.build(mixed.len(), |i| mixed[i]);
+    assert_eq!(groups.firsts().count(), 7);
+    assert_eq!(groups.members(0).collect::<Vec<_>>(), [0, 7]);
+
+    // Every 7-byte name over `^` (0x5e) and `~` (0x7e).
+    let symbol = |bits: u8, k: usize| b'^' | (((bits >> k) & 1) << 5);
+    let names: Vec<[u8; 7]> = (0..128)
+        .map(|bits| std::array::from_fn(|k| symbol(bits, k)))
+        .collect();
+    let calls = std::cell::Cell::new(0usize);
+    groups.build(names.len(), |i| {
+        calls.set(calls.get() + 1);
+        &names[i][..]
+    });
+    assert_eq!(groups.firsts().count(), names.len());
+    assert!(
+        calls.get() <= names.len() * 4,
+        "expected linear field grouping visits, got {} for {} names",
+        calls.get(),
+        names.len()
+    );
+}
+
+#[test]
+fn the_first_date_of_a_thread_is_rendered_even_for_the_last_possible_second() {
+    // The date cache is per thread: a new thread starts with an empty one.
+    let head = std::thread::spawn(|| {
+        let mut dst = Vec::new();
+        crate::h1::encode_head(
+            &mut dst,
+            http::StatusCode::OK,
+            &crate::h1::RefusalLines,
+            &mut crate::h1::NameGroups::default(),
+            crate::h1::BodyLen::None,
+            false,
+            u64::MAX,
+        )
+        .expect("encoded");
+        dst
+    })
+    .join()
+    .expect("the encoding thread");
+    let text = String::from_utf8_lossy(&head);
+    assert!(!head.contains(&0), "{text:?}");
+    assert!(
+        text.contains("\r\ndate: Fri, 31 Dec 9999 23:59:59 GMT\r\n"),
+        "{text:?}"
+    );
+}
+
+#[test]
+fn the_date_mask_covers_only_a_generated_date() {
+    let masked = |bytes: &[u8]| {
+        let mut w = Reply::new();
+        w.put(7, bytes).expect("fits");
+        records(w.as_bytes())
+    };
+    assert_ne!(
+        masked(b"\r\ndate: x\r\nx-a: 1\r\n\r\n"),
+        masked(b"\r\ndate: x\r\nx-a: 2\r\n\r\n"),
+        "the mask ran past a short value into the next line"
+    );
+    assert_ne!(
+        masked(b"\r\ndate: Mon, 01 Jan 2024 00:00:00 GMT\r\n\r\n"),
+        masked(b"\r\ndate: Tue, 22 Dec 2026 00:00:00 GMT\r\n\r\n"),
+        "the mask hid the date the engine gave"
+    );
 }

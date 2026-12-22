@@ -1387,6 +1387,86 @@ fake = '1'
     }
 }
 
+fn scan_refuses(source: &str) -> bool {
+    let root = scratch_workspace();
+    let path = root.0.join("x.rs");
+    fs::write(&path, source).unwrap();
+    let Err(error) = std::panic::catch_unwind(|| scan_source_file(&path)) else {
+        return false;
+    };
+    error
+        .downcast_ref::<String>()
+        .is_some_and(|message| message.contains("banned crate"))
+}
+
+fn assert_all_refused(sources: &[&str]) {
+    let missed: Vec<_> = sources.iter().filter(|s| !scan_refuses(s)).collect();
+    assert!(missed.is_empty(), "the source scan passed {missed:#?}");
+}
+
+#[test]
+fn a_tests_directory_under_src_is_scanned() {
+    let root = scratch_workspace();
+    let src = root.0.join("src");
+    fs::create_dir_all(src.join("tests")).unwrap();
+    fs::write(src.join("tests/x.rs"), "use ring::digest;\n").unwrap();
+    assert!(
+        std::panic::catch_unwind(|| scan_source_tree(&src)).is_err(),
+        "src/tests/x.rs names a banned crate and was not scanned"
+    );
+}
+
+#[test]
+fn literals_do_not_hide_the_code_around_them() {
+    assert_all_refused(&[
+        r#"fn f() { let q = '"'; ring::digest::digest(a, b); }"#,
+        "const S: &str = \"begin\nend\"; ring::digest::digest(a, b);\n",
+        "#[cfg(test)]\nmod t {\nconst C: char = '{';\n}\nuse ring::digest;\n",
+    ]);
+}
+
+#[test]
+fn raw_strings_and_block_comments_are_not_code() {
+    for source in [
+        r##"const S: &str = r#"ring::x "quoted" ring::y"#;"##,
+        "/* ring::x\n ring::y */\nfn f() {}\n",
+    ] {
+        assert!(!scan_refuses(source), "refused {source}");
+    }
+}
+
+#[test]
+fn a_test_only_item_hides_nothing_after_it() {
+    assert_all_refused(&[
+        "#[cfg(test)] mod t;\nuse ring::digest;\n",
+        "struct S {\n#[cfg(test)]\na: u8,\n}\nfn f() {\nring::digest::digest(a, b);\n}\n",
+    ]);
+    let gated = "#[cfg(test)]\nmod t {\nuse ring::digest;\n}\nfn f() {}\n";
+    assert!(!scan_refuses(gated), "refused {gated}");
+}
+
+#[test]
+fn a_bare_or_renamed_import_of_a_banned_crate_is_refused() {
+    assert_all_refused(&[
+        "use ring as r;\n",
+        "pub use sha2;\n",
+        "use {ring as r};\n",
+        "use {::ring::digest};\n",
+    ]);
+    assert!(!scan_refuses("use foo::ring as r;\n"));
+}
+
+#[test]
+fn a_leading_path_separator_names_an_external_crate() {
+    for code in [
+        "pub(super) use ::ring::digest;",
+        "let d = ::ring::digest::digest(a, b);",
+    ] {
+        assert!(find_banned_import_in_code(code).is_some(), "passed {code}");
+    }
+    assert_eq!(find_banned_import_in_code("foo::ring::x()"), None);
+}
+
 #[test]
 fn build_script_main_passes_for_workspace_package() {
     main();

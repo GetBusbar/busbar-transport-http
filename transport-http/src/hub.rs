@@ -523,6 +523,11 @@ impl State {
         self.highest > 0
     }
 
+    /// An outgoing body is still unfinished, so an HTTP/1 dial cannot take another request.
+    pub(crate) fn uploading(&self) -> bool {
+        self.streams.0.iter().any(|(_, s)| s.out.is_some())
+    }
+
     pub(crate) fn highest(&self) -> u64 {
         self.highest
     }
@@ -917,11 +922,11 @@ impl State {
         }
         if let Some(s) = self.streams.get_mut(&stream) {
             s.exchanged = true;
-            // HTTP/2 is full duplex. A completed response leaves its request body with the
-            // engine until END or RESET, including a cut after an upstream refusal. A failed
+            // A completed response leaves its request body with the engine until END or RESET,
+            // on HTTP/1 as on HTTP/2, including a cut after an upstream refusal. A failed
             // exchange errors its request body out instead of dropping it: a body found gone
-            // reads as a clean end, and a pipe polled before hyper's own cancel would then
-            // close a cut request with END_STREAM.
+            // reads as a clean end, and hyper would then finish a cut request with END_STREAM
+            // or the last chunk.
             if reset.is_some() {
                 if let Some(q) = s.out.as_mut() {
                     if q.reset.is_none() {
@@ -931,8 +936,6 @@ impl State {
                         w.wake();
                     }
                 }
-            } else if !self.h2 {
-                s.out = None;
             }
             if !s.wire.ended && !s.wire.handed {
                 s.wire.ended = true;

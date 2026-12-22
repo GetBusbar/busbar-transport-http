@@ -43,7 +43,7 @@ const DATE_LEN: usize = 29;
 const MAP_USABLE_MAX: usize = (1 << 15) - ((1 << 15) / 4);
 const NAME_LEN_MAX: usize = (1 << 16) - 1;
 // Matches `http::uri::PathAndQuery` MAX_LEN (`u16::MAX - 1`).
-const TARGET_MAX: usize = (u16::MAX - 1) as usize;
+pub(crate) const TARGET_MAX: usize = (u16::MAX - 1) as usize;
 
 // Returns `(offset, len)` of `part` within `whole`, saturating to all-ones on overflow.
 pub(crate) fn span<T>(whole: &[u8], part: &[u8]) -> (T, T)
@@ -205,6 +205,34 @@ pub(crate) fn field_value(value: &[u8]) -> bool {
     value.iter().all(|&b| FIELD_VALUE_LUT[usize::from(b)])
 }
 
+// Bytes of the RFC 9110 section 7.2 `Host` grammar (`uri-host [ ":" port ]`); empty is allowed.
+pub(crate) fn host_value(value: &[u8]) -> bool {
+    value.iter().all(|&b| {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'-' | b'.'
+                    | b'_'
+                    | b'~'
+                    | b'%'
+                    | b'!'
+                    | b'$'
+                    | b'&'
+                    | b'\''
+                    | b'('
+                    | b')'
+                    | b'*'
+                    | b'+'
+                    | b','
+                    | b';'
+                    | b'='
+                    | b':'
+                    | b'['
+                    | b']'
+            )
+    })
+}
+
 // Origin-form targets that `http::uri::PathAndQuery` accepts verbatim without re-encoding.
 pub(crate) fn plain_target(path: &[u8]) -> bool {
     path.len() <= TARGET_MAX
@@ -328,9 +356,10 @@ pub(crate) fn parse_request_into(bytes: &[u8], lines: &mut Vec<ReqLine>) -> Opti
                     return None;
                 }
                 seen_host = true;
-                if visible(value) {
-                    taken.host = Some(span(bytes, value));
+                if !host_value(value) {
+                    return None;
                 }
+                taken.host = Some(span(bytes, value));
             }
             6 if name.eq_ignore_ascii_case(b"expect") => return None,
             7 if name.eq_ignore_ascii_case(b"upgrade") => return None,
@@ -456,22 +485,29 @@ impl NameGroups {
     }
 }
 
+// Lowercase the ASCII letters `A..=Z` in all eight bytes; every other byte is unchanged.
+fn fold(w: u64) -> u64 {
+    let low = w & 0x7F7F_7F7F_7F7F_7F7F;
+    let from_a = low + 0x3F3F_3F3F_3F3F_3F3F;
+    let past_z = low + 0x2525_2525_2525_2525;
+    w | (((from_a ^ past_z) & !w & 0x8080_8080_8080_8080) >> 2)
+}
+
 /// Word-at-a-time case-folding 64-bit hash over an HTTP header field name.
 /// Equivalent ASCII-case names always hash identically; collisions are resolved by
 /// `eq_ignore_ascii_case` in [`NameGroups::build`].
 fn name_hash(name: &[u8]) -> u64 {
     const K: u64 = 0x9E37_79B9_7F4A_7C15;
-    const FOLD: u64 = 0x2020_2020_2020_2020;
     let mut h = name.len() as u64;
     let (chunks, rem) = name.as_chunks::<8>();
     for chunk in chunks {
-        let w = u64::from_le_bytes(*chunk) | FOLD;
+        let w = fold(u64::from_le_bytes(*chunk));
         h = (h.rotate_left(5) ^ w).wrapping_mul(K);
     }
     if !rem.is_empty() {
         let mut tail = [0u8; 8];
         tail[..rem.len()].copy_from_slice(rem);
-        h = (h.rotate_left(5) ^ (u64::from_le_bytes(tail) | FOLD)).wrapping_mul(K);
+        h = (h.rotate_left(5) ^ fold(u64::from_le_bytes(tail))).wrapping_mul(K);
     }
     h ^= h >> 30;
     h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -631,10 +667,12 @@ thread_local! {
 
 // Render cached IMF-fixdate from the host-supplied wall second so the plugin never reads OS clocks.
 fn date(dst: &mut Vec<u8>, second: u64) {
+    // Clamp before the lookup so no input can match the `u64::MAX` "nothing cached" key.
+    let second = second.min(LAST_DATE_SECOND);
     DATE.with(|cached| {
         let mut cached = cached.borrow_mut();
         if cached.0 != second {
-            let at = UNIX_EPOCH + Duration::from_secs(second.min(LAST_DATE_SECOND));
+            let at = UNIX_EPOCH + Duration::from_secs(second);
             let mut rendered = [0u8; DATE_LEN];
             let mut w = &mut rendered[..];
             let _ = write!(w, "{}", httpdate::HttpDate::from(at));

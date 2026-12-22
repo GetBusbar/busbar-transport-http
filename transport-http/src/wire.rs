@@ -21,11 +21,22 @@ fn lines_room(lines: &HeaderMap) -> usize {
         .sum()
 }
 
-/// RFC 9112 §3.2: an HTTP/1.1 request must carry exactly one `Host` header field.
-/// HTTP/1.0 and HTTP/2 have different authority rules and are not restricted here.
+/// RFC 9112 section 3.2: an HTTP/1 request never carries more than one `Host` field or one with
+/// an invalid value, and an HTTP/1.1 request must carry it.
+/// HTTP/2 has different authority rules and is not restricted here.
 pub(crate) fn valid_request_host(parts: &http::request::Parts) -> bool {
-    parts.version != http::Version::HTTP_11
-        || parts.headers.get_all(http::header::HOST).iter().count() == 1
+    if parts.version == http::Version::HTTP_2 {
+        return true;
+    }
+    let mut hosts = parts.headers.get_all(http::header::HOST).iter();
+    let first = hosts.next();
+    if hosts.next().is_some() {
+        return false;
+    }
+    match first {
+        Some(host) => crate::h1::host_value(host.as_bytes()),
+        None => parts.version != http::Version::HTTP_11,
+    }
 }
 
 fn request_line(parts: &http::request::Parts, tls: bool) -> (&str, Option<&str>, &str) {
@@ -209,6 +220,16 @@ pub(crate) struct RequestHead<'a> {
 // Placeholder byte for sealed slots; replaced with WIRE_SEALED before bytes leave the plugin.
 const FILLER: u8 = b'x';
 
+// Limit on the sealed header value bytes one request head may declare.
+const SEALED_VALUES_MAX: usize = 1 << 20;
+
+// Add a declared sealed value length to the head's running total; `None` once over the limit.
+pub(crate) fn sealed_total(total: usize, len: u32) -> Option<usize> {
+    total
+        .checked_add(usize::try_from(len).ok()?)
+        .filter(|&n| n <= SEALED_VALUES_MAX)
+}
+
 fn sealed<'a>(value: &Value<'a>) -> Result<(&'a [u8], u32), Fail> {
     value.sealed().ok_or_else(|| {
         invalid("a sealed head record is not a name length, a value length and a name")
@@ -234,6 +255,7 @@ pub(crate) fn read_request_head(bytes: &[u8], drop_host: bool) -> Result<Request
     let mut headers = HeaderMap::new();
     let mut sealed_queries = Vec::new();
     let mut saw_sealed_pair = false;
+    let mut sealed_bytes = 0;
     // Share one copy for all plain HeaderValues while keeping path/authority/scheme borrowed from `bytes`.
     let copy = bytes::Bytes::copy_from_slice(bytes);
     for (rec, kept) in Head::of(bytes).fields().zip(Head::of(&copy).fields()) {
@@ -264,6 +286,8 @@ pub(crate) fn read_request_head(bytes: &[u8], drop_host: bool) -> Result<Request
                         "a sealed header's name repeats a line already in the head",
                     ));
                 }
+                sealed_bytes = sealed_total(sealed_bytes, len)
+                    .ok_or_else(|| invalid("a sealed value is too long"))?;
                 let filler = vec![
                     FILLER;
                     usize::try_from(len)
@@ -345,24 +369,41 @@ pub(crate) fn read_request_head(bytes: &[u8], drop_host: bool) -> Result<Request
     })
 }
 
-// Appends sealed query fillers (`name=<filler>`) and returns `(offset, len)` spans in slot order.
-pub(crate) fn seal_target<'a>(
+// Appends sealed query fillers (`name=<filler>`) and returns `(offset, len)` spans in slot order,
+// or `None` before the target would grow past the length an HTTP target can have.
+pub(crate) fn try_seal_target<'a>(
     target: &mut Vec<u8>,
     queries: impl ExactSizeIterator<Item = (&'a [u8], u32)>,
-) -> Vec<(u32, u32)> {
+) -> Option<Vec<(u32, u32)>> {
     if queries.len() == 0 {
-        return Vec::new();
+        return Some(Vec::new());
     }
     let mut spans = Vec::with_capacity(queries.len());
     let mut has_query = target.contains(&b'?');
     for (name, len) in queries {
+        // Two separators: `?` or `&` before the name, `=` after it.
+        let end = target
+            .len()
+            .checked_add(name.len())?
+            .checked_add(2)?
+            .checked_add(usize::try_from(len).ok()?)?;
+        if end > crate::h1::TARGET_MAX {
+            return None;
+        }
         target.push(if has_query { b'&' } else { b'?' });
         has_query = true;
         target.extend_from_slice(name);
         target.push(b'=');
-        let at = u32::try_from(target.len()).unwrap_or(u32::MAX);
-        target.resize(target.len() + len as usize, FILLER);
-        spans.push((at, len));
+        spans.push((u32::try_from(target.len()).ok()?, len));
+        target.resize(end, FILLER);
     }
-    spans
+    Some(spans)
+}
+
+#[cfg(test)]
+pub(crate) fn seal_target<'a>(
+    target: &mut Vec<u8>,
+    queries: impl ExactSizeIterator<Item = (&'a [u8], u32)>,
+) -> Vec<(u32, u32)> {
+    try_seal_target(target, queries).unwrap_or_default()
 }

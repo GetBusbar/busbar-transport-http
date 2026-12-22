@@ -62,6 +62,7 @@ fn read_request(
     queries.clear();
     let (mut method, mut path, mut authority, mut body_len) = (None, None, None, None);
     let mut saw_sealed_pair = false;
+    let mut sealed_bytes = 0;
     for rec in Head::of(bytes).fields() {
         let rec = rec.ok()?;
         match rec.name {
@@ -80,6 +81,7 @@ fn read_request(
                 if !h1::field_name(name) || lines.len() >= LINES_MAX {
                     return None;
                 }
+                sealed_bytes = wire::sealed_total(sealed_bytes, len)?;
                 lines.push(Line {
                     name: span(bytes, name),
                     value: (0, 0),
@@ -152,6 +154,15 @@ struct Chunked {
     ext: u64,
     trailers: Option<Vec<u8>>,
     count: usize,
+}
+
+// Wipe trailer bytes left by a failed, timed out or reset exchange.
+impl Drop for Chunked {
+    fn drop(&mut self) {
+        if let Some(trailers) = &mut self.trailers {
+            trailers.zeroize();
+        }
+    }
 }
 
 enum Dec {
@@ -944,7 +955,7 @@ impl Dial {
                     .queries
                     .iter()
                     .map(|(name, len)| (at(head, *name), *len));
-                let spans = wire::seal_target(target, queries);
+                let spans = wire::try_seal_target(target, queries)?;
                 (target.as_slice(), spans)
             }
         };

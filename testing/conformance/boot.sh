@@ -4,12 +4,12 @@
 # the subject's cases only; the controls are ours and reported as control health (busbar-release !1078, ruling #39.2).
 # Never builds. In: BUSBAR_CONFORMANCE_SUBJECT[_PLUGIN][_SHA256], BUSBAR_CONFORMANCE_PLUGINS_DIR, optional CLIENT_CA.
 # Out: W PORT NAME SERVED (BOOT_DEFER=1: none booted), and the functions below.
-: "${CONFORMANCE_OUT:?}" "${BUSBAR_CONFORMANCE_SUBJECT:?no shipped subject staged: not run}" "${BUSBAR_CONFORMANCE_SUBJECT_PLUGIN:?no candidate pack staged: not run}"
+: "${CONFORMANCE_OUT:?}" "${BUSBAR_CONFORMANCE_SUBJECT:?no shipped subject staged: not run}" "${BUSBAR_CONFORMANCE_SUBJECT_PLUGIN:?no candidate pack staged: not run}" "${BUSBAR_CONFORMANCE_SUBJECT_SHA256:?}" "${BUSBAR_CONFORMANCE_SUBJECT_PLUGIN_SHA256:?}"
 W=$(mktemp -d); PIDS=(); CLEAN=("$W")
 cleanup() { local p; for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null; done; rm -rf "${CLEAN[@]}"; }
 trap cleanup EXIT
 mkdir -p "$W/plugins" "$CONFORMANCE_OUT/upstream" "$CONFORMANCE_OUT/legs"
-printf '%s  %s\n%s  %s\n' "$BUSBAR_CONFORMANCE_SUBJECT_SHA256" "$BUSBAR_CONFORMANCE_SUBJECT" "$BUSBAR_CONFORMANCE_SUBJECT_PLUGIN_SHA256" "$BUSBAR_CONFORMANCE_SUBJECT_PLUGIN" | sha256sum -c --quiet || exit 1
+for _s in "$BUSBAR_CONFORMANCE_SUBJECT_SHA256" "$BUSBAR_CONFORMANCE_SUBJECT_PLUGIN_SHA256"; do case "$_s" in *[!0-9a-fA-F]*|"") exit 1;; esac; [ "${#_s}" -eq 64 ] || exit 1; done; printf '%s  %s\n%s  %s\n' "$BUSBAR_CONFORMANCE_SUBJECT_SHA256" "$BUSBAR_CONFORMANCE_SUBJECT" "$BUSBAR_CONFORMANCE_SUBJECT_PLUGIN_SHA256" "$BUSBAR_CONFORMANCE_SUBJECT_PLUGIN" | sha256sum -c - >/dev/null 2>&1 || exit 1
 cp "$BUSBAR_CONFORMANCE_SUBJECT_PLUGIN" "${BUSBAR_CONFORMANCE_PLUGINS_DIR:?}"/*.tar.gz "$W/plugins/" || exit 1
 
 # The lab server name. Every leg (subject and controls) serves the same lab certificate under it. It is a name in our own

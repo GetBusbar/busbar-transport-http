@@ -2262,3 +2262,58 @@ fn status_205_reset_content_transmits_no_body() {
         }
     }
 }
+
+#[test]
+fn an_early_h1_response_leaves_the_request_body_open_until_its_end() {
+    let (mut s, mut wire) = open_post(tight(), "http/1.1", None);
+    let first = emit_to(&mut s, 4, E_BODY, b"ab").expect("the first piece");
+    wire.extend(written(&first));
+    wire.extend(written(&timer_at(&mut s, 5)));
+    let mut out = Reply::new();
+    s.ingest(
+        6,
+        b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok",
+        &mut out,
+    )
+    .expect("ingest");
+    wire.extend(written(&read(&out)));
+    wire.extend(written(&timer_at(&mut s, 7)));
+    assert!(
+        !wire.ends_with(b"0\r\n\r\n"),
+        "an unfinished request body was completed: {:?}",
+        String::from_utf8_lossy(&wire)
+    );
+    let second = emit_to(&mut s, 8, E_BODY, b"cd").expect("the second piece");
+    wire.extend(written(&second));
+    let end = emit_to(&mut s, 9, E_END, b"").expect("the end");
+    wire.extend(written(&end));
+    wire.extend(written(&timer_at(&mut s, 10)));
+    assert!(
+        wire.ends_with(b"2\r\ncd\r\n0\r\n\r\n"),
+        "the rest of the request body was lost: {:?}",
+        String::from_utf8_lossy(&wire)
+    );
+}
+
+// RFC 9112 section 3.2
+#[test]
+fn an_invalid_host_value_gets_400_and_closes() {
+    for hyper in [false, true] {
+        let mut s = accepted(1);
+        if hyper {
+            s = s.hyper_only();
+        }
+        let answer = ingest(&mut s, 2, b"GET /x HTTP/1.1\r\nhost: caf\xe9\r\n\r\n");
+        let wire = written(&answer);
+        assert!(
+            heads(&answer).is_empty(),
+            "hyper={hyper}: an invalid Host must not open a stream: {answer:?}"
+        );
+        assert!(
+            wire.starts_with(b"HTTP/1.1 400 Bad Request\r\n"),
+            "hyper={hyper}: expected 400 Bad Request, got {:?}",
+            String::from_utf8_lossy(&wire)
+        );
+        assert_eq!(count(&answer, tag::CLOSE), 1, "hyper={hyper}: {answer:?}");
+    }
+}

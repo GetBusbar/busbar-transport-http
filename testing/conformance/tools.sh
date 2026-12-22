@@ -173,7 +173,11 @@ try:
             marker = entry / ".lease"
             if marker.is_symlink() or not marker.is_file():
                 continue
-            with marker.open("r+") as lease:
+            try:
+                lease = marker.open("r+")
+            except FileNotFoundError:
+                continue
+            with lease:
                 try:
                     fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:

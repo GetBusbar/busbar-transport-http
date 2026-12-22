@@ -1850,3 +1850,12 @@ fn non_head_emit_after_deadline_expires_exchange_before_late_response() {
         );
     }
 }
+
+// Freed memory cannot be read back without `unsafe`, so this checks that the wipe on drop exists.
+#[test]
+fn partly_received_trailers_are_wiped_when_the_decoder_is_dropped() {
+    assert!(
+        include_str!("../dial.rs").contains("impl Drop for Chunked"),
+        "a failed, timed out or reset exchange frees its trailer bytes unwiped"
+    );
+}

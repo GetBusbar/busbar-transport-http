@@ -326,3 +326,48 @@ fn http11_host_cardinality_requires_exactly_one_host() {
         .unwrap();
     assert!(valid_request_host(&parts(h2_no_host)));
 }
+
+// RFC 9112 section 3.2: only the missing-Host rule is limited to HTTP/1.1.
+#[test]
+fn http10_duplicate_host_is_invalid() {
+    let duplicate = http::Request::builder()
+        .version(http::Version::HTTP_10)
+        .uri("/")
+        .header("host", "a.example")
+        .header("host", "b.example")
+        .body(())
+        .unwrap();
+    assert!(!valid_request_host(&parts(duplicate)));
+}
+
+#[test]
+fn a_host_value_outside_the_host_grammar_is_invalid() {
+    let obs_text = http::Request::builder()
+        .version(http::Version::HTTP_11)
+        .uri("/")
+        .header(
+            "host",
+            http::HeaderValue::from_bytes(b"caf\xe9").expect("a field value"),
+        )
+        .body(())
+        .unwrap();
+    assert!(!valid_request_host(&parts(obs_text)));
+}
+
+#[test]
+fn a_sealed_header_length_over_the_limit_is_refused() {
+    let record = sealed_record(b"x-api-key", (1 << 20) + 1);
+    let head = sealed_head(&[(generic::H_SEALED_PAIR, record)]);
+    assert!(read_request_head(head.as_bytes(), false).is_err());
+}
+
+#[test]
+fn a_sealed_query_never_grows_the_target_past_its_limit() {
+    let mut target = b"/x".to_vec();
+    let _ = crate::wire::seal_target(&mut target, [(&b"key"[..], 1u32 << 20)].into_iter());
+    assert!(
+        target.len() <= 65_534,
+        "the target grew to {} bytes",
+        target.len()
+    );
+}
