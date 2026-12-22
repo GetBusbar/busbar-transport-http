@@ -61,15 +61,16 @@ fn request_head_record_size_matches_encoded_bytes() {
           body",
     ];
     let mut groups = crate::h1::NameGroups::default();
+    let mut lines = Vec::new();
     for &raw in cases {
-        let req = crate::h1::parse_request(raw).expect("fast-path request");
+        let req = crate::h1::parse_request_into(raw, &mut lines).expect("fast-path request");
         for tls in [false, true] {
             let mut out = Reply::new();
             out.head_with(1, req.body(raw).is_empty(), |n| {
-                req.write(raw, tls, &mut groups, n)
+                req.write(raw, &lines, tls, &mut groups, n)
             })
             .unwrap();
-            assert_eq!(req.head_record_size(raw), Some(out.len()));
+            assert_eq!(req.head_record_size(raw, &lines), Some(out.len()));
         }
     }
 
@@ -190,4 +191,54 @@ fn h1_has_token_and_chunked_handle_commas_and_case() {
     assert!(crate::h1::is_chunked(b"chunked"));
     assert!(crate::h1::is_chunked(b"gzip, Chunked "));
     assert!(!crate::h1::is_chunked(b"chunked, gzip"));
+}
+
+#[test]
+fn name_groups_small_linear_path_preserves_order_and_case_duplicates() {
+    let names: &[&[u8]] = &[
+        b"Host",
+        b"X-Dup",
+        b"content-type",
+        b"x-dup",
+        b"Accept",
+        b"X-DUP",
+    ];
+    let mut groups = crate::h1::NameGroups::default();
+    groups.build(names.len(), |i| names[i]);
+    let actual: Vec<Vec<usize>> = groups
+        .firsts()
+        .map(|first| groups.members(first).collect())
+        .collect();
+    assert_eq!(actual, vec![vec![0], vec![1, 3, 5], vec![2], vec![4]]);
+}
+
+#[test]
+fn parse_request_into_length_switch_rejects_and_reuses_buffer() {
+    let mut lines = Vec::new();
+    let ok = b"POST /v1/chat/completions HTTP/1.1\r\nHost: api.test\r\nTE: trailers\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
+    let req = crate::h1::parse_request_into(ok, &mut lines).expect("valid fast request");
+    assert!(req.te_trailers);
+    assert_eq!(lines.len(), 4);
+    assert_eq!(req.body(ok), b"{}");
+
+    for rejected in [
+        &b"GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n"[..],
+        &b"GET / HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\n\r\n"[..],
+        &b"GET / HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\n\r\n"[..],
+        &b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"[..],
+        &b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n"[..],
+        &b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\na"[..],
+    ] {
+        assert!(
+            crate::h1::parse_request_into(rejected, &mut lines).is_none(),
+            "expected fallback for {:?}",
+            String::from_utf8_lossy(rejected)
+        );
+    }
+
+    // Reusing `lines` after a fallback parses a subsequent small request cleanly.
+    let small = b"GET /health HTTP/1.1\r\nHost: a\r\n\r\n";
+    let req2 = crate::h1::parse_request_into(small, &mut lines).expect("reused buffer request");
+    assert!(!req2.te_trailers);
+    assert_eq!(lines.len(), 1);
 }
