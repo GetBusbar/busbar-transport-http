@@ -498,6 +498,8 @@ pub(crate) struct State {
     ends: Vec<WireEnd>,
     pub(crate) over: bool,
     pub(crate) recording: bool,
+    // The newest HTTP/1 request hyper parsed and its exact body length; `None` when chunked.
+    pub(crate) framed: Option<(u64, u64)>,
     conn: Option<Waker>,
     h2_driver: Option<H2Handle>,
     pub(crate) sender: Option<Sender>,
@@ -1084,6 +1086,7 @@ impl Hub {
                 ends: Vec::new(),
                 over: false,
                 recording: true,
+                framed: None,
                 conn: None,
                 h2_driver: None,
                 sender: None,

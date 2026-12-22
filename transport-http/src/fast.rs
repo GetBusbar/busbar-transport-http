@@ -268,7 +268,17 @@ impl Fast {
         self.mio_dirty
     }
 
+    // Input bytes this path may still take while a message is in flight.
+    pub(crate) fn room(&self) -> usize {
+        if self.piped {
+            0
+        } else {
+            HOLD_MAX.saturating_sub(self.pending.len())
+        }
+    }
+
     // Buffer pipelined bytes up to `HOLD_MAX`; overflow spills into `MemIo` for hyper handover.
+    // `ServerSession::ingest_bounded` never offers more than `room`.
     pub(crate) fn hold(&mut self, mio: &mut MemIo, bytes: &[u8]) {
         if !self.piped && self.pending.len().saturating_add(bytes.len()) <= HOLD_MAX {
             grow_wiped(&mut self.pending, bytes.len());
