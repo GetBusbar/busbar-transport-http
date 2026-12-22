@@ -893,7 +893,7 @@ impl ServerSession {
                 return self.fast_ingest(now, bytes, out);
             }
             if !self.hyper_grows && self.tail.is_none_or(|t| t == HEAD_END) {
-                if let Some(req) = h1::parse_request(bytes) {
+                if let Some(req) = h1::parse_request_into(bytes, &mut self.fast.req_lines) {
                     if self.retire() {
                         self.read_tail(bytes);
                         return self.fast_take(now, bytes, &req, out, Call::Ingest);
@@ -933,7 +933,7 @@ impl ServerSession {
             f.over = true;
             return f.finish(&mut self.mio, out, now, Call::Ingest);
         }
-        match h1::parse_request(bytes) {
+        match h1::parse_request_into(bytes, &mut self.fast.req_lines) {
             Some(req) => self.fast_take(now, bytes, &req, out, Call::Ingest),
             None => self.fall_back(now, bytes, false, false, Call::Ingest, out),
         }
@@ -970,7 +970,7 @@ impl ServerSession {
             return self.fall_back(now, &[], eof, true, call, out);
         }
         let read = self.fast.take_pending();
-        let answer = match h1::parse_request(&read) {
+        let answer = match h1::parse_request_into(&read, &mut self.fast.req_lines) {
             Some(req) => self.fast_take(now, &read, &req, out, call),
             None => self.fall_back(now, &read, eof, false, call, out),
         };

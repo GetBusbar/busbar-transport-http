@@ -218,6 +218,52 @@ impl Plugin for Http {
     }
 }
 
+const WALL_CACHE_NS: u64 = 100_000_000;
+
+thread_local! {
+    static WALL_CACHE: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+#[inline]
+fn cached_wall_s_with(now_ns: u64, fetch: impl FnOnce() -> u64) -> u64 {
+    if now_ns == 0 {
+        return fetch();
+    }
+    WALL_CACHE.with(|cell| {
+        let (last_mono, last_wall) = cell.get();
+        if last_mono != 0 && now_ns >= last_mono && now_ns - last_mono < WALL_CACHE_NS {
+            return last_wall;
+        }
+        let wall = fetch();
+        cell.set((now_ns, wall));
+        wall
+    })
+}
+
+#[inline]
+fn cached_wall_s(cx: Ctx<'_>, now_ns: u64) -> u64 {
+    cached_wall_s_with(now_ns, || cx.services().now_s())
+}
+
+#[cfg(test)]
+#[test]
+fn cached_wall_s_reuses_within_100ms_and_refreshes_on_expiry_zero_or_rollback() {
+    let calls = std::cell::Cell::new(0u64);
+    let next = || {
+        let n = calls.get() + 1;
+        calls.set(n);
+        1_700_000_000 + n
+    };
+    WALL_CACHE.with(|c| c.set((0, 0)));
+    assert_eq!(cached_wall_s_with(0, next), 1_700_000_001);
+    assert_eq!(cached_wall_s_with(1_000_000_000, next), 1_700_000_002);
+    assert_eq!(cached_wall_s_with(1_050_000_000, next), 1_700_000_002);
+    assert_eq!(calls.get(), 2);
+    assert_eq!(cached_wall_s_with(1_100_000_000, next), 1_700_000_003);
+    assert_eq!(cached_wall_s_with(500_000_000, next), 1_700_000_004);
+    assert_eq!(calls.get(), 4);
+}
+
 impl Transport for Http {
     type Session = Session;
 
@@ -281,7 +327,7 @@ impl Transport for Http {
         match s {
             Session::Server(s) => {
                 if e.pieces & (piece::HEAD | piece::END | piece::REFUSE) != 0 {
-                    s.wall(cx.services().now_s());
+                    s.wall(cached_wall_s(cx, now));
                 }
                 s.emit(now, e.stream, e.pieces, args, &lent[..n], out)
             }

@@ -212,12 +212,12 @@ pub(crate) fn plain_target(path: &[u8]) -> bool {
         && path.iter().all(|&b| PLAIN_TARGET_LUT[usize::from(b)])
 }
 
+pub(crate) type ReqLine = ((u16, u16), (u16, u16));
+
 pub(crate) struct Request {
     method: (u16, u16),
     path: (u16, u16),
     host: Option<(u16, u16)>,
-    lines: [((u16, u16), (u16, u16)); MAX_LINES],
-    n: usize,
     head_len: usize,
     pub(crate) head_method: bool,
     pub(crate) te_trailers: bool,
@@ -232,6 +232,7 @@ impl Request {
     pub(crate) fn write(
         &self,
         bytes: &[u8],
+        lines: &[ReqLine],
         tls: bool,
         groups: &mut NameGroups,
         w: &mut impl HeadWrite,
@@ -242,11 +243,10 @@ impl Request {
             w.authority(ascii(at(bytes, host)))?;
         }
         w.scheme(if tls { "https" } else { "http" })?;
-        let lines = &self.lines[..self.n];
         groups.build(lines.len(), |i| at(bytes, lines[i].0));
         for first in groups.firsts() {
             let name = at(bytes, lines[first].0);
-            if name.eq_ignore_ascii_case(b"host") {
+            if name.len() == 4 && name.eq_ignore_ascii_case(b"host") {
                 continue;
             }
             let mut lowered = [0u8; NAME_MAX];
@@ -262,7 +262,7 @@ impl Request {
     }
 
     // Exact STREAM_HEAD byte length so capacity probes avoid double-encoding.
-    pub(crate) fn head_record_size(&self, bytes: &[u8]) -> Option<usize> {
+    pub(crate) fn head_record_size(&self, bytes: &[u8], lines: &[ReqLine]) -> Option<usize> {
         // STREAM_HEAD outer header (8) + StreamHead prefix (16) + H_SCHEME ("http"/"https", both 16).
         let mut total = 24usize
             .checked_add(HeadBuf::room(usize::from(self.method.1))?)?
@@ -271,7 +271,7 @@ impl Request {
         if let Some((_, len)) = self.host {
             total = total.checked_add(HeadBuf::room(usize::from(len))?)?;
         }
-        for &(name, value) in &self.lines[..self.n] {
+        for &(name, value) in lines {
             if name.1 == 4 && at(bytes, name).eq_ignore_ascii_case(b"host") {
                 continue;
             }
@@ -284,8 +284,10 @@ impl Request {
     }
 }
 
-// Parse a single complete keep-alive HTTP/1.1 request; returns `None` to fall back to hyper.
-pub(crate) fn parse_request(bytes: &[u8]) -> Option<Request> {
+// Parse a single complete keep-alive HTTP/1.1 request into a caller-reused header span buffer;
+// returns `None` to fall back to hyper.
+pub(crate) fn parse_request_into(bytes: &[u8], lines: &mut Vec<ReqLine>) -> Option<Request> {
+    lines.clear();
     if bytes.is_empty() || bytes.len() >= FIRST_READ || matches!(bytes[0], b'\r' | b'\n') {
         return None;
     }
@@ -304,8 +306,6 @@ pub(crate) fn parse_request(bytes: &[u8]) -> Option<Request> {
         method: span(bytes, method.as_bytes()),
         path: span(bytes, path.as_bytes()),
         host: None,
-        lines: [((0, 0), (0, 0)); MAX_LINES],
-        n: 0,
         head_len,
         head_method: method == "HEAD",
         te_trailers: false,
@@ -317,33 +317,38 @@ pub(crate) fn parse_request(bytes: &[u8]) -> Option<Request> {
         if name.len() > NAME_MAX || !name.iter().all(|&b| FAST_NAME_LUT[usize::from(b)]) {
             return None;
         }
-        let is = |want: &str| name.eq_ignore_ascii_case(want.as_bytes());
-        if is("transfer-encoding") || is("upgrade") || is("expect") {
-            return None;
-        }
-        if is("connection") && has_token(value, "close") {
-            return None;
-        }
-        if is("content-length") {
-            if length.is_some() {
-                return None;
+        match name.len() {
+            2 if name.eq_ignore_ascii_case(b"te") => {
+                if has_token(value, "trailers") {
+                    taken.te_trailers = true;
+                }
             }
-            length = Some(from_digits(value)?);
-        }
-        if is("te") && has_token(value, "trailers") {
-            taken.te_trailers = true;
-        }
-        if is("host") {
-            if seen_host {
-                return None;
+            4 if name.eq_ignore_ascii_case(b"host") => {
+                if seen_host {
+                    return None;
+                }
+                seen_host = true;
+                if visible(value) {
+                    taken.host = Some(span(bytes, value));
+                }
             }
-            seen_host = true;
-            if visible(value) {
-                taken.host = Some(span(bytes, value));
+            6 if name.eq_ignore_ascii_case(b"expect") => return None,
+            7 if name.eq_ignore_ascii_case(b"upgrade") => return None,
+            10 if name.eq_ignore_ascii_case(b"connection") => {
+                if has_token(value, "close") {
+                    return None;
+                }
             }
+            14 if name.eq_ignore_ascii_case(b"content-length") => {
+                if length.is_some() {
+                    return None;
+                }
+                length = Some(from_digits(value)?);
+            }
+            17 if name.eq_ignore_ascii_case(b"transfer-encoding") => return None,
+            _ => {}
         }
-        taken.lines[taken.n] = (span(bytes, name), span(bytes, value));
-        taken.n += 1;
+        lines.push((span(bytes, name), span(bytes, value)));
     }
     if !seen_host {
         return None;
@@ -392,6 +397,7 @@ impl NameGroups {
     }
 
     pub(crate) fn build<'a>(&mut self, n: usize, name_at: impl Fn(usize) -> &'a [u8]) {
+        const SMALL_LINEAR_MAX: usize = 6;
         self.heads.clear();
         self.next.clear();
         if n == 0 {
@@ -403,6 +409,26 @@ impl NameGroups {
             return;
         }
         self.next.resize(n, GROUP_NONE);
+        if n <= SMALL_LINEAR_MAX {
+            for i in 0..n {
+                let name = name_at(i);
+                let mut found = None;
+                for j in 0..self.heads.len() {
+                    if name_at(self.heads[j].0 as usize).eq_ignore_ascii_case(name) {
+                        found = Some(j);
+                        break;
+                    }
+                }
+                if let Some(j) = found {
+                    let last = &mut self.heads[j].1;
+                    self.next[*last as usize] = i as u32;
+                    *last = i as u32;
+                } else {
+                    self.heads.push((i as u32, i as u32));
+                }
+            }
+            return;
+        }
         let cap = n.saturating_mul(2).max(16).next_power_of_two();
         self.buckets.clear();
         self.buckets.resize(cap, GROUP_NONE);
