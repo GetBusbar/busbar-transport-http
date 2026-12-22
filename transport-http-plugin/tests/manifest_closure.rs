@@ -17,7 +17,12 @@ fn git_urls(text: &str) -> Vec<String> {
             if before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
                 continue;
             }
-            let Some(rest) = line[from..].trim_start().strip_prefix('=') else {
+            // A quoted key closes with the quote it opened with.
+            let key_end = match before {
+                Some(quote @ ('"' | '\'')) => line[from..].strip_prefix(quote),
+                _ => Some(&line[from..]),
+            };
+            let Some(rest) = key_end.and_then(|rest| rest.trim_start().strip_prefix('=')) else {
                 continue;
             };
             let rest = rest.trim_start();
@@ -50,6 +55,14 @@ fn a_git_url_is_found_in_every_spelling_of_the_key() {
             "https://h/d.git"
         ]
     );
+}
+
+#[test]
+fn a_git_url_is_found_under_a_quoted_key() {
+    let text = "g = { \"git\" = \"https://h/g.git\" }\n\
+        h = { 'git' = 'https://h/h.git' }\n\
+        i = { \"xgit\" = \"https://h/i.git\" }\n";
+    assert_eq!(git_urls(text), ["https://h/g.git", "https://h/h.git"]);
 }
 
 fn repo_name(url: &str) -> &str {
