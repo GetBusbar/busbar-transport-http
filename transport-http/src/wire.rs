@@ -215,6 +215,13 @@ fn sealed<'a>(value: &Value<'a>) -> Result<(&'a [u8], u32), Fail> {
     })
 }
 
+pub(crate) fn valid_sealed_query_name(name: &[u8]) -> bool {
+    !name.is_empty()
+        && name
+            .iter()
+            .all(|&b| b > 0x20 && b < 0x7f && !matches!(b, b'#' | b'&' | b'=' | b'?'))
+}
+
 // When `drop_host` is set (HTTP/2), skip inserting `host` into `headers` rather than removing it
 // afterward, because `HeaderMap::remove` swaps the last bucket and would reorder sealed slots.
 pub(crate) fn read_request_head(bytes: &[u8], drop_host: bool) -> Result<RequestHead<'_>, Fail> {
@@ -239,7 +246,13 @@ pub(crate) fn read_request_head(bytes: &[u8], drop_host: bool) -> Result<Request
                         "a sealed query value is declared after a sealed header value",
                     ));
                 }
-                sealed_queries.push(sealed(&rec.value)?);
+                let (name, len) = sealed(&rec.value)?;
+                if !valid_sealed_query_name(name) {
+                    return Err(invalid(
+                        "a sealed query's name holds a byte a query parameter name cannot carry",
+                    ));
+                }
+                sealed_queries.push((name, len));
             }
             // Reject duplicate names for sealed headers because HeaderMap groups by first insertion order.
             Name::SealedPair => {

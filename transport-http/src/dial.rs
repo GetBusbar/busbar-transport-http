@@ -70,6 +70,9 @@ fn read_request(
                     return None;
                 }
                 let (name, len) = rec.value.sealed()?;
+                if !wire::valid_sealed_query_name(name) {
+                    return None;
+                }
                 queries.push((span(bytes, name), len));
             }
             Name::SealedPair => {
