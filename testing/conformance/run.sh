@@ -259,7 +259,12 @@ def inputs():
     optional = (".busbar-ref", "Cargo.toml", "Cargo.lock", "rust-toolchain", "rust-toolchain.toml",
                 "testing/conformance/capabilities/Cargo.toml", "testing/conformance/capabilities/src/main.rs")
     return {name: digest(root / name) for name in required + optional if name in required or (root / name).is_file()}
+def clean():
+    if subprocess.check_output(["git", "-C", str(root), "status", "--porcelain",
+                                "--untracked-files=no", "--", "testing/conformance"], text=True):
+        raise ValueError("testing/conformance has uncommitted changes")
 try:
+    clean()
     if phase == "start":
         record = {"schema": "busbar.conformance.invocation/1", "invocation_id": uuid.uuid4().hex,
                   "repo": os.environ["CONF_REPO"], "commit": os.environ["CONF_HEAD"],

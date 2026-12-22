@@ -504,7 +504,7 @@ impl ClientSession {
                 }
                 // A busy dial declines the whole set without inspecting the request or its trailers.
                 let st = self.hub.lock();
-                if st.over || st.no_new || (!self.h2 && st.active > 0) {
+                if st.over || st.no_new || (!self.h2 && (st.active > 0 || st.uploading())) {
                     out.busy()?;
                     return Ok(());
                 }
@@ -619,7 +619,8 @@ impl ClientSession {
         }
         let mut target = target::encode_target(head.path)
             .map_err(|e| Fail::refused_because(refused::R_INVALID, e))?;
-        let sealed = wire::seal_target(&mut target, head.sealed_queries.iter().copied());
+        let sealed = wire::try_seal_target(&mut target, head.sealed_queries.iter().copied())
+            .ok_or_else(|| invalid("the request target is not a URI"))?;
         let uri = self.uri(&head, target)?;
         if !self.h2 {
             if !head.headers.contains_key(http::header::HOST) {

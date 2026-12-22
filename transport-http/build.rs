@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Compile-time gate rejecting banned crypto/TLS crates in manifests, `Cargo.lock`, and non-test `src/`.
+//! Compile-time gate rejecting banned crypto/TLS crates in manifests, `Cargo.lock`, and `src/` outside `#[cfg(test)]` items.
 
 #![forbid(unsafe_code)]
 #![doc(test(attr(forbid(unsafe_code))))]
@@ -1039,9 +1039,6 @@ fn scan_source_tree(dir: &Path) {
 
     for path in entries {
         if path.is_dir() {
-            if path.file_name().and_then(|n| n.to_str()) == Some("tests") {
-                continue;
-            }
             scan_source_tree(&path);
         } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
             scan_source_file(&path);
@@ -1049,120 +1046,308 @@ fn scan_source_tree(dir: &Path) {
     }
 }
 
-fn strip_comments_and_strings(line: &str) -> String {
-    let mut out = String::with_capacity(line.len());
-    let mut chars = line.chars().peekable();
-    let mut in_str = false;
-    while let Some(ch) = chars.next() {
-        if !in_str && ch == '/' && chars.peek() == Some(&'/') {
-            break;
+fn scan_source_file(path: &Path) {
+    let text = fs::read_to_string(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    let code = without_test_items(&code_only(&text));
+    if let Some((at, ident)) = find_banned_import_in_code(&code) {
+        panic!(
+            "ZERO-SHADOW-CRYPTO COMPILE GATE FAILURE: banned crate import '{ident}' in {}:{}",
+            path.display(),
+            code[..at].matches('\n').count() + 1
+        );
+    }
+}
+
+fn is_ident(c: char) -> bool {
+    c == '_' || c.is_ascii_alphanumeric() || !c.is_ascii()
+}
+
+// Blanked text keeps its line breaks, so an offset still gives the source line.
+fn blank(c: char) -> char {
+    if c == '\n' {
+        c
+    } else {
+        ' '
+    }
+}
+
+/// Blank the comments and the string and character literals of a whole file.
+fn code_only(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    while at < chars.len() {
+        let end = literal_end(&chars, at);
+        if end == at {
+            out.push(chars[at]);
+            at += 1;
+        } else {
+            out.extend(chars[at..end].iter().copied().map(blank));
+            at = end;
         }
-        if ch == '"' {
-            in_str = !in_str;
-            out.push(' ');
-            continue;
-        }
-        if in_str {
-            if ch == '\\' {
-                let _ = chars.next();
-            }
-            continue;
-        }
-        out.push(ch);
     }
     out
 }
 
-fn scan_source_file(path: &Path) {
-    let text = fs::read_to_string(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-    let mut pending_cfg_test = false;
-    let mut skip_brace_depth: usize = 0;
+// The end of the comment or literal that starts at `at`, or `at` when code does. An unterminated
+// one runs to the end of the file.
+fn literal_end(chars: &[char], at: usize) -> usize {
+    let rest = &chars[at..];
+    let len = match rest {
+        ['/', '/', ..] => rest.iter().position(|&c| c == '\n'),
+        ['/', '*', ..] => block_comment_len(rest),
+        ['"', ..] | ['\'', '\\', ..] => quoted_len(rest),
+        // Any other quote starts a lifetime or a loop label.
+        ['\'', _, '\'', ..] => Some(3),
+        _ if at == 0 || !is_ident(chars[at - 1]) => raw_string_len(rest),
+        _ => Some(0),
+    };
+    at + len.unwrap_or(rest.len())
+}
 
-    for (idx, raw_line) in text.lines().enumerate() {
-        let code = strip_comments_and_strings(raw_line);
-        let trimmed = code.trim();
-        let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
-
-        if skip_brace_depth > 0 {
-            for ch in code.chars() {
-                if ch == '{' {
-                    skip_brace_depth += 1;
-                } else if ch == '}' {
-                    skip_brace_depth = skip_brace_depth.saturating_sub(1);
+fn block_comment_len(rest: &[char]) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut i = 0;
+    loop {
+        match rest.get(i..)? {
+            [] => return None,
+            ['/', '*', ..] => {
+                depth += 1;
+                i += 2;
+            }
+            ['*', '/', ..] => {
+                depth -= 1;
+                i += 2;
+                if depth == 0 {
+                    return Some(i);
                 }
             }
-            continue;
-        }
-
-        if compact.starts_with("#[cfg(test)]") || compact.starts_with("#[cfg(all(test,") {
-            pending_cfg_test = true;
-            continue;
-        }
-
-        if pending_cfg_test {
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            let opens = code.chars().filter(|&c| c == '{').count();
-            let closes = code.chars().filter(|&c| c == '}').count();
-            if opens > 0 {
-                pending_cfg_test = false;
-                skip_brace_depth = opens.saturating_sub(closes);
-                continue;
-            }
-            if trimmed.ends_with(';') {
-                pending_cfg_test = false;
-            }
-            continue;
-        }
-
-        if let Some(ident) = find_banned_import_in_code(&code) {
-            panic!(
-                "ZERO-SHADOW-CRYPTO COMPILE GATE FAILURE: banned crate import '{ident}' in {}:{}",
-                path.display(),
-                idx + 1
-            );
+            _ => i += 1,
         }
     }
 }
 
-fn find_banned_import_in_code(code: &str) -> Option<String> {
-    let trimmed = code.trim();
-    if let Some(rest) = trimmed.strip_prefix("extern crate ") {
-        let ident: String = rest
-            .trim_start()
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-            .collect();
-        if !ident.is_empty() && is_banned_ident(&ident) {
-            return Some(ident);
+fn quoted_len(rest: &[char]) -> Option<usize> {
+    let quote = *rest.first()?;
+    let mut i = 1;
+    loop {
+        match *rest.get(i)? {
+            '\\' => i += 2,
+            c if c == quote => return Some(i + 1),
+            _ => i += 1,
         }
     }
+}
 
-    let bytes = code.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
-            let start = i;
-            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
-            }
-            let ident = &code[start..i];
-            let followed_by_colons =
-                i + 1 < bytes.len() && bytes[i] == b':' && bytes[i + 1] == b':';
-            if followed_by_colons && is_banned_ident(ident) {
-                let before = code[..start].trim_end();
-                let preceded_by_path_sep = before.ends_with("::") || before.ends_with('.');
-                let is_root_path = before.ends_with("use ::")
-                    || before.ends_with("pub use ::")
-                    || before.ends_with("pub(crate) use ::");
-                if !preceded_by_path_sep || is_root_path {
-                    return Some(ident.to_owned());
+// Without a quote after the hashes, `r#name` is a raw identifier and therefore code.
+fn raw_string_len(rest: &[char]) -> Option<usize> {
+    let prefix = match rest {
+        ['r', ..] => 1,
+        ['b' | 'c', 'r', ..] => 2,
+        _ => return Some(0),
+    };
+    let hashes_at = |i: usize| rest[i..].iter().take_while(|&&c| c == '#').count();
+    let hashes = hashes_at(prefix);
+    let open = prefix + hashes;
+    if rest.get(open) != Some(&'"') {
+        return Some(0);
+    }
+    (open + 1..rest.len())
+        .find(|&i| rest[i] == '"' && hashes_at(i + 1) >= hashes)
+        .map(|i| i + 1 + hashes)
+}
+
+/// Blank each item behind a test-only attribute, and nothing after that item.
+fn without_test_items(code: &str) -> String {
+    let mut out = String::with_capacity(code.len());
+    let mut rest = code;
+    while let Some(at) = rest.find('#') {
+        let (before, from) = rest.split_at(at);
+        out.push_str(before);
+        let test_only = attribute_len(from).filter(|&len| is_test_only(&from[..len]));
+        if let Some(len) = test_only {
+            let (item, after) = from.split_at(len + item_len(&from[len..]));
+            out.extend(item.chars().map(blank));
+            rest = after;
+        } else {
+            out.push('#');
+            rest = &from[1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn is_test_only(attribute: &str) -> bool {
+    let compact: String = attribute.chars().filter(|c| !c.is_whitespace()).collect();
+    compact == "#[cfg(test)]" || compact.starts_with("#[cfg(all(test,")
+}
+
+// The length of the outer attribute at the start of `code`, if there is one.
+fn attribute_len(code: &str) -> Option<usize> {
+    let body = code.strip_prefix('#')?.trim_start();
+    if !body.starts_with('[') {
+        return None;
+    }
+    let start = code.len() - body.len();
+    let mut depth = 0usize;
+    for (i, c) in body.char_indices() {
+        match c {
+            '[' => depth += 1,
+            ']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(start + i + 1);
                 }
             }
-        } else {
-            i += 1;
+            _ => {}
         }
     }
     None
+}
+
+// The length of the item, field or statement at the start of `code`, with its other attributes.
+// A comma ends it even between generic parameters: the scan may then read part of a test item,
+// but it never skips code that ships.
+fn item_len(code: &str) -> usize {
+    let mut at = code.len() - code.trim_start().len();
+    while let Some(len) = attribute_len(&code[at..]) {
+        at += len;
+        at += code[at..].len() - code[at..].trim_start().len();
+    }
+    let mut depth = 0usize;
+    for (i, c) in code[at..].char_indices() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' if depth == 0 => return at + i,
+            ')' | ']' | '}' => {
+                depth -= 1;
+                if c == '}' && depth == 0 {
+                    return at + i + 1;
+                }
+            }
+            ';' | ',' if depth == 0 => return at + i + 1,
+            _ => {}
+        }
+    }
+    code.len()
+}
+
+/// Find a banned crate named by a `use`, an `extern crate` or a path, with its byte offset.
+/// `code` holds no comments or literals.
+fn find_banned_import_in_code(code: &str) -> Option<(usize, &str)> {
+    // Inside a `use`: for it and each open brace, whether the names there are crates.
+    let mut groups: Vec<bool> = Vec::new();
+    let mut root = false;
+    let mut at = 0;
+    while let Some(c) = code[at..].chars().next() {
+        if !is_ident(c) {
+            match c {
+                '{' if !groups.is_empty() => groups.push(root),
+                '}' if groups.len() > 1 => {
+                    groups.pop();
+                }
+                ',' => root = groups.last() == Some(&true),
+                ';' => groups.clear(),
+                _ => {}
+            }
+            at += c.len_utf8();
+            continue;
+        }
+        let rest = &code[at..];
+        if rest.starts_with("r#") {
+            at += 2;
+            continue;
+        }
+        let end = rest.find(|c: char| !is_ident(c)).unwrap_or(rest.len());
+        let (word, after) = rest.split_at(end);
+        let after = after.trim_start();
+        if word == "use" && !after.starts_with('<') {
+            groups = vec![true];
+            root = true;
+        } else {
+            if is_banned_ident(word) {
+                let before = &code[..at];
+                let before = before.strip_suffix("r#").unwrap_or(before);
+                let named = if groups.is_empty() {
+                    after_extern_crate(before) || (after.starts_with("::") && starts_path(before))
+                } else {
+                    root
+                };
+                if named {
+                    return Some((at, word));
+                }
+            }
+            root = false;
+        }
+        at += end;
+    }
+    None
+}
+
+fn after_extern_crate(before: &str) -> bool {
+    before
+        .trim_end()
+        .strip_suffix("crate")
+        .is_some_and(|before| before.trim_end().ends_with("extern"))
+}
+
+// Whether a name after `before` is the first segment of its path. A `::` continues a path only
+// when it touches a real path segment before it; a non-path keyword or `->`/`=>` before `::`
+// starts a leading path even without whitespace.
+fn starts_path(before: &str) -> bool {
+    let before = before.trim_end();
+    match before.strip_suffix("::") {
+        Some(outer) => {
+            if outer.ends_with("->") || outer.ends_with("=>") {
+                return true;
+            }
+            if outer.ends_with('>') {
+                return false;
+            }
+            let word_start = outer.rfind(|c: char| !is_ident(c)).map_or(0, |i| i + 1);
+            let word = &outer[word_start..];
+            if word.is_empty() {
+                return true;
+            }
+            matches!(
+                word,
+                "return"
+                    | "in"
+                    | "as"
+                    | "mut"
+                    | "dyn"
+                    | "else"
+                    | "match"
+                    | "if"
+                    | "while"
+                    | "break"
+                    | "move"
+                    | "ref"
+                    | "where"
+                    | "impl"
+                    | "box"
+                    | "yield"
+                    | "for"
+                    | "let"
+                    | "const"
+                    | "static"
+                    | "unsafe"
+                    | "pub"
+                    | "fn"
+                    | "type"
+                    | "struct"
+                    | "enum"
+                    | "trait"
+                    | "mod"
+                    | "extern"
+                    | "async"
+                    | "await"
+                    | "loop"
+                    | "continue"
+            )
+        }
+        // `x.name::<T>()` is a method call, but `0..name::N` is a range.
+        None => !before.ends_with('.') || before.ends_with(".."),
+    }
 }
