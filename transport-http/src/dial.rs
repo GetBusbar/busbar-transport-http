@@ -1139,11 +1139,14 @@ impl Dial {
                 self.read_size.read_all(bytes.len());
                 if bytes.is_empty() {
                     self.eof = true;
+                    self.read_buffered(out, late);
+                } else if self.rbuf.is_empty() {
+                    self.read_borrowed(bytes, out, late);
                 } else {
                     grow_wiped(&mut self.rbuf, bytes.len());
                     self.rbuf.extend_from_slice(bytes);
+                    self.read_buffered(out, late);
                 }
-                self.read(out, late);
                 if late.is_some() && self.ex.is_some() {
                     self.time_out(out);
                 }
@@ -1178,20 +1181,32 @@ impl Dial {
         self.close_conn();
     }
 
-    fn read(&mut self, out: &mut impl Put, late: Option<Late>) {
-        let Some(mut ex) = self.ex.take() else {
-            return;
-        };
+    fn read_from(
+        &mut self,
+        buf: &[u8],
+        out: &mut impl Put,
+        late: Option<Late>,
+    ) -> Option<(Exchange, Outcome, usize)> {
+        let mut ex = self.ex.take()?;
         let mut at = 0usize;
         let outcome = loop {
             if matches!(ex.phase, Phase::Body(_)) {
-                break self.body(&mut ex, &mut at, out, late);
+                break self.body_from(buf, &mut ex, &mut at, out, late);
             }
-            if let Some(outcome) = self.head(&mut ex, &mut at, out) {
+            if let Some(outcome) = self.head_from(buf, &mut ex, &mut at, out) {
                 break outcome;
             }
         };
-        consume(&mut self.rbuf, at);
+        Some((ex, outcome, at))
+    }
+
+    fn finish_read(
+        &mut self,
+        ex: Exchange,
+        outcome: Outcome,
+        has_trailing: bool,
+        out: &mut impl Put,
+    ) {
         match outcome {
             Outcome::More => self.ex = Some(ex),
             Outcome::Fail => {
@@ -1206,19 +1221,50 @@ impl Dial {
             }
             Outcome::Done => {
                 // Close if non-keep-alive, trailing bytes arrived after response, or peer sent EOF.
-                if !ex.keep_alive || !self.rbuf.is_empty() || self.eof {
+                if !ex.keep_alive || has_trailing || self.eof {
                     self.close_conn();
                 }
             }
         }
     }
 
-    fn head(&mut self, ex: &mut Exchange, at: &mut usize, out: &mut impl Put) -> Option<Outcome> {
+    fn read_borrowed(&mut self, bytes: &[u8], out: &mut impl Put, late: Option<Late>) {
+        let Some((ex, outcome, at)) = self.read_from(bytes, out, late) else {
+            return;
+        };
+        let rem = &bytes[at.min(bytes.len())..];
+        if !rem.is_empty() && matches!(outcome, Outcome::More) {
+            grow_wiped(&mut self.rbuf, rem.len());
+            self.rbuf.extend_from_slice(rem);
+        }
+        self.finish_read(ex, outcome, !rem.is_empty(), out);
+    }
+
+    fn read_buffered(&mut self, out: &mut impl Put, late: Option<Late>) {
+        let mut rbuf = std::mem::take(&mut self.rbuf);
+        let res = self.read_from(&rbuf, out, late);
+        if let Some((ex, outcome, at)) = res {
+            consume(&mut rbuf, at);
+            let has_trailing = !rbuf.is_empty();
+            self.rbuf = rbuf;
+            self.finish_read(ex, outcome, has_trailing, out);
+        } else {
+            self.rbuf = rbuf;
+        }
+    }
+
+    fn head_from(
+        &mut self,
+        buf: &[u8],
+        ex: &mut Exchange,
+        at: &mut usize,
+        out: &mut impl Put,
+    ) -> Option<Outcome> {
         loop {
             let Phase::Head { partial } = ex.phase else {
                 return None;
             };
-            let have = self.rbuf.len() - *at;
+            let have = buf.len() - *at;
             if have == 0 {
                 ex.phase = Phase::Head { partial: None };
                 return Some(if self.eof {
@@ -1233,7 +1279,7 @@ impl Dial {
             // only when the end of a head can be in what it read since.
             if tried.is_none() {
                 let limit = have.min(READ_FIRST);
-                match self.parse(*at, limit) {
+                match self.parse_from(buf, *at, limit) {
                     Err(()) => return Some(Outcome::Fail),
                     Ok(Some(p)) => parsed = Some(p),
                     Ok(None) => tried = Some(limit),
@@ -1242,9 +1288,9 @@ impl Dial {
             if parsed.is_none() {
                 if let Some(prev) = tried.filter(|prev| have > *prev) {
                     let limit = have.min(READ_MAX);
-                    let view = &self.rbuf[*at..*at + limit];
+                    let view = &buf[*at..*at + limit];
                     if is_complete_fast(view, prev) {
-                        match self.parse(*at, limit) {
+                        match self.parse_from(buf, *at, limit) {
                             Err(()) => return Some(Outcome::Fail),
                             Ok(Some(p)) => parsed = Some(p),
                             Ok(None) => {}
@@ -1272,7 +1318,7 @@ impl Dial {
                 continue;
             }
             let lines = &self.hdrs[..];
-            let bytes = &self.rbuf[*at..];
+            let bytes = &buf[*at..];
             let named = |want: &'static str| values(bytes, lines, want);
             let upgrade = code == 101;
             let dec = if upgrade || code == 204 || code == 304 || ex.head_method {
@@ -1344,7 +1390,7 @@ impl Dial {
                 stream: ex.id,
                 end,
                 status: code,
-                bytes: &self.rbuf[head_at..],
+                bytes: &buf[head_at..],
                 lines: &self.hdrs,
             };
             self.events.tell(out, &t, &mut self.groups);
@@ -1364,8 +1410,13 @@ impl Dial {
         }
     }
 
-    fn parse(&mut self, from: usize, limit: usize) -> Result<Option<(usize, u16, u8)>, ()> {
-        let view = &self.rbuf[from..from + limit];
+    fn parse_from(
+        &mut self,
+        buf: &[u8],
+        from: usize,
+        limit: usize,
+    ) -> Result<Option<(usize, u16, u8)>, ()> {
+        let view = &buf[from..from + limit];
         let mut empty = [];
         let mut headers = [std::mem::MaybeUninit::uninit(); MAX_HEADERS];
         let mut res = httparse::Response::new(&mut empty);
@@ -1395,15 +1446,16 @@ impl Dial {
         Ok(Some((len, code, version)))
     }
 
-    fn body(
+    fn body_from(
         &mut self,
+        buf: &[u8],
         ex: &mut Exchange,
         at: &mut usize,
         out: &mut impl Put,
         late: Option<Late>,
     ) -> Outcome {
         let eof = self.eof;
-        let total = self.rbuf.len();
+        let total = buf.len();
         // Past the ceiling, one frame: what hyper's read buffer holds (or its next read, when empty).
         let avail = match late {
             Some(late) => late.buffered(*at, total) - *at,
@@ -1413,7 +1465,6 @@ impl Dial {
         let events = &mut self.events;
         let groups = &mut self.groups;
         let acc = &mut self.acc;
-        let rbuf = &self.rbuf;
         let mut emit_body = |bytes: &[u8]| {
             for piece in bytes.chunks(PIECE) {
                 events.tell(
@@ -1433,7 +1484,7 @@ impl Dial {
                 *at += n;
                 *rem -= n as u64;
                 if n > 0 {
-                    emit_body(&rbuf[start..start + n]);
+                    emit_body(&buf[start..start + n]);
                 }
                 if *rem == 0 {
                     Ok(true)
@@ -1452,12 +1503,12 @@ impl Dial {
                 let start = *at;
                 *at += n;
                 if n > 0 {
-                    emit_body(&rbuf[start..start + n]);
+                    emit_body(&buf[start..start + n]);
                 }
                 Ok(eof && *at == total)
             }
             Phase::Body(Dec::Chunked(ck)) => {
-                decode_chunked(ck, rbuf, at, acc, eof, late, &mut emit_body)
+                decode_chunked(ck, buf, at, acc, eof, late, &mut emit_body)
             }
             Phase::Head { .. } => Ok(false),
         };

@@ -73,6 +73,7 @@ pub(crate) struct Fast {
     pub(crate) armed: bool,
     buf: Vec<u8>,
     lines: Lines,
+    pub(crate) req_lines: Vec<h1::ReqLine>,
     held: Vec<u8>,
     // Set if another HEAD overwrote `lines` before a held head received END.
     lines_stale: bool,
@@ -229,6 +230,7 @@ impl Fast {
             armed: false,
             buf: Vec::new(),
             lines: Lines::default(),
+            req_lines: Vec::new(),
             held: Vec::new(),
             lines_stale: false,
             wall: 0,
@@ -354,6 +356,7 @@ impl Fast {
         wipe_free(&mut self.pending);
         self.ends.shrink_to_fit();
         self.lines.shrink();
+        self.req_lines = Vec::new();
         self.events.shrink_to_fit();
     }
 
@@ -406,6 +409,7 @@ impl Fast {
         self.wire_pending = false;
         let later = later || !self.events.is_empty();
         let (_, groups) = self.lines.split();
+        let req_lines = &self.req_lines;
         let control = wire_pending || !self.ends.is_empty();
         // When no control record is owed on a request with a body, check the full
         // HEAD + BODY + END batch once so the hot path avoids separate per-record probes.
@@ -413,7 +417,7 @@ impl Fast {
             && !control
             && !whole
             && req
-                .head_record_size(bytes)
+                .head_record_size(bytes, req_lines)
                 .and_then(|head_need| {
                     let body_need = 16usize.checked_add(body.len()).and_then(HeadBuf::room)?;
                     head_need.checked_add(body_need)?.checked_add(16)
@@ -421,7 +425,7 @@ impl Fast {
                 .is_some_and(|total| out.has_room(total));
         if batch_fits
             && out
-                .head_with(id, false, |n| req.write(bytes, tls, groups, n))
+                .head_with(id, false, |n| req.write(bytes, req_lines, tls, groups, n))
                 .is_ok()
         {
             if let Some(s) = self.stream.as_mut() {
@@ -441,10 +445,10 @@ impl Fast {
         if !later
             && ((!control && whole)
                 || req
-                    .head_record_size(bytes)
+                    .head_record_size(bytes, req_lines)
                     .is_some_and(|need| out.fits_before_control(need)))
             && out
-                .head_with(id, whole, |n| req.write(bytes, tls, groups, n))
+                .head_with(id, whole, |n| req.write(bytes, req_lines, tls, groups, n))
                 .is_ok()
         {
             if let Some(s) = self.stream.as_mut() {
@@ -452,7 +456,7 @@ impl Fast {
             }
         } else {
             let mut head = HeadBuf::new();
-            req.write(bytes, tls, groups, &mut head)?;
+            req.write(bytes, req_lines, tls, groups, &mut head)?;
             self.events.push_back(Event::Head {
                 stream: id,
                 end: whole,
