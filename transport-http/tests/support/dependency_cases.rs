@@ -1091,14 +1091,11 @@ fn pruning_member_dev_edges_preserves_external_production_paths() {
         [[package]]
         name = "busbar-transport-http"
         version = "1.6.0"
-        dependencies = ["url", "serde_json"]
+        dependencies = ["url"]
         [[package]]
         name = "url"
         version = "2.5.0"
         dependencies = ["ring"]
-        [[package]]
-        name = "serde_json"
-        version = "1.0.0"
         [[package]]
         name = "ring"
         version = "0.17.0"
@@ -1247,9 +1244,8 @@ fn plugin_graph_respects_the_logic_crates_dev_edges() {
         let logic = "busbar-transport-http";
         assert!(has_edge("busbar-transport-http-plugin", logic));
         assert!(has_edge(logic, "hyper"));
-        for name in ["url", "serde_json"] {
-            assert_eq!(has_edge(logic, name), dev, "{name}");
-        }
+        assert!(has_edge(logic, "serde_json"));
+        assert_eq!(has_edge(logic, "url"), dev, "url");
         assert!(has_edge("hyper", "h2"));
     }
 }

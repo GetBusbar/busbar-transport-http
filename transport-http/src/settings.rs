@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use busbar_plugin_sdk::fail::{refused::R_CONFIG, Fail};
 use serde::Deserialize;
-use sonic_rs::error::Category;
-use sonic_rs::{JsonContainerTrait, JsonValueTrait, Value};
+use serde_json::error::Category;
+use serde_json::Value;
 
 const H2_PRIOR_KNOWLEDGE: &str = "advanced.upstream_h2_prior_knowledge";
 const HTTP1_ONLY: &str = "advanced.upstream_http1_only";
@@ -133,27 +133,27 @@ fn exceeds_max_depth(bytes: &[u8], max: usize) -> bool {
 }
 
 // Map parser errors to static text so raw JSON excerpts cannot leak into diagnostics.
-fn json_error_reason(e: &sonic_rs::Error) -> &'static str {
+fn json_error_reason(e: &serde_json::Error) -> &'static str {
     match e.classify() {
         Category::Io => "io error while deserializing JSON",
         Category::Eof => "EOF while parsing JSON",
-        Category::NotFound => "JSON member not found",
-        Category::TypeUnmatched => "JSON value does not match the expected settings schema",
+        Category::Data => "JSON value does not match the expected settings schema",
         Category::Syntax => "invalid JSON syntax",
-        _ => "invalid JSON settings",
     }
 }
 
 // Identify the offending key without quoting any input value.
 fn culprit(bytes: &[u8]) -> Option<String> {
-    let doc: Value = sonic_rs::from_slice(bytes).ok()?;
-    doc.as_object()?.iter().find_map(|(key, value)| match key {
-        H2_PRIOR_KNOWLEDGE | HTTP1_ONLY if !value.is_boolean() => {
-            Some(format!("{key} must be true or false"))
-        }
-        H2_PRIOR_KNOWLEDGE | HTTP1_ONLY | REQUEST_TIMEOUT_SECS | BODY_MAX_BYTES => None,
-        _ => Some("a key outside the accepted keys".to_owned()),
-    })
+    let doc: Value = serde_json::from_slice(bytes).ok()?;
+    doc.as_object()?
+        .iter()
+        .find_map(|(key, value)| match key.as_str() {
+            H2_PRIOR_KNOWLEDGE | HTTP1_ONLY if !value.is_boolean() => {
+                Some(format!("{key} must be true or false"))
+            }
+            H2_PRIOR_KNOWLEDGE | HTTP1_ONLY | REQUEST_TIMEOUT_SECS | BODY_MAX_BYTES => None,
+            _ => Some("a key outside the accepted keys".to_owned()),
+        })
 }
 
 /// Parse and validate JSON settings bytes (empty or whitespace defaults to `{}`).
@@ -177,7 +177,7 @@ pub fn load(bytes: &[u8]) -> Result<Settings, Fail> {
             "settings: JSON nesting exceeds {MAX_JSON_DEPTH} (keys: {H2_PRIOR_KNOWLEDGE}, {HTTP1_ONLY}, {REQUEST_TIMEOUT_SECS}, {BODY_MAX_BYTES}; flags are true or false)"
         )));
     }
-    let bag: Bag = sonic_rs::from_slice(bytes).map_err(|e| {
+    let bag: Bag = serde_json::from_slice(bytes).map_err(|e| {
         let reason = culprit(bytes).unwrap_or_else(|| json_error_reason(&e).to_owned());
         refuse(format!(
             "settings: {reason} (keys: {H2_PRIOR_KNOWLEDGE}, {HTTP1_ONLY}, {REQUEST_TIMEOUT_SECS}, {BODY_MAX_BYTES}; flags are true or false)"
