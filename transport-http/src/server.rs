@@ -21,7 +21,7 @@ use hyper::body::{Body as _, Incoming};
 use hyper::rt::{Read as _, Timer as _, Write as _};
 use zeroize::Zeroize;
 
-use crate::fast::{grow_wiped, Fast, HOLD_MAX};
+use crate::fast::{append_protected, Fast, HOLD_MAX};
 use crate::hub::{
     finish, put_taken, Aborted, Call, Event, Hub, OutBody, OutQueue, Served, Sink, FIRST_STREAM,
     H2_SESSION, RESET_PROTOCOL, RUN_BUDGET,
@@ -65,8 +65,7 @@ impl Leftover {
                 "upgrade leftover exceeds 64 KiB",
             ));
         }
-        grow_wiped(&mut self.0, bytes.len());
-        self.0.extend_from_slice(bytes);
+        append_protected(&mut self.0, bytes);
         Ok(())
     }
 }
@@ -959,6 +958,31 @@ impl ServerSession {
         out: &mut impl Put,
     ) -> Result<(), Fail> {
         let taken = rx.len().min(self.room());
+        #[cfg(feature = "answer-slab")]
+        if self.fast_mode() && taken > 0 && self.fast.can_take_slab() {
+            let slice = &rx[..taken];
+            match h1::parse_request_into(slice, &mut self.fast.req_lines) {
+                Some(req) => {
+                    if self
+                        .fast
+                        .try_emit_request_slab(slice, &req, taken, self.tls, out)
+                    {
+                        self.read_tail(slice);
+                        self.raw = None;
+                        self.raw_overflow = false;
+                        return Ok(());
+                    }
+                    put_taken(out, taken)?;
+                    self.read_tail(slice);
+                    return self.fast_take(now, slice, &req, out, Call::Ingest);
+                }
+                None => {
+                    put_taken(out, taken)?;
+                    self.read_tail(slice);
+                    return self.fall_back(now, slice, false, false, Call::Ingest, out);
+                }
+            }
+        }
         put_taken(out, taken)?;
         if taken == 0 && !rx.is_empty() {
             // An empty ingest means EOF, so a call that takes nothing only drives the session.
@@ -1029,7 +1053,7 @@ impl ServerSession {
         &mut self,
         now: u64,
         bytes: &[u8],
-        req: &h1::Request,
+        req: &h1::Request<'_>,
         out: &mut impl Put,
         call: Call,
     ) -> Result<(), Fail> {
@@ -1231,7 +1255,9 @@ impl ServerSession {
                 let text = blobs.first().copied().unwrap_or_default();
                 let status = refusal_status(arg)?;
                 self.fast.refuse(stream, arg, status)?;
-                self.fast.drive(now, stream, &[], None, text, out);
+                if self.fast.drive(now, stream, (&[], None, text), true, out) {
+                    return Ok(());
+                }
             }
             piece::REFUSE => {
                 self.refuse(stream, arg, blobs.first().copied().unwrap_or_default())?
@@ -1291,10 +1317,12 @@ impl ServerSession {
             }
         }
         let mut body = None;
+        let mut wrote_full = false;
         if let Some(bytes) = body_bytes {
             let (full, taken) = self.fast.queue(stream, bytes)?;
             if full {
                 out.full(stream)?;
+                wrote_full = true;
             }
             if taken {
                 body = Some(bytes);
@@ -1306,7 +1334,12 @@ impl ServerSession {
         if pieces & piece::END != 0 || whole {
             self.fast.end(stream)?;
         }
-        self.fast.drive(now, stream, head, body, &[], out);
+        if self
+            .fast
+            .drive(now, stream, (head, body, &[]), !wrote_full, out)
+        {
+            return Ok(());
+        }
         self.fast_emitted(now, out)
     }
 

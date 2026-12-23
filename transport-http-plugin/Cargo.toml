@@ -15,22 +15,25 @@ description = "First-party signed kind:transport plugin cdylib: the http transpo
 crate-type = ["cdylib", "rlib"]
 
 [features]
+default = ["answer-slab"]
 # THE DROPPED-IN EXPORT: `export!` emits the one C symbol `busbar_plugin`, and ONLY the dropped-in cdylib may
 # export it (compiled in = dropped in, one table: a busbar build that links this crate as a row, alone or
 # beside others, must carry no symbol, or two in one binary multiply define it under `lto = "fat"`). OFF by
 # default; CI's release cdylib step turns it on for the shipped artifact.
 dropped-in = []
+# Wave B `AnswerSlab` hot-path answer encoding (stamps core 2.3 and transport revision 2).
+answer-slab = ["busbar-transport-http/answer-slab", "busbar-plugin-sdk/answer-slab"]
 
 [dev-dependencies]
 # The wire golden recorder (tests/golden) needs the logic crate's test-only feature golden (the SDK host side).
-busbar-transport-http = { path = "../transport-http", features = ["golden"] }
+busbar-transport-http = { path = "../transport-http", default-features = false, features = ["golden"] }
 
 [lints]
 workspace = true
 
 [dependencies]
 # THE LOGIC, same repo: its `PLUGIN` is the header this image exports.
-busbar-transport-http = { path = "../transport-http" }
+busbar-transport-http = { path = "../transport-http", default-features = false }
 busbar-plugin-sdk = { workspace = true }
 
 [package.metadata.busbar.test-artifacts]

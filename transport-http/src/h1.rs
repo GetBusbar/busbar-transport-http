@@ -32,6 +32,7 @@ use busbar_plugin_sdk::typed::transport::{Head as WireHead, HeadBuf, HeadWrite, 
 use busbar_plugin_sdk::typed::Full;
 use http::{HeaderMap, HeaderName, StatusCode};
 
+use crate::fast::WireTarget;
 use crate::invalid;
 
 // Hyper's initial read buffer size; larger requests grow the buffer and must use hyper.
@@ -70,12 +71,16 @@ fn ascii(bytes: &[u8]) -> &str {
     std::str::from_utf8(bytes).unwrap_or_default()
 }
 
-const TCHAR_LUT: [bool; 256] = {
-    let mut lut = [false; 256];
+// 0 = invalid tchar, 1 = valid non-uppercase tchar, 2 = valid uppercase ASCII letter (A..=Z).
+const TCHAR_LUT: [u8; 256] = {
+    let mut lut = [0u8; 256];
     let mut b = 0usize;
     while b < 256 {
         let c = b as u8;
-        lut[b] = c.is_ascii_alphanumeric()
+        if c.is_ascii_uppercase() {
+            lut[b] = 2;
+        } else if c.is_ascii_lowercase()
+            || c.is_ascii_digit()
             || matches!(
                 c,
                 b'!' | b'#'
@@ -92,7 +97,10 @@ const TCHAR_LUT: [bool; 256] = {
                     | b'`'
                     | b'|'
                     | b'~'
-            );
+            )
+        {
+            lut[b] = 1;
+        }
         b += 1;
     }
     lut
@@ -136,6 +144,38 @@ const PLAIN_TARGET_LUT: [bool; 256] = {
                     | b'/'
                     | b'%'
                     | b'?'
+            );
+        b += 1;
+    }
+    lut
+};
+
+const HOST_VALUE_LUT: [bool; 256] = {
+    let mut lut = [false; 256];
+    let mut b = 0usize;
+    while b < 256 {
+        let c = b as u8;
+        lut[b] = c.is_ascii_alphanumeric()
+            || matches!(
+                c,
+                b'-' | b'.'
+                    | b'_'
+                    | b'~'
+                    | b'%'
+                    | b'!'
+                    | b'$'
+                    | b'&'
+                    | b'\''
+                    | b'('
+                    | b')'
+                    | b'*'
+                    | b'+'
+                    | b','
+                    | b';'
+                    | b'='
+                    | b':'
+                    | b'['
+                    | b']'
             );
         b += 1;
     }
@@ -195,42 +235,191 @@ pub(crate) fn from_digits(bytes: &[u8]) -> Option<u64> {
     Some(n)
 }
 
-pub(crate) fn field_name(name: &[u8]) -> bool {
-    !name.is_empty()
-        && name.len() <= NAME_LEN_MAX
-        && name.iter().all(|&b| TCHAR_LUT[usize::from(b)])
+/// Validates an HTTP field name in a single LUT pass, returning `(valid, has_uppercase)`.
+#[inline]
+pub(crate) fn field_name_case(name: &[u8]) -> (bool, bool) {
+    if name.is_empty() || name.len() > NAME_LEN_MAX {
+        return (false, false);
+    }
+    let mut has_upper = false;
+    for &b in name {
+        match TCHAR_LUT[usize::from(b)] {
+            0 => return (false, false),
+            1 => {}
+            _ => has_upper = true,
+        }
+    }
+    (true, has_upper)
+}
+
+/// Maps common ASCII HTTP methods to static `&'static str`, avoiding UTF-8 re-validation.
+#[inline]
+pub(crate) fn known_method(bytes: &[u8]) -> Option<&'static str> {
+    match bytes.len() {
+        3 if bytes == b"GET" => Some("GET"),
+        3 if bytes == b"PUT" => Some("PUT"),
+        4 if bytes == b"POST" => Some("POST"),
+        4 if bytes == b"HEAD" => Some("HEAD"),
+        5 if bytes == b"PATCH" => Some("PATCH"),
+        6 if bytes == b"DELETE" => Some("DELETE"),
+        7 if bytes == b"OPTIONS" => Some("OPTIONS"),
+        _ => None,
+    }
+}
+
+/// Fast exact-lowercase check for canonical HTTP field names emitted by core/planes.
+/// A match proves both valid tchar grammar and already-lowercase ASCII in 1-2 word compares.
+#[inline]
+pub(crate) fn known_exact_lower(name: &[u8]) -> Option<&'static str> {
+    match name.len() {
+        2 if name == b"te" => Some("te"),
+        4 if name == b"host" => Some("host"),
+        4 if name == b"date" => Some("date"),
+        4 if name == b"etag" => Some("etag"),
+        4 if name == b"vary" => Some("vary"),
+        6 if name == b"accept" => Some("accept"),
+        6 if name == b"server" => Some("server"),
+        6 if name == b"origin" => Some("origin"),
+        6 if name == b"cookie" => Some("cookie"),
+        6 if name == b"pragma" => Some("pragma"),
+        7 if name == b"referer" => Some("referer"),
+        7 if name == b"trailer" => Some("trailer"),
+        7 if name == b"expires" => Some("expires"),
+        8 if name == b"location" => Some("location"),
+        9 if name == b"x-api-key" => Some("x-api-key"),
+        10 if name == b"connection" => Some("connection"),
+        10 if name == b"user-agent" => Some("user-agent"),
+        10 if name == b"keep-alive" => Some("keep-alive"),
+        10 if name == b"set-cookie" => Some("set-cookie"),
+        11 if name == b"retry-after" => Some("retry-after"),
+        12 if name == b"content-type" => Some("content-type"),
+        12 if name == b"x-request-id" => Some("x-request-id"),
+        13 if name == b"authorization" => Some("authorization"),
+        13 if name == b"cache-control" => Some("cache-control"),
+        13 if name == b"last-modified" => Some("last-modified"),
+        14 if name == b"content-length" => Some("content-length"),
+        15 if name == b"accept-encoding" => Some("accept-encoding"),
+        15 if name == b"accept-language" => Some("accept-language"),
+        15 if name == b"x-forwarded-for" => Some("x-forwarded-for"),
+        16 if name == b"content-encoding" => Some("content-encoding"),
+        16 if name == b"x-forwarded-host" => Some("x-forwarded-host"),
+        16 if name == b"x-correlation-id" => Some("x-correlation-id"),
+        17 if name == b"transfer-encoding" => Some("transfer-encoding"),
+        17 if name == b"x-forwarded-proto" => Some("x-forwarded-proto"),
+        22 if name == b"x-content-type-options" => Some("x-content-type-options"),
+        25 if name == b"strict-transport-security" => Some("strict-transport-security"),
+        _ => None,
+    }
+}
+
+/// Maps common HTTP field names (any ASCII case) to static lowercase `&'static str`,
+/// skipping stack lowering and UTF-8 re-validation on the hot path.
+#[inline]
+pub(crate) fn known_header_lower(name: &[u8]) -> Option<&'static str> {
+    match name.len() {
+        2 if name.eq_ignore_ascii_case(b"te") => Some("te"),
+        4 if name.eq_ignore_ascii_case(b"host") => Some("host"),
+        4 if name.eq_ignore_ascii_case(b"date") => Some("date"),
+        4 if name.eq_ignore_ascii_case(b"etag") => Some("etag"),
+        4 if name.eq_ignore_ascii_case(b"vary") => Some("vary"),
+        6 if name.eq_ignore_ascii_case(b"accept") => Some("accept"),
+        6 if name.eq_ignore_ascii_case(b"server") => Some("server"),
+        6 if name.eq_ignore_ascii_case(b"origin") => Some("origin"),
+        6 if name.eq_ignore_ascii_case(b"cookie") => Some("cookie"),
+        6 if name.eq_ignore_ascii_case(b"pragma") => Some("pragma"),
+        7 if name.eq_ignore_ascii_case(b"referer") => Some("referer"),
+        7 if name.eq_ignore_ascii_case(b"trailer") => Some("trailer"),
+        7 if name.eq_ignore_ascii_case(b"expires") => Some("expires"),
+        8 if name.eq_ignore_ascii_case(b"location") => Some("location"),
+        9 if name.eq_ignore_ascii_case(b"x-api-key") => Some("x-api-key"),
+        10 if name.eq_ignore_ascii_case(b"connection") => Some("connection"),
+        10 if name.eq_ignore_ascii_case(b"user-agent") => Some("user-agent"),
+        10 if name.eq_ignore_ascii_case(b"keep-alive") => Some("keep-alive"),
+        10 if name.eq_ignore_ascii_case(b"set-cookie") => Some("set-cookie"),
+        11 if name.eq_ignore_ascii_case(b"retry-after") => Some("retry-after"),
+        12 if name.eq_ignore_ascii_case(b"content-type") => Some("content-type"),
+        12 if name.eq_ignore_ascii_case(b"x-request-id") => Some("x-request-id"),
+        13 if name.eq_ignore_ascii_case(b"authorization") => Some("authorization"),
+        13 if name.eq_ignore_ascii_case(b"cache-control") => Some("cache-control"),
+        13 if name.eq_ignore_ascii_case(b"last-modified") => Some("last-modified"),
+        14 if name.eq_ignore_ascii_case(b"content-length") => Some("content-length"),
+        15 if name.eq_ignore_ascii_case(b"accept-encoding") => Some("accept-encoding"),
+        15 if name.eq_ignore_ascii_case(b"accept-language") => Some("accept-language"),
+        15 if name.eq_ignore_ascii_case(b"x-forwarded-for") => Some("x-forwarded-for"),
+        16 if name.eq_ignore_ascii_case(b"content-encoding") => Some("content-encoding"),
+        16 if name.eq_ignore_ascii_case(b"x-forwarded-host") => Some("x-forwarded-host"),
+        16 if name.eq_ignore_ascii_case(b"x-correlation-id") => Some("x-correlation-id"),
+        17 if name.eq_ignore_ascii_case(b"transfer-encoding") => Some("transfer-encoding"),
+        17 if name.eq_ignore_ascii_case(b"x-forwarded-proto") => Some("x-forwarded-proto"),
+        22 if name.eq_ignore_ascii_case(b"x-content-type-options") => {
+            Some("x-content-type-options")
+        }
+        25 if name.eq_ignore_ascii_case(b"strict-transport-security") => {
+            Some("strict-transport-security")
+        }
+        _ => None,
+    }
+}
+
+/// Case-insensitive 64-bit fingerprint bit for fast duplicate-name detection.
+/// Equal ASCII-case names always map to the same bit (zero false negatives);
+/// bit collisions fall back to exact `NameGroups::build`.
+#[inline]
+pub(crate) fn name_bit(name: &[u8]) -> u64 {
+    if name.is_empty() {
+        return 1;
+    }
+    let len = name.len();
+    let a = u64::from(name[0].to_ascii_lowercase());
+    let b = u64::from(name[len >> 1].to_ascii_lowercase());
+    let c = u64::from(name[len - 1].to_ascii_lowercase());
+    let key = (((len as u64) & 0xFF) << 24) | (a << 16) | (b << 8) | c;
+    let slot = key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58;
+    1u64 << slot
+}
+
+#[inline]
+fn lower_name<'a>(name: &'a [u8], scratch: &'a mut [u8; NAME_MAX]) -> &'a str {
+    if let Some(known) = known_header_lower(name) {
+        return known;
+    }
+    if !name.iter().any(u8::is_ascii_uppercase) {
+        return ascii(name);
+    }
+    let lowered = &mut scratch[..name.len()];
+    lowered.copy_from_slice(name);
+    lowered.make_ascii_lowercase();
+    ascii(lowered)
+}
+
+#[inline]
+const fn swar_ascii_printable(w: u64) -> bool {
+    const HIGH_BIT: u64 = 0x8080_8080_8080_8080;
+    const PLUS_ONE: u64 = 0x0101_0101_0101_0101;
+    const PLUS_96: u64 = 0x6060_6060_6060_6060;
+    if (w & HIGH_BIT) != 0 {
+        return false;
+    }
+    // With bit 7 clear in every lane, +0x01 and +0x60 cannot carry across bytes.
+    ((w.wrapping_add(PLUS_ONE)) & HIGH_BIT) == 0
+        && ((w.wrapping_add(PLUS_96)) & HIGH_BIT) == HIGH_BIT
 }
 
 pub(crate) fn field_value(value: &[u8]) -> bool {
-    value.iter().all(|&b| FIELD_VALUE_LUT[usize::from(b)])
+    let (chunks, rem) = value.as_chunks::<8>();
+    for chunk in chunks {
+        if !swar_ascii_printable(u64::from_le_bytes(*chunk))
+            && !chunk.iter().all(|&b| FIELD_VALUE_LUT[usize::from(b)])
+        {
+            return false;
+        }
+    }
+    rem.iter().all(|&b| FIELD_VALUE_LUT[usize::from(b)])
 }
 
 // Bytes of the RFC 9110 section 7.2 `Host` grammar (`uri-host [ ":" port ]`); empty is allowed.
 pub(crate) fn host_value(value: &[u8]) -> bool {
-    value.iter().all(|&b| {
-        b.is_ascii_alphanumeric()
-            || matches!(
-                b,
-                b'-' | b'.'
-                    | b'_'
-                    | b'~'
-                    | b'%'
-                    | b'!'
-                    | b'$'
-                    | b'&'
-                    | b'\''
-                    | b'('
-                    | b')'
-                    | b'*'
-                    | b'+'
-                    | b','
-                    | b';'
-                    | b'='
-                    | b':'
-                    | b'['
-                    | b']'
-            )
-    })
+    value.iter().all(|&b| HOST_VALUE_LUT[usize::from(b)])
 }
 
 // Origin-form targets that `http::uri::PathAndQuery` accepts verbatim without re-encoding.
@@ -240,18 +429,72 @@ pub(crate) fn plain_target(path: &[u8]) -> bool {
         && path.iter().all(|&b| PLAIN_TARGET_LUT[usize::from(b)])
 }
 
-pub(crate) type ReqLine = ((u16, u16), (u16, u16));
-
-pub(crate) struct Request {
-    method: (u16, u16),
-    path: (u16, u16),
-    host: Option<(u16, u16)>,
-    head_len: usize,
-    pub(crate) head_method: bool,
-    pub(crate) te_trailers: bool,
+#[derive(Clone, Copy)]
+pub(crate) struct ReqLine {
+    name: (u16, u16),
+    value: (u16, u16),
+    known: Option<&'static str>,
 }
 
-impl Request {
+#[cfg(feature = "answer-slab")]
+impl ReqLine {
+    #[inline]
+    pub(crate) fn name_bytes<'b>(&self, bytes: &'b [u8]) -> &'b [u8] {
+        at(bytes, self.name)
+    }
+
+    #[inline]
+    pub(crate) fn value_bytes<'b>(&self, bytes: &'b [u8]) -> &'b [u8] {
+        at(bytes, self.value)
+    }
+
+    #[inline]
+    pub(crate) fn known(&self) -> Option<&'static str> {
+        self.known
+    }
+}
+
+pub(crate) struct Request<'a> {
+    method: &'a str,
+    path: &'a str,
+    host: Option<(u16, u16)>,
+    host_idx: u8,
+    head_len: usize,
+    head_size: usize,
+    pub(crate) head_method: bool,
+    pub(crate) te_trailers: bool,
+    maybe_dup: bool,
+}
+
+#[cfg(feature = "answer-slab")]
+impl<'a> Request<'a> {
+    #[inline]
+    pub(crate) fn method(&self) -> &'a str {
+        self.method
+    }
+
+    #[inline]
+    pub(crate) fn path(&self) -> &'a str {
+        self.path
+    }
+
+    #[inline]
+    pub(crate) fn host_bytes<'b>(&self, bytes: &'b [u8]) -> Option<&'b [u8]> {
+        self.host.map(|h| at(bytes, h))
+    }
+
+    #[inline]
+    pub(crate) fn host_idx(&self) -> usize {
+        usize::from(self.host_idx)
+    }
+
+    #[inline]
+    pub(crate) fn maybe_dup(&self) -> bool {
+        self.maybe_dup
+    }
+}
+
+impl Request<'_> {
     pub(crate) fn body<'b>(&self, bytes: &'b [u8]) -> &'b [u8] {
         bytes.get(self.head_len..).unwrap_or_default()
     }
@@ -265,56 +508,55 @@ impl Request {
         groups: &mut NameGroups,
         w: &mut impl HeadWrite,
     ) -> Result<(), Full> {
-        w.method(ascii(at(bytes, self.method)))?;
-        w.path(ascii(at(bytes, self.path)))?;
+        w.method(self.method)?;
+        w.path(self.path)?;
         if let Some(host) = self.host {
             w.authority(ascii(at(bytes, host)))?;
         }
         w.scheme(if tls { "https" } else { "http" })?;
-        groups.build(lines.len(), |i| at(bytes, lines[i].0));
+        let mut scratch = [0u8; NAME_MAX];
+        if !self.maybe_dup {
+            let host_idx = usize::from(self.host_idx);
+            for (i, line) in lines.iter().enumerate() {
+                if i == host_idx {
+                    continue;
+                }
+                let lowered = match line.known {
+                    Some(k) => k,
+                    None => lower_name(at(bytes, line.name), &mut scratch),
+                };
+                w.pair(lowered, at(bytes, line.value))?;
+            }
+            return Ok(());
+        }
+        groups.build(lines.len(), |i| at(bytes, lines[i].name));
         for first in groups.firsts() {
-            let name = at(bytes, lines[first].0);
-            if name.len() == 4 && name.eq_ignore_ascii_case(b"host") {
+            if first == usize::from(self.host_idx) {
                 continue;
             }
-            let mut lowered = [0u8; NAME_MAX];
-            let lowered = &mut lowered[..name.len()];
-            lowered.copy_from_slice(name);
-            lowered.make_ascii_lowercase();
-            let lowered = ascii(lowered);
+            let lowered = match lines[first].known {
+                Some(k) => k,
+                None => lower_name(at(bytes, lines[first].name), &mut scratch),
+            };
             for i in groups.members(first) {
-                w.pair(lowered, at(bytes, lines[i].1))?;
+                w.pair(lowered, at(bytes, lines[i].value))?;
             }
         }
         Ok(())
     }
 
-    // Exact STREAM_HEAD byte length so capacity probes avoid double-encoding.
-    pub(crate) fn head_record_size(&self, bytes: &[u8], lines: &[ReqLine]) -> Option<usize> {
-        // STREAM_HEAD outer header (8) + StreamHead prefix (16) + H_SCHEME ("http"/"https", both 16).
-        let mut total = 24usize
-            .checked_add(HeadBuf::room(usize::from(self.method.1))?)?
-            .checked_add(HeadBuf::room(usize::from(self.path.1))?)?
-            .checked_add(16)?;
-        if let Some((_, len)) = self.host {
-            total = total.checked_add(HeadBuf::room(usize::from(len))?)?;
-        }
-        for &(name, value) in lines {
-            if name.1 == 4 && at(bytes, name).eq_ignore_ascii_case(b"host") {
-                continue;
-            }
-            let pair = 8usize
-                .checked_add(usize::from(name.1))?
-                .checked_add(usize::from(value.1))?;
-            total = total.checked_add(HeadBuf::room(pair)?)?;
-        }
-        Some(total)
+    // Exact STREAM_HEAD byte length precomputed during `parse_request_into`.
+    pub(crate) fn head_record_size(&self, _bytes: &[u8], _lines: &[ReqLine]) -> Option<usize> {
+        Some(self.head_size)
     }
 }
 
 // Parse a single complete keep-alive HTTP/1.1 request into a caller-reused header span buffer;
 // returns `None` to fall back to hyper.
-pub(crate) fn parse_request_into(bytes: &[u8], lines: &mut Vec<ReqLine>) -> Option<Request> {
+pub(crate) fn parse_request_into<'a>(
+    bytes: &'a [u8],
+    lines: &mut Vec<ReqLine>,
+) -> Option<Request<'a>> {
     lines.clear();
     if bytes.is_empty() || bytes.len() >= FIRST_READ || matches!(bytes[0], b'\r' | b'\n') {
         return None;
@@ -326,62 +568,91 @@ pub(crate) fn parse_request_into(bytes: &[u8], lines: &mut Vec<ReqLine>) -> Opti
         Ok(httparse::Status::Complete(n)) => n,
         _ => return None,
     };
-    let (method, path) = (req.method?, req.path?);
+    let (raw_method, path) = (req.method?, req.path?);
+    let method = known_method(raw_method.as_bytes()).unwrap_or(raw_method);
     if req.version != Some(1) || method == "CONNECT" || !plain_target(path.as_bytes()) {
         return None;
     }
+    // STREAM_HEAD outer header (8) + StreamHead prefix (16) + H_SCHEME ("http"/"https", both 16).
+    let mut head_size = 24usize
+        .checked_add(HeadBuf::room(method.len())?)?
+        .checked_add(HeadBuf::room(path.len())?)?
+        .checked_add(16)?;
     let mut taken = Request {
-        method: span(bytes, method.as_bytes()),
-        path: span(bytes, path.as_bytes()),
+        method,
+        path,
         host: None,
+        host_idx: u8::MAX,
         head_len,
+        head_size,
         head_method: method == "HEAD",
         te_trailers: false,
+        maybe_dup: false,
     };
     let mut length = None;
     let mut seen_host = false;
-    for h in req.headers.iter() {
+    let mut seen_mask = 0u64;
+    for (idx, h) in req.headers.iter().enumerate() {
         let (name, value) = (h.name.as_bytes(), h.value);
-        if name.len() > NAME_MAX || !name.iter().all(|&b| FAST_NAME_LUT[usize::from(b)]) {
+        let known = known_header_lower(name);
+        if known.is_none()
+            && (name.len() > NAME_MAX || !name.iter().all(|&b| FAST_NAME_LUT[usize::from(b)]))
+        {
             return None;
         }
-        match name.len() {
-            2 if name.eq_ignore_ascii_case(b"te") => {
-                if has_token(value, "trailers") {
-                    taken.te_trailers = true;
-                }
-            }
-            4 if name.eq_ignore_ascii_case(b"host") => {
-                if seen_host {
-                    return None;
-                }
-                seen_host = true;
-                if !host_value(value) {
-                    return None;
-                }
-                taken.host = Some(span(bytes, value));
-            }
-            6 if name.eq_ignore_ascii_case(b"expect") => return None,
-            7 if name.eq_ignore_ascii_case(b"upgrade") => return None,
-            10 if name.eq_ignore_ascii_case(b"connection") => {
-                if has_token(value, "close") {
-                    return None;
-                }
-            }
-            14 if name.eq_ignore_ascii_case(b"content-length") => {
-                if length.is_some() {
-                    return None;
-                }
-                length = Some(from_digits(value)?);
-            }
-            17 if name.eq_ignore_ascii_case(b"transfer-encoding") => return None,
-            _ => {}
+        let bit = name_bit(name);
+        if seen_mask & bit != 0 {
+            taken.maybe_dup = true;
         }
-        lines.push((span(bytes, name), span(bytes, value)));
+        seen_mask |= bit;
+        let mut is_host = false;
+        if let Some(k) = known {
+            match k {
+                "te" if has_token(value, "trailers") => taken.te_trailers = true,
+                "host" => {
+                    if seen_host {
+                        return None;
+                    }
+                    seen_host = true;
+                    if !host_value(value) {
+                        return None;
+                    }
+                    is_host = true;
+                    taken.host = Some(span(bytes, value));
+                    taken.host_idx = idx as u8;
+                    head_size = head_size.checked_add(HeadBuf::room(value.len())?)?;
+                }
+                "connection" if has_token(value, "close") => return None,
+                "content-length" => {
+                    if length.is_some() {
+                        return None;
+                    }
+                    length = Some(from_digits(value)?);
+                }
+                "transfer-encoding" => return None,
+                _ => {}
+            }
+        } else {
+            match name.len() {
+                6 if name.eq_ignore_ascii_case(b"expect") => return None,
+                7 if name.eq_ignore_ascii_case(b"upgrade") => return None,
+                _ => {}
+            }
+        }
+        if !is_host {
+            let pair = 8usize.checked_add(name.len())?.checked_add(value.len())?;
+            head_size = head_size.checked_add(HeadBuf::room(pair)?)?;
+        }
+        lines.push(ReqLine {
+            name: span(bytes, name),
+            value: span(bytes, value),
+            known,
+        });
     }
     if !seen_host {
         return None;
     }
+    taken.head_size = head_size;
     let whole = u64::try_from(head_len)
         .ok()?
         .checked_add(length.unwrap_or(0))?;
@@ -520,17 +791,28 @@ fn name_hash(name: &[u8]) -> u64 {
 pub(crate) struct Lines {
     spans: Vec<[u32; 4]>,
     groups: NameGroups,
+    maybe_dup: bool,
+    all_lower: bool,
+    first_cl_zero: bool,
 }
 
 pub(crate) trait LineSet {
     fn count(&self) -> usize;
     fn name(&self, i: usize) -> &[u8];
     fn value(&self, i: usize) -> &[u8];
+    fn maybe_dup(&self) -> bool {
+        true
+    }
+    fn all_lower(&self) -> bool {
+        false
+    }
 }
 
 pub(crate) struct HeadLines<'a> {
     pub(crate) head: &'a [u8],
     pub(crate) spans: &'a [[u32; 4]],
+    pub(crate) maybe_dup: bool,
+    pub(crate) all_lower: bool,
 }
 
 impl LineSet for HeadLines<'_> {
@@ -549,6 +831,12 @@ impl LineSet for HeadLines<'_> {
             .get(at as usize..(at + len) as usize)
             .unwrap_or_default()
     }
+    fn maybe_dup(&self) -> bool {
+        self.maybe_dup
+    }
+    fn all_lower(&self) -> bool {
+        self.all_lower
+    }
 }
 
 pub(crate) struct RefusalLines;
@@ -563,12 +851,23 @@ impl LineSet for RefusalLines {
     fn value(&self, _: usize) -> &[u8] {
         b"text/plain; charset=utf-8"
     }
+    fn maybe_dup(&self) -> bool {
+        false
+    }
+    fn all_lower(&self) -> bool {
+        true
+    }
 }
 
 impl Lines {
     pub(crate) fn read(&mut self, head: &[u8]) -> Result<u16, Fail> {
         self.spans.clear();
+        self.maybe_dup = false;
+        self.all_lower = true;
+        self.first_cl_zero = false;
         let mut status = None;
+        let mut seen_mask = 0u64;
+        let mut seen_cl = false;
         let offset = |part: &[u8]| {
             u32::try_from((part.as_ptr() as usize).saturating_sub(head.as_ptr() as usize))
                 .unwrap_or(u32::MAX)
@@ -588,18 +887,49 @@ impl Lines {
                         .value
                         .pair()
                         .map_err(|_| invalid("a head line is not a pair"))?;
-                    if !field_name(name.as_bytes()) {
-                        return Err(invalid("a head line's name is not an HTTP field name"));
+                    let name_bytes = name.as_bytes();
+                    if let Some(exact) = known_exact_lower(name_bytes) {
+                        if !field_value(value) {
+                            return Err(invalid(
+                                "a head line's value holds a byte an HTTP field cannot carry",
+                            ));
+                        }
+                        if !seen_cl && exact == "content-length" {
+                            seen_cl = true;
+                            self.first_cl_zero =
+                                !value.is_empty() && value.iter().all(|byte| *byte == b'0');
+                        }
+                    } else {
+                        let (valid_name, has_upper) = field_name_case(name_bytes);
+                        if !valid_name {
+                            return Err(invalid("a head line's name is not an HTTP field name"));
+                        }
+                        if !field_value(value) {
+                            return Err(invalid(
+                                "a head line's value holds a byte an HTTP field cannot carry",
+                            ));
+                        }
+                        if has_upper {
+                            self.all_lower = false;
+                        }
+                        if !seen_cl
+                            && name_bytes.len() == 14
+                            && name_bytes.eq_ignore_ascii_case(b"content-length")
+                        {
+                            seen_cl = true;
+                            self.first_cl_zero =
+                                !value.is_empty() && value.iter().all(|byte| *byte == b'0');
+                        }
                     }
-                    if !field_value(value) {
-                        return Err(invalid(
-                            "a head line's value holds a byte an HTTP field cannot carry",
-                        ));
+                    let bit = name_bit(name_bytes);
+                    if seen_mask & bit != 0 {
+                        self.maybe_dup = true;
                     }
+                    seen_mask |= bit;
                     let len = |b: &[u8]| u32::try_from(b.len()).unwrap_or(u32::MAX);
                     self.spans.push([
-                        offset(name.as_bytes()),
-                        len(name.as_bytes()),
+                        offset(name_bytes),
+                        len(name_bytes),
                         offset(value),
                         len(value),
                     ]);
@@ -627,13 +957,25 @@ impl Lines {
         status.ok_or_else(|| invalid("a response head states no H_STATUS"))
     }
 
+    pub(crate) fn first_cl_zero(&self) -> bool {
+        self.first_cl_zero
+    }
+
     pub(crate) fn shrink(&mut self) {
         self.spans = Vec::new();
         self.groups.shrink();
+        self.maybe_dup = false;
+        self.all_lower = true;
+        self.first_cl_zero = false;
     }
 
-    pub(crate) fn split(&mut self) -> (&[[u32; 4]], &mut NameGroups) {
-        (&self.spans, &mut self.groups)
+    pub(crate) fn split(&mut self) -> (&[[u32; 4]], &mut NameGroups, bool, bool) {
+        (
+            &self.spans,
+            &mut self.groups,
+            self.maybe_dup,
+            self.all_lower,
+        )
     }
 }
 
@@ -666,7 +1008,7 @@ thread_local! {
 }
 
 // Render cached IMF-fixdate from the host-supplied wall second so the plugin never reads OS clocks.
-fn date(dst: &mut Vec<u8>, second: u64) {
+fn date_to(dst: &mut impl WireTarget, second: u64) {
     // Clamp before the lookup so no input can match the `u64::MAX` "nothing cached" key.
     let second = second.min(LAST_DATE_SECOND);
     DATE.with(|cached| {
@@ -678,13 +1020,14 @@ fn date(dst: &mut Vec<u8>, second: u64) {
             let _ = write!(w, "{}", httpdate::HttpDate::from(at));
             *cached = (second, rendered);
         }
-        dst.extend_from_slice(&cached.1);
+        dst.write_plain(&cached.1);
     });
 }
 
-// Port of hyper's HTTP/1.1 `Server::encode` (statuses 200..=599, non-CONNECT) with lowercased names.
-pub(crate) fn encode_head(
-    dst: &mut Vec<u8>,
+// Port of hyper's HTTP/1.1 `Server::encode` (statuses 200..=599, non-CONNECT) writing straight
+// into any `WireTarget` (`SliceTarget` / `AnswerSlab` arena or `Vec<u8>`) with Q24 custody.
+pub(crate) fn encode_head_to(
+    dst: &mut impl WireTarget,
     status: StatusCode,
     lines: &impl LineSet,
     groups: &mut NameGroups,
@@ -692,15 +1035,14 @@ pub(crate) fn encode_head(
     head_method: bool,
     date_second: u64,
 ) -> Result<Head, Refused> {
-    dst.clear();
     if status == StatusCode::OK {
-        dst.extend_from_slice(b"HTTP/1.1 200 OK\r\n");
+        dst.write_plain(b"HTTP/1.1 200 OK\r\n");
     } else {
-        dst.extend_from_slice(b"HTTP/1.1 ");
-        dst.extend_from_slice(status.as_str().as_bytes());
-        dst.push(b' ');
-        dst.extend_from_slice(status.canonical_reason().unwrap_or("<none>").as_bytes());
-        dst.extend_from_slice(b"\r\n");
+        dst.write_plain(b"HTTP/1.1 ");
+        dst.write_plain(status.as_str().as_bytes());
+        dst.write_plain(b" ");
+        dst.write_plain(status.canonical_reason().unwrap_or("<none>").as_bytes());
+        dst.write_plain(b"\r\n");
     }
     let bodiless = matches!(status.as_u16(), 204 | 304);
     // RFC 9110 §15.3.6: 205 Reset Content carries no content while keeping zero-length framing.
@@ -722,153 +1064,258 @@ pub(crate) fn encode_head(
     let mut must_write_chunked = false;
     let mut prev_len: Option<u64> = None;
 
-    groups.build(lines.count(), |i| lines.name(i));
-    for first in groups.firsts() {
+    let all_lower = lines.all_lower();
+    if !lines.maybe_dup() {
+        for i in 0..lines.count() {
+            let name = lines.name(i);
+            let value = lines.value(i);
+            match name.len() {
+                4 if name.eq_ignore_ascii_case(b"date") => {
+                    wrote_date = true;
+                    dst.write_plain(b"date: ");
+                    dst.write_plain(value);
+                    dst.write_plain(b"\r\n");
+                }
+                7 if name.eq_ignore_ascii_case(b"trailer") => {
+                    if !can_chunked {
+                        continue;
+                    }
+                    dst.write_plain(b"trailer: ");
+                    dst.write_plain(value);
+                    dst.write_plain(b"\r\n");
+                    if visible(value) {
+                        let names = value
+                            .split(|&b| b == b',')
+                            .filter_map(|s| HeaderName::from_bytes(s.trim_ascii()).ok());
+                        allowed.get_or_insert_with(Vec::new).extend(names);
+                    }
+                }
+                10 if name.eq_ignore_ascii_case(b"connection") => {
+                    if !is_last && has_token(value, "close") {
+                        is_last = true;
+                    }
+                    dst.write_plain(b"connection: ");
+                    dst.write_plain(value);
+                    dst.write_plain(b"\r\n");
+                }
+                14 if name.eq_ignore_ascii_case(b"content-length") => {
+                    if wrote_len {
+                        return Err(Refused);
+                    }
+                    match body {
+                        BodyLen::Known(known) => {
+                            enc = Enc::Length(known);
+                            dst.write_plain(b"content-length: ");
+                            dst.write_plain(value);
+                            dst.write_plain(b"\r\n");
+                            wrote_len = true;
+                        }
+                        BodyLen::Unknown => match from_digits(value) {
+                            Some(len) => {
+                                enc = Enc::Length(len);
+                                dst.write_plain(b"content-length: ");
+                                dst.write_plain(value);
+                                dst.write_plain(b"\r\n");
+                                wrote_len = true;
+                            }
+                            None => return Err(Refused),
+                        },
+                        BodyLen::None => {
+                            if head_method {
+                                wrote_len = true;
+                                dst.write_plain(b"content-length: ");
+                                dst.write_plain(value);
+                                dst.write_plain(b"\r\n");
+                            }
+                        }
+                    }
+                }
+                17 if name.eq_ignore_ascii_case(b"transfer-encoding") => {
+                    if wrote_len {
+                        return Err(Refused);
+                    }
+                    if !can_chunked {
+                        continue;
+                    }
+                    wrote_len = true;
+                    enc = Enc::Chunked(None);
+                    dst.write_plain(b"transfer-encoding: ");
+                    dst.write_plain(value);
+                    dst.write_plain(if !is_chunked(value) {
+                        b", chunked\r\n"
+                    } else {
+                        b"\r\n"
+                    });
+                }
+                _ => {
+                    if all_lower {
+                        dst.write_plain(name);
+                    } else {
+                        dst.write_lower(name);
+                    }
+                    dst.write_plain(b": ");
+                    dst.write_secret(value);
+                    dst.write_plain(b"\r\n");
+                }
+            }
+        }
+    } else {
+        groups.build(lines.count(), |i| lines.name(i));
+        for first in groups.firsts() {
+            if is_name_written {
+                dst.write_plain(if must_write_chunked {
+                    b", chunked\r\n"
+                } else {
+                    b"\r\n"
+                });
+            }
+            is_name_written = false;
+            must_write_chunked = false;
+            let name = lines.name(first);
+            let (cl, te, conn, dt, tr) = match name.len() {
+                4 if name.eq_ignore_ascii_case(b"date") => (false, false, false, true, false),
+                7 if name.eq_ignore_ascii_case(b"trailer") => (false, false, false, false, true),
+                10 if name.eq_ignore_ascii_case(b"connection") => {
+                    (false, false, true, false, false)
+                }
+                14 if name.eq_ignore_ascii_case(b"content-length") => {
+                    (true, false, false, false, false)
+                }
+                17 if name.eq_ignore_ascii_case(b"transfer-encoding") => {
+                    (false, true, false, false, false)
+                }
+                _ => (false, false, false, false, false),
+            };
+            for k in groups.members(first) {
+                let value = lines.value(k);
+                if cl {
+                    if wrote_len && !is_name_written {
+                        return Err(Refused);
+                    }
+                    match body {
+                        BodyLen::Known(known) => {
+                            if !is_name_written {
+                                enc = Enc::Length(known);
+                                dst.write_plain(b"content-length: ");
+                                dst.write_plain(value);
+                                wrote_len = true;
+                                is_name_written = true;
+                            }
+                            continue;
+                        }
+                        BodyLen::Unknown => match from_digits(value) {
+                            Some(len) => {
+                                if let Some(prev) = prev_len {
+                                    if prev != len {
+                                        return Err(Refused);
+                                    }
+                                    continue;
+                                }
+                                enc = Enc::Length(len);
+                                dst.write_plain(b"content-length: ");
+                                dst.write_plain(value);
+                                wrote_len = true;
+                                is_name_written = true;
+                                prev_len = Some(len);
+                                continue;
+                            }
+                            None => return Err(Refused),
+                        },
+                        BodyLen::None => {
+                            if !head_method {
+                                continue;
+                            }
+                        }
+                    }
+                    wrote_len = true;
+                } else if te {
+                    if wrote_len && !is_name_written {
+                        return Err(Refused);
+                    }
+                    if !can_chunked {
+                        continue;
+                    }
+                    wrote_len = true;
+                    must_write_chunked = !is_chunked(value);
+                    if !is_name_written {
+                        enc = Enc::Chunked(None);
+                        is_name_written = true;
+                        dst.write_plain(b"transfer-encoding: ");
+                    } else {
+                        dst.write_plain(b", ");
+                    }
+                    dst.write_plain(value);
+                    continue;
+                } else if conn {
+                    if !is_last && has_token(value, "close") {
+                        is_last = true;
+                    }
+                    if !is_name_written {
+                        is_name_written = true;
+                        dst.write_plain(b"connection: ");
+                    } else {
+                        dst.write_plain(b", ");
+                    }
+                    dst.write_plain(value);
+                    continue;
+                } else if dt {
+                    wrote_date = true;
+                } else if tr {
+                    if !can_chunked {
+                        continue;
+                    }
+                    if !is_name_written {
+                        is_name_written = true;
+                        dst.write_plain(b"trailer: ");
+                    } else {
+                        dst.write_plain(b", ");
+                    }
+                    dst.write_plain(value);
+                    if visible(value) {
+                        let names = value
+                            .split(|&b| b == b',')
+                            .filter_map(|s| HeaderName::from_bytes(s.trim_ascii()).ok());
+                        allowed.get_or_insert_with(Vec::new).extend(names);
+                    }
+                    continue;
+                }
+                // Lowercase header names to match hyper's wire encoding.
+                if all_lower {
+                    dst.write_plain(name);
+                } else {
+                    dst.write_lower(name);
+                }
+                dst.write_plain(b": ");
+                dst.write_secret(value);
+                dst.write_plain(b"\r\n");
+            }
+        }
         if is_name_written {
-            dst.extend_from_slice(if must_write_chunked {
+            dst.write_plain(if must_write_chunked {
                 b", chunked\r\n"
             } else {
                 b"\r\n"
             });
         }
-        is_name_written = false;
-        must_write_chunked = false;
-        let name = lines.name(first);
-        let is = |want: &str| name.eq_ignore_ascii_case(want.as_bytes());
-        let (cl, te, conn, dt, tr) = (
-            is("content-length"),
-            is("transfer-encoding"),
-            is("connection"),
-            is("date"),
-            is("trailer"),
-        );
-        for k in groups.members(first) {
-            let value = lines.value(k);
-            if cl {
-                if wrote_len && !is_name_written {
-                    return Err(Refused);
-                }
-                match body {
-                    BodyLen::Known(known) => {
-                        if !is_name_written {
-                            enc = Enc::Length(known);
-                            dst.extend_from_slice(b"content-length: ");
-                            dst.extend_from_slice(value);
-                            wrote_len = true;
-                            is_name_written = true;
-                        }
-                        continue;
-                    }
-                    BodyLen::Unknown => match from_digits(value) {
-                        Some(len) => {
-                            if let Some(prev) = prev_len {
-                                if prev != len {
-                                    return Err(Refused);
-                                }
-                                continue;
-                            }
-                            enc = Enc::Length(len);
-                            dst.extend_from_slice(b"content-length: ");
-                            dst.extend_from_slice(value);
-                            wrote_len = true;
-                            is_name_written = true;
-                            prev_len = Some(len);
-                            continue;
-                        }
-                        None => return Err(Refused),
-                    },
-                    BodyLen::None => {
-                        if !head_method {
-                            continue;
-                        }
-                    }
-                }
-                wrote_len = true;
-            } else if te {
-                if wrote_len && !is_name_written {
-                    return Err(Refused);
-                }
-                if !can_chunked {
-                    continue;
-                }
-                wrote_len = true;
-                must_write_chunked = !is_chunked(value);
-                if !is_name_written {
-                    enc = Enc::Chunked(None);
-                    is_name_written = true;
-                    dst.extend_from_slice(b"transfer-encoding: ");
-                } else {
-                    dst.extend_from_slice(b", ");
-                }
-                dst.extend_from_slice(value);
-                continue;
-            } else if conn {
-                if !is_last && has_token(value, "close") {
-                    is_last = true;
-                }
-                if !is_name_written {
-                    is_name_written = true;
-                    dst.extend_from_slice(b"connection: ");
-                } else {
-                    dst.extend_from_slice(b", ");
-                }
-                dst.extend_from_slice(value);
-                continue;
-            } else if dt {
-                wrote_date = true;
-            } else if tr {
-                if !can_chunked {
-                    continue;
-                }
-                if !is_name_written {
-                    is_name_written = true;
-                    dst.extend_from_slice(b"trailer: ");
-                } else {
-                    dst.extend_from_slice(b", ");
-                }
-                dst.extend_from_slice(value);
-                if visible(value) {
-                    let names = value
-                        .split(|&b| b == b',')
-                        .filter_map(|s| HeaderName::from_bytes(s.trim_ascii()).ok());
-                    allowed.get_or_insert_with(Vec::new).extend(names);
-                }
-                continue;
-            }
-            // Lowercase header names to match hyper's wire encoding.
-            let start = dst.len();
-            dst.extend_from_slice(name);
-            dst[start..].make_ascii_lowercase();
-            dst.extend_from_slice(b": ");
-            dst.extend_from_slice(value);
-            dst.extend_from_slice(b"\r\n");
-        }
-    }
-    if is_name_written {
-        dst.extend_from_slice(if must_write_chunked {
-            b", chunked\r\n"
-        } else {
-            b"\r\n"
-        });
     }
     if !wrote_len {
         enc = match body {
             BodyLen::Unknown if can_chunked => {
-                dst.extend_from_slice(b"transfer-encoding: chunked\r\n");
+                dst.write_plain(b"transfer-encoding: chunked\r\n");
                 Enc::Chunked(None)
             }
             BodyLen::Unknown => Enc::Length(0),
             BodyLen::None | BodyLen::Known(0) => {
                 if implicit_zero {
-                    dst.extend_from_slice(b"content-length: 0\r\n");
+                    dst.write_plain(b"content-length: 0\r\n");
                 }
                 Enc::Length(0)
             }
             BodyLen::Known(len) => {
                 if can_length {
-                    dst.extend_from_slice(b"content-length: ");
-                    push_u64(dst, len);
-                    dst.extend_from_slice(b"\r\n");
+                    dst.write_plain(b"content-length: ");
+                    push_u64_to(dst, len);
+                    dst.write_plain(b"\r\n");
                     Enc::Length(len)
                 } else {
                     Enc::Length(0)
@@ -880,16 +1327,30 @@ pub(crate) fn encode_head(
         enc = Enc::Length(0);
     }
     if !wrote_date {
-        dst.extend_from_slice(b"date: ");
-        date(dst, date_second);
-        dst.extend_from_slice(b"\r\n\r\n");
+        dst.write_plain(b"date: ");
+        date_to(dst, date_second);
+        dst.write_plain(b"\r\n\r\n");
     } else {
-        dst.extend_from_slice(b"\r\n");
+        dst.write_plain(b"\r\n");
     }
     if let (Enc::Chunked(fields), Some(names)) = (&mut enc, allowed) {
         *fields = Some(names);
     }
     Ok(Head { enc, last: is_last })
+}
+
+// Convenience wrapper encoding into a `Vec<u8>` buffer.
+pub(crate) fn encode_head(
+    dst: &mut Vec<u8>,
+    status: StatusCode,
+    lines: &impl LineSet,
+    groups: &mut NameGroups,
+    body: BodyLen,
+    head_method: bool,
+    date_second: u64,
+) -> Result<Head, Refused> {
+    dst.clear();
+    encode_head_to(dst, status, lines, groups, body, head_method, date_second)
 }
 
 fn needs_chunked_append(head: &[u8], spans: &[[u32; 4]]) -> bool {
@@ -908,7 +1369,7 @@ fn needs_chunked_append(head: &[u8], spans: &[[u32; 4]]) -> bool {
         })
 }
 
-pub(crate) fn push_u64(dst: &mut Vec<u8>, mut n: u64) {
+pub(crate) fn push_u64_to(dst: &mut impl WireTarget, mut n: u64) {
     let mut buf = [0u8; 20];
     let mut i = buf.len();
     loop {
@@ -919,7 +1380,12 @@ pub(crate) fn push_u64(dst: &mut Vec<u8>, mut n: u64) {
             break;
         }
     }
-    dst.extend_from_slice(&buf[i..]);
+    dst.write_plain(&buf[i..]);
+}
+
+#[cfg(test)]
+pub(crate) fn push_u64(dst: &mut Vec<u8>, n: u64) {
+    push_u64_to(dst, n);
 }
 
 pub(crate) fn format_chunk_size(mut len: usize, buf: &mut [u8; 18]) -> &[u8] {
@@ -980,7 +1446,7 @@ pub(crate) fn encode_trailers(
             }
             dst.extend_from_slice(name.as_str().as_bytes());
             dst.extend_from_slice(b": ");
-            dst.extend_from_slice(value.as_bytes());
+            crate::fast::append_protected(dst, value.as_bytes());
             dst.extend_from_slice(b"\r\n");
         }
     }

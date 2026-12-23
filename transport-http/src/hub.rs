@@ -334,6 +334,29 @@ impl Wire {
             (END_FAILED, 0)
         }
     }
+
+    // Preview `end(Ended::Flush)` without mutating state so `AnswerSlab` writes stay atomic on `Full`.
+    #[cfg(feature = "answer-slab")]
+    pub(crate) fn preview_end(&self, pay_added: u64) -> Option<(u32, u32)> {
+        if self.ended || !self.told || !self.engine_ended {
+            return None;
+        }
+        if self.cancelled {
+            return Some((END_FAILED, 0));
+        }
+        let payload_out = if self.refusal {
+            self.payload_out
+        } else {
+            self.payload_out.saturating_add(pay_added)
+        };
+        if self.refusal || payload_out == self.body_given {
+            Some((END_FLUSH, 0))
+        } else if payload_out == 0 {
+            Some((END_FLUSH, END_NO_BODY))
+        } else {
+            Some((END_FAILED, 0))
+        }
+    }
 }
 
 struct Stream {

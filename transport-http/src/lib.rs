@@ -233,6 +233,8 @@ impl Transport for Http {
         d.listener_slot("listen");
         d.listener_slot("admin_listen");
         d.idle();
+        #[cfg(feature = "answer-slab")]
+        d.answer_slab();
         for (name, port, flags) in SCHEMES {
             d.scheme(name, port, flags);
         }
@@ -267,6 +269,10 @@ impl Transport for Http {
             Session::Server(s) => s.ingest_bounded(now, rx, out),
             Session::Client(s) => {
                 // A dialled session takes all of `rx`: the host closes it on unconsumed bytes.
+                #[cfg(feature = "answer-slab")]
+                if s.try_ingest_slab(now, rx, out) {
+                    return Ok(());
+                }
                 put_taken(out, rx.len())?;
                 s.ingest(now, rx, out)
             }
@@ -280,7 +286,11 @@ impl Transport for Http {
         e: &Emit<'_>,
         out: &mut Wire<'_, '_>,
     ) -> Result<(), Fail> {
-        let now = cx.services().mono_ns();
+        let now = if e.pieces == piece::IDLE {
+            0
+        } else {
+            cx.services().mono_ns()
+        };
         // At most HEAD, BODY, and TRAILERS carry bytes; END has an empty payload.
         let (lent, n) = e.lend::<3>();
         let args = (e.arg, e.credit);
