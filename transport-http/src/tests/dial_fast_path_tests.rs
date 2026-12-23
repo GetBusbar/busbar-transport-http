@@ -1669,21 +1669,30 @@ fn a_blocked_no_new_streams_retries_immediately_even_if_the_exchange_closes() {
         let mut full = Reply::new();
         open_get(hyper).ingest(3, response, &mut full).unwrap();
         let prefix = records(full.as_bytes());
-        assert_eq!(prefix[1].0, tag::NO_NEW_STREAMS);
-        assert_eq!(prefix[2].0, tag::WAKE_AT);
+        // The head ends the request timeout, so no deadline follows the notice.
+        let tags: Vec<_> = prefix.iter().map(|r| r.0).collect();
+        assert_eq!(
+            tags,
+            [tag::STREAM_HEAD, tag::NO_NEW_STREAMS],
+            "hyper={hyper}"
+        );
         for close in [false, true] {
             let mut s = open_get(hyper);
-            // The head and one control slot fit, leaving no room for NO_NEW_STREAMS.
-            let mut room = vec![0; full.as_bytes().len() - 8];
+            // The head and one 16-byte control slot, 8 bytes more than the head and the notice.
+            let mut room = vec![0; full.as_bytes().len() + 8];
             let mut out = Fixed::new(&mut room);
             s.ingest(3, response, &mut out).unwrap();
-            assert_eq!(
-                records(out.as_bytes()),
-                [
+            // The fast path keeps the control slot free while the exchange is open, which blocks
+            // the notice. hyper has no timer left to keep it for, so the notice fits at once.
+            let first = if hyper {
+                prefix.clone()
+            } else {
+                vec![
                     prefix[0].clone(),
-                    (tag::WAKE_AT, 3u64.to_le_bytes().to_vec())
+                    (tag::WAKE_AT, 3u64.to_le_bytes().to_vec()),
                 ]
-            );
+            };
+            assert_eq!(records(out.as_bytes()), first, "hyper={hyper}");
             let mut retry = Reply::new();
             if close {
                 s.ingest(4, b"x", &mut retry).unwrap();
@@ -1692,7 +1701,8 @@ fn a_blocked_no_new_streams_retries_immediately_even_if_the_exchange_closes() {
             }
             assert_eq!(
                 crate::common::count(&records(retry.as_bytes()), tag::NO_NEW_STREAMS),
-                1
+                usize::from(!hyper),
+                "hyper={hyper}"
             );
             let mut later = Reply::new();
             s.timer(5, &mut later).unwrap();
