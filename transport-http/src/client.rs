@@ -169,6 +169,17 @@ async fn within<T>(
     .await
 }
 
+async fn while_alive<T>(hub: &Hub, id: u64, fut: impl Future<Output = T>) -> Option<T> {
+    let mut fut = pin!(fut);
+    std::future::poll_fn(|cx| {
+        if !hub.exchange_alive(id, cx.waker()) {
+            return Poll::Ready(None);
+        }
+        fut.as_mut().poll(cx).map(Some)
+    })
+    .await
+}
+
 // Map hyper/h2 errors to `(code, flags)`, setting `RESET_NOT_PROCESSED` only when the peer
 // provably never acted on the stream (canceled pre-write, REFUSED_STREAM, or remote GOAWAY).
 fn failure(err: &hyper::Error) -> (u32, u32) {
@@ -189,38 +200,45 @@ fn failure(err: &hyper::Error) -> (u32, u32) {
     }
 }
 
-// When `head_limit` is `Some`, the request body is open-ended so the timeout bounds only the response head.
+// Bounds only the wait for the response head; response body streaming runs unbounded once headers arrive.
 async fn run(
     hub: &Hub,
     id: u64,
     req: Request<OutBody>,
     credit: bool,
-    head_limit: Option<&mut std::pin::Pin<Box<dyn hyper::rt::Sleep>>>,
+    mut sleep: Pin<Box<dyn hyper::rt::Sleep>>,
 ) -> Result<Option<(hyper::body::Incoming, u64)>, (u32, u32)> {
     let never = (RESET_PROTOCOL, RESET_NOT_PROCESSED);
     let unsent = (RESET_PROTOCOL, 0);
     let mut keep = H1Sender { hub, sender: None };
-    let resp = match sender(hub).await.ok_or(never)? {
+    let resp = match within(hub, id, &mut sleep, sender(hub))
+        .await
+        .ok_or((RESET_TIMEOUT, 0))?
+        .ok_or(never)?
+    {
         Sender::H2(mut sender) => {
             hub.lock().next_request(id);
             let sent = sender.send_request(req);
             // Drive h2 immediately: a SETTINGS reduction between ID assignment and HEADERS write
             // can otherwise park the request where RESET still preserves its HEADERS.
             hub.dispatch_h2();
-            match head_limit {
-                Some(sleep) => within(hub, id, sleep, sent)
-                    .await
-                    .ok_or((RESET_TIMEOUT, 0))?,
-                None => sent.await,
-            }
+            within(hub, id, &mut sleep, sent)
+                .await
+                .ok_or((RESET_TIMEOUT, 0))?
         }
         Sender::H1(sender) => {
             let sender = keep.sender.insert(sender);
-            sender.ready().await.map_err(|_| never)?;
+            within(hub, id, &mut sleep, sender.ready())
+                .await
+                .ok_or((RESET_TIMEOUT, 0))?
+                .map_err(|_| never)?;
             hub.lock().next_message(id);
-            sender.send_request(req).await
+            within(hub, id, &mut sleep, sender.send_request(req))
+                .await
+                .ok_or((RESET_TIMEOUT, 0))?
         }
     };
+    drop(sleep);
     let (parts, body) = resp
         .map_err(|e| {
             let h2 = std::error::Error::source(&e).and_then(|s| s.downcast_ref::<h2::Error>());
@@ -249,7 +267,10 @@ async fn run(
         head,
     });
     let pending_credit = if !end {
-        pump(hub, id, body, credit).await
+        match while_alive(hub, id, pump(hub, id, body, credit)).await {
+            Some(pending) => pending,
+            None => return Err((RESET_PROTOCOL, 0)),
+        }
     } else {
         None
     };
@@ -275,14 +296,7 @@ impl Drop for H1Sender<'_> {
     }
 }
 
-async fn exchange(
-    live: Live,
-    req: Request<OutBody>,
-    timer: MemTimer,
-    limit: Duration,
-    h2: bool,
-    open: bool,
-) {
+async fn exchange(live: Live, req: Request<OutBody>, timer: MemTimer, limit: Duration, h2: bool) {
     let (hub, id) = (&*live.hub, live.id);
     let mut sleep = timer.sleep(limit);
     if h2 {
@@ -300,15 +314,9 @@ async fn exchange(
             return;
         }
     }
-    let done = if open {
-        Some(run(hub, id, req, h2, Some(&mut sleep)).await)
-    } else {
-        within(hub, id, &mut sleep, run(hub, id, req, h2, None)).await
-    };
-    let (reset, pending_credit) = match done {
-        Some(Ok(pending)) => (None, pending),
-        Some(Err(how)) => (Some(how), None),
-        None => (Some((RESET_TIMEOUT, 0)), None),
+    let (reset, pending_credit) = match run(hub, id, req, h2, sleep).await {
+        Ok(pending) => (None, pending),
+        Err(how) => (Some(how), None),
     };
     hub.lock().exchanged(id, reset);
     if let Some((body, owed)) = pending_credit {
@@ -709,7 +717,6 @@ impl ClientSession {
             self.mio.timer(),
             self.settings.request_timeout,
             self.h2,
-            open,
         ));
         Ok(id)
     }
