@@ -545,14 +545,13 @@ fn push_trailer(ck: &mut Chunked, b: u8) -> Result<(), ()> {
     Ok(())
 }
 
-// Mirrors hyper's chunked decoder; when `late` is set, stops after one buffered data frame.
+// Mirrors hyper's chunked decoder.
 fn decode_chunked(
     ck: &mut Chunked,
     buf: &[u8],
     at: &mut usize,
     acc: &mut Vec<u8>,
     eof: bool,
-    late: Option<Late>,
     mut on_chunk: impl FnMut(&[u8]),
 ) -> Result<bool, ()> {
     loop {
@@ -563,10 +562,7 @@ fn decode_chunked(
                 if avail == 0 {
                     return if eof { Err(()) } else { Ok(false) };
                 }
-                let mut n = usize::try_from(ck.size).map_or(avail, |s| s.min(avail));
-                if let Some(late) = late {
-                    n = n.min(late.buffered(*at, buf.len()) - *at);
-                }
+                let n = usize::try_from(ck.size).map_or(avail, |s| s.min(avail));
                 let chunk = &buf[*at..*at + n];
                 *at += n;
                 ck.size -= n as u64;
@@ -587,10 +583,6 @@ fn decode_chunked(
                         acc.clear();
                     }
                     append_protected(acc, chunk);
-                }
-                if late.is_some() {
-                    // hyper's exchange took this one frame before its sleep ended it.
-                    return Ok(false);
                 }
                 continue;
             }
@@ -700,67 +692,6 @@ fn decode_chunked(
             }
             Ck::Body | Ck::End => ck.st,
         };
-    }
-}
-
-// Mirrors hyper's `ReadStrategy::Adaptive` buffer sizing so late-timeout cut points match.
-#[derive(Clone, Copy)]
-struct ReadSize {
-    next: usize,
-    decrease_now: bool,
-}
-
-impl ReadSize {
-    const FIRST: ReadSize = ReadSize {
-        next: READ_FIRST,
-        decrease_now: false,
-    };
-
-    fn record(&mut self, bytes_read: usize) {
-        if bytes_read >= self.next {
-            self.next = self.next.saturating_mul(2).min(READ_MAX);
-            self.decrease_now = false;
-        } else {
-            let decr_to = (usize::MAX >> (self.next.leading_zeros() + 2)) + 1;
-            if bytes_read < decr_to {
-                if self.decrease_now {
-                    self.next = decr_to.max(READ_FIRST);
-                    self.decrease_now = false;
-                } else {
-                    self.decrease_now = true;
-                }
-            } else {
-                self.decrease_now = false;
-            }
-        }
-    }
-
-    fn read_all(&mut self, mut len: usize) {
-        while len > 0 {
-            let n = self.next.min(len);
-            self.record(n);
-            len -= n;
-        }
-    }
-}
-
-// Tracks where hyper's read buffer would end when ingest arrives at or past the request deadline.
-#[derive(Clone, Copy)]
-struct Late {
-    old: usize,
-    size: ReadSize,
-}
-
-impl Late {
-    fn buffered(self, pos: usize, total: usize) -> usize {
-        let mut end = self.old;
-        let mut size = self.size;
-        while end <= pos && end < total {
-            let n = size.next.min(total - end);
-            size.record(n);
-            end += n;
-        }
-        end.min(total)
     }
 }
 
@@ -932,7 +863,6 @@ pub(crate) struct Dial {
     ex: Option<Exchange>,
     reqs: Vec<(u64, Wire)>,
     rbuf: Vec<u8>,
-    read_size: ReadSize,
     eof: bool,
     over: bool,
     pub(crate) no_new: bool,
@@ -960,7 +890,6 @@ impl Dial {
             ex: None,
             reqs: Vec::new(),
             rbuf: Vec::new(),
-            read_size: ReadSize::FIRST,
             eof: false,
             over: false,
             no_new: false,
@@ -1003,7 +932,12 @@ impl Dial {
         if self.over {
             return;
         }
-        if let Some(id) = self.ex.as_ref().filter(|e| now >= e.deadline).map(|e| e.id) {
+        if let Some(id) = self
+            .ex
+            .as_ref()
+            .filter(|e| matches!(e.phase, Phase::Head { .. }) && now >= e.deadline)
+            .map(|e| e.id)
+        {
             self.events.owed.push_back(Event::Reset {
                 stream: id,
                 code: RESET_TIMEOUT,
@@ -1530,7 +1464,6 @@ impl Dial {
         }
         #[cfg(test)]
         crate::hub::cost::walked_in(1);
-        self.read_size.read_all(bytes.len());
         self.v10 = false;
         self.ex = None;
         self.wire_pending = false;
@@ -1553,22 +1486,22 @@ impl Dial {
                 let late = self
                     .ex
                     .as_ref()
-                    .is_some_and(|e| now >= e.deadline)
-                    .then_some(Late {
-                        old: self.rbuf.len(),
-                        size: self.read_size,
-                    });
-                self.read_size.read_all(bytes.len());
+                    .is_some_and(|e| matches!(e.phase, Phase::Head { .. }) && now >= e.deadline);
                 if bytes.is_empty() {
                     self.eof = true;
-                    self.read_buffered(out, late);
+                    self.read_buffered(out);
                 } else if self.rbuf.is_empty() {
-                    self.read_borrowed(bytes, out, late);
+                    self.read_borrowed(bytes, out);
                 } else {
                     append_protected(&mut self.rbuf, bytes);
-                    self.read_buffered(out, late);
+                    self.read_buffered(out);
                 }
-                if late.is_some() && self.ex.is_some() {
+                if late
+                    && self
+                        .ex
+                        .as_ref()
+                        .is_some_and(|e| matches!(e.phase, Phase::Head { .. }))
+                {
                     self.time_out(out);
                 }
             }
@@ -1583,7 +1516,12 @@ impl Dial {
         out: &mut impl Put,
     ) -> Result<(), Fail> {
         let deferred = !self.events.owed.is_empty();
-        if !self.over && self.ex.as_ref().is_some_and(|e| now >= e.deadline) {
+        if !self.over
+            && self
+                .ex
+                .as_ref()
+                .is_some_and(|e| matches!(e.phase, Phase::Head { .. }) && now >= e.deadline)
+        {
             self.time_out(out);
         }
         self.finish(mio, out, now, Call::Ingest, deferred)
@@ -1602,19 +1540,14 @@ impl Dial {
         self.close_conn();
     }
 
-    fn read_from(
-        &mut self,
-        buf: &[u8],
-        out: &mut impl Put,
-        late: Option<Late>,
-    ) -> Option<(Exchange, Outcome, usize)> {
+    fn read_from(&mut self, buf: &[u8], out: &mut impl Put) -> Option<(Exchange, Outcome, usize)> {
         let mut ex = self.ex.take()?;
         let mut at = 0usize;
         let outcome = loop {
             if matches!(ex.phase, Phase::Body(_)) {
-                break self.body_from(buf, &mut ex, &mut at, out, late);
+                break self.body_from(buf, &mut ex, &mut at, out);
             }
-            if let Some(outcome) = self.head_from(buf, &mut ex, &mut at, out, late) {
+            if let Some(outcome) = self.head_from(buf, &mut ex, &mut at, out) {
                 break outcome;
             }
         };
@@ -1649,8 +1582,8 @@ impl Dial {
         }
     }
 
-    fn read_borrowed(&mut self, bytes: &[u8], out: &mut impl Put, late: Option<Late>) {
-        let Some((ex, outcome, at)) = self.read_from(bytes, out, late) else {
+    fn read_borrowed(&mut self, bytes: &[u8], out: &mut impl Put) {
+        let Some((ex, outcome, at)) = self.read_from(bytes, out) else {
             return;
         };
         let rem = &bytes[at.min(bytes.len())..];
@@ -1660,9 +1593,9 @@ impl Dial {
         self.finish_read(ex, outcome, !rem.is_empty(), out);
     }
 
-    fn read_buffered(&mut self, out: &mut impl Put, late: Option<Late>) {
+    fn read_buffered(&mut self, out: &mut impl Put) {
         let mut rbuf = std::mem::take(&mut self.rbuf);
-        let res = self.read_from(&rbuf, out, late);
+        let res = self.read_from(&rbuf, out);
         if let Some((ex, outcome, at)) = res {
             consume(&mut rbuf, at);
             let has_trailing = !rbuf.is_empty();
@@ -1679,7 +1612,6 @@ impl Dial {
         ex: &mut Exchange,
         at: &mut usize,
         out: &mut impl Put,
-        late: Option<Late>,
     ) -> Option<Outcome> {
         loop {
             let Phase::Head { partial } = ex.phase else {
@@ -1787,7 +1719,7 @@ impl Dial {
             // Fused single-read response fast path: emit HEAD + BODY + END in one room check
             // when a complete Content-Length body (<= PIECE) arrived in the same read.
             if let Some(Dec::Length(n)) = &dec {
-                if late.is_none() && self.events.owed.is_empty() && *n <= PIECE as u64 {
+                if self.events.owed.is_empty() && *n <= PIECE as u64 {
                     let body_len = *n as usize;
                     if buf.len() - *at >= body_len {
                         let body = &buf[*at..*at + body_len];
@@ -1939,15 +1871,10 @@ impl Dial {
         ex: &mut Exchange,
         at: &mut usize,
         out: &mut impl Put,
-        late: Option<Late>,
     ) -> Outcome {
         let eof = self.eof;
         let total = buf.len();
-        // Past the ceiling, one frame: what hyper's read buffer holds (or its next read, when empty).
-        let avail = match late {
-            Some(late) => late.buffered(*at, total) - *at,
-            None => total - *at,
-        };
+        let avail = total - *at;
         let id = ex.id;
         let events = &mut self.events;
         let groups = &mut self.groups;
@@ -1982,21 +1909,14 @@ impl Dial {
                 }
             }
             Phase::Body(Dec::Eof) => {
-                let n = if late.is_some() {
-                    avail.min(READ_FIRST)
-                } else {
-                    avail
-                };
                 let start = *at;
-                *at += n;
-                if n > 0 {
-                    emit_body(&buf[start..start + n]);
+                *at += avail;
+                if avail > 0 {
+                    emit_body(&buf[start..start + avail]);
                 }
                 Ok(eof && *at == total)
             }
-            Phase::Body(Dec::Chunked(ck)) => {
-                decode_chunked(ck, buf, at, acc, eof, late, &mut emit_body)
-            }
+            Phase::Body(Dec::Chunked(ck)) => decode_chunked(ck, buf, at, acc, eof, &mut emit_body),
             Phase::Head { .. } => Ok(false),
         };
         if !acc.is_empty() {
@@ -2166,7 +2086,10 @@ impl Dial {
                 let wake = if unfinished || (closed && call != Call::Ingest) {
                     Some(now)
                 } else {
-                    self.ex.as_ref().map(|e| e.deadline)
+                    self.ex
+                        .as_ref()
+                        .filter(|e| matches!(e.phase, Phase::Head { .. }))
+                        .map(|e| e.deadline)
                 };
                 if let Some(ns) = wake {
                     out.wake_at(ns)?;
