@@ -13,7 +13,7 @@ use std::time::Duration;
 use busbar_plugin_sdk::fail::{failed::F_LIMIT, refused, Fail};
 use busbar_plugin_sdk::memio::records::{piece, SessionRec, RESET_NOT_PROCESSED};
 use busbar_plugin_sdk::memio::{MemIo, MemTimer};
-use busbar_plugin_sdk::typed::transport::{close, piece::END_STREAM};
+use busbar_plugin_sdk::typed::transport::close;
 use bytes::Bytes;
 use http::uri::{Authority, Parts, PathAndQuery, Scheme};
 use http::{HeaderValue, Method, Request, Uri};
@@ -24,8 +24,8 @@ use hyper::serialization::{SealedSpan, SealedTarget};
 
 use crate::dial::{Dial, Pieces};
 use crate::hub::{
-    finish, Call, Event, Hub, Live, OutBody, OutQueue, Sender, Sink, H2_SESSION, RESET_PROTOCOL,
-    RESET_REFUSED, RESET_TIMEOUT,
+    finish, is_whole, Call, Event, Hub, Live, OutBody, OutQueue, Sender, Sink, H2_SESSION,
+    RESET_PROTOCOL, RESET_REFUSED, RESET_TIMEOUT,
 };
 use crate::server::{drain_credit, pump};
 use crate::settings::Settings;
@@ -535,8 +535,7 @@ impl ClientSession {
                 .then(|| wire::read_pairs(next()?))
                 .transpose()?;
             let mut stream = stream;
-            let whole = pieces == (piece::HEAD | piece::END)
-                || (pieces == piece::HEAD && arg & END_STREAM != 0);
+            let whole = is_whole(pieces, arg);
             if let Some(head) = head {
                 let complete_len =
                     (whole || pieces & piece::END != 0).then(|| body.map_or(0, |b| b.len() as u64));

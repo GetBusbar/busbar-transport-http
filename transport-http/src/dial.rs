@@ -15,9 +15,7 @@ use busbar_plugin_sdk::memio::records::{
     self, piece, WireEnd, END_FAILED, END_FLUSH, PART_MAX, WIRE_CONTROL, WIRE_PAYLOAD,
 };
 use busbar_plugin_sdk::memio::{Ended, MemIo, MemLabels, MemStream, Shape};
-use busbar_plugin_sdk::typed::transport::{
-    close, piece as pc, Backlog, Head, HeadBuf, HeadWrite, Name,
-};
+use busbar_plugin_sdk::typed::transport::{close, Backlog, Head, HeadBuf, HeadWrite, Name};
 use busbar_plugin_sdk::typed::Full;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -25,8 +23,12 @@ use crate::fast::{
     append_protected, grow_wiped, known, parts_wire_size, put, wipe_free, SliceTarget, WireTarget,
     HOLD_MAX,
 };
+#[cfg(feature = "answer-slab")]
+use crate::fast::{lower_names, slab_name};
 use crate::h1::{at, span, NameGroups};
-use crate::hub::{Call, Event, Wire, HIGH_WATER, JOIN_BELOW, RESET_PROTOCOL, RESET_TIMEOUT};
+use crate::hub::{
+    is_whole, Call, Event, Wire, HIGH_WATER, JOIN_BELOW, RESET_PROTOCOL, RESET_TIMEOUT,
+};
 use crate::settings::Settings;
 use crate::{h1, invalid, target, wire, wire_part_size};
 use crate::{Put, WireOutput, WIRE_END_SIZE, WIRE_SEALED_SIZE};
@@ -238,12 +240,22 @@ struct Chunked {
     count: usize,
 }
 
+impl Chunked {
+    // The length is kept, so a caller can see every byte is zero.
+    fn wipe(&mut self) {
+        if let Some(trailers) = &mut self.trailers {
+            // Spare capacity is never written without passing through `grow_wiped`.
+            trailers.as_mut_slice().zeroize();
+            #[cfg(test)]
+            crate::hub::cost::wiped(trailers);
+        }
+    }
+}
+
 // Wipe trailer bytes left by a failed, timed out or reset exchange.
 impl Drop for Chunked {
     fn drop(&mut self) {
-        if let Some(trailers) = &mut self.trailers {
-            trailers.zeroize();
-        }
+        self.wipe();
     }
 }
 
@@ -319,6 +331,15 @@ struct ParsedHead {
     saw_close: bool,
     saw_keep_alive: bool,
 }
+
+// Add one PAIR record to a head's size; `None` once it cannot be counted.
+fn with_pair(total: Option<usize>, name: usize, value: usize) -> Option<usize> {
+    let pair = 8usize.checked_add(name)?.checked_add(value)?;
+    total?.checked_add(HeadBuf::room(pair)?)
+}
+
+// STREAM_HEAD outer header (8), StreamHead prefix (16) and H_STATUS (16).
+const HEAD_RECORDS: usize = 40;
 
 enum Outcome {
     More,
@@ -647,6 +668,9 @@ fn decode_chunked(
             }
             Ck::Trailer => {
                 push_trailer(ck, b)?;
+                if b == b'\n' {
+                    return Err(());
+                }
                 if b == b'\r' {
                     Ck::TrailerLf
                 } else {
@@ -670,6 +694,8 @@ fn decode_chunked(
                         push_trailer(ck, b)?;
                     }
                     Ck::EndLf
+                } else if b == b'\n' {
+                    return Err(());
                 } else {
                     if ck.trailers.is_some() {
                         push_trailer(ck, b)?;
@@ -879,6 +905,10 @@ pub(crate) struct Dial {
     queries: Vec<((u32, u32), u32)>,
     hdrs: Vec<((u32, u32), (u32, u32))>,
     marks: Vec<(usize, u32)>,
+    #[cfg(feature = "answer-slab")]
+    names: Vec<u8>,
+    // The head `try_ingest_slab` parsed and declined, with its lines in `hdrs`.
+    ahead: Option<ParsedHead>,
 }
 
 impl Dial {
@@ -906,6 +936,9 @@ impl Dial {
             queries: Vec::new(),
             hdrs: Vec::new(),
             marks: Vec::new(),
+            #[cfg(feature = "answer-slab")]
+            names: Vec::new(),
+            ahead: None,
         }
     }
 
@@ -971,8 +1004,7 @@ impl Dial {
                 it.next()
                     .ok_or_else(|| invalid("a piece that carries bytes has no entry"))
             };
-            let whole = pieces == (piece::HEAD | piece::END)
-                || (pieces == piece::HEAD && arg & pc::END_STREAM != 0);
+            let whole = is_whole(pieces, arg);
             if pieces & piece::HEAD != 0 {
                 if stream != 0 {
                     return Err(invalid(
@@ -1371,6 +1403,7 @@ impl Dial {
     // + END) without mutating session state unless `out.write_slab` succeeds.
     #[cfg(feature = "answer-slab")]
     pub(crate) fn try_ingest_slab(&mut self, now: u64, bytes: &[u8], out: &mut impl Put) -> bool {
+        self.ahead = None;
         if self.over
             || self.eof
             || bytes.is_empty()
@@ -1384,9 +1417,6 @@ impl Dial {
         {
             return false;
         }
-        let Ok(taken_u32) = u32::try_from(bytes.len()) else {
-            return false;
-        };
         let Some((ex_id, head_method)) = self
             .ex
             .as_ref()
@@ -1399,13 +1429,37 @@ impl Dial {
         let Ok(Some(parsed)) = self.parse_from(bytes, 0, limit) else {
             return false;
         };
+        if !self.put_ingest_slab(ex_id, head_method, bytes, &parsed, out) {
+            // `ingest` reads the same bytes next, and takes this head instead of parsing it again.
+            self.ahead = Some(parsed);
+            return false;
+        }
+        #[cfg(test)]
+        crate::hub::cost::walked_in(1);
+        self.v10 = false;
+        self.ex = None;
+        self.wire_pending = false;
+        true
+    }
+
+    #[cfg(feature = "answer-slab")]
+    fn put_ingest_slab(
+        &mut self,
+        ex_id: u64,
+        head_method: bool,
+        bytes: &[u8],
+        parsed: &ParsedHead,
+        out: &mut impl Put,
+    ) -> bool {
+        let Ok(taken_u32) = u32::try_from(bytes.len()) else {
+            return false;
+        };
         if parsed.code == 100
             || parsed.code == 101
             || (102..=199).contains(&parsed.code)
             || parsed.code > 599
             || parsed.version != 1
             || parsed.saw_close
-            || parsed.maybe_dup
             || parsed.last_te.is_some()
         {
             return false;
@@ -1428,13 +1482,26 @@ impl Dial {
         if body.is_none() && bytes.len() != parsed.len {
             return false;
         }
+        let hdrs = &self.hdrs;
+        if parsed.maybe_dup {
+            // Different names can share a fingerprint bit; only a real repeat needs grouping.
+            self.groups.build(hdrs.len(), |i| at(bytes, hdrs[i].0));
+            if !self.groups.unique() {
+                return false;
+            }
+        }
+        lower_names(
+            &mut self.names,
+            hdrs.iter().map(|&(n_span, _)| at(bytes, n_span)),
+        );
+        let mut lowered = &self.names[..];
         use busbar_plugin_sdk::slab::{flags, known_header, op, SlabBuilder};
         let mut slab = SlabBuilder::new(op::TRANSPORT_INGEST);
         slab.taken(taken_u32)
             .stream(ex_id)
             .status(parsed.code)
             .flag(flags::T_HEAD);
-        for &(n_span, v_span) in &self.hdrs {
+        for &(n_span, v_span) in hdrs {
             let name = at(bytes, n_span);
             let val = at(bytes, v_span);
             if let Some(k) = h1::known_header_lower(name) {
@@ -1445,13 +1512,10 @@ impl Dial {
                     slab.pair(k, val, 0);
                 }
             } else {
-                if name.iter().any(u8::is_ascii_uppercase) {
-                    return false;
-                }
-                let Ok(name_str) = std::str::from_utf8(name) else {
+                let Some(name) = slab_name(name, &mut lowered) else {
                     return false;
                 };
-                slab.pair(name_str, val, 0);
+                slab.pair(name, val, 0);
             }
         }
         if let Some(body) = body {
@@ -1459,15 +1523,7 @@ impl Dial {
         } else {
             slab.flag(flags::T_END_STREAM);
         }
-        if out.write_slab(&slab).is_err() {
-            return false;
-        }
-        #[cfg(test)]
-        crate::hub::cost::walked_in(1);
-        self.v10 = false;
-        self.ex = None;
-        self.wire_pending = false;
-        true
+        out.write_slab(&slab).is_ok()
     }
 
     pub(crate) fn ingest(
@@ -1632,7 +1688,11 @@ impl Dial {
             // only when the end of a head can be in what it read since.
             if tried.is_none() {
                 let limit = have.min(READ_FIRST);
-                match self.parse_from(buf, *at, limit) {
+                let first = match self.ahead.take() {
+                    Some(parsed) => Ok(Some(parsed)),
+                    None => self.parse_from(buf, *at, limit),
+                };
+                match first {
                     Err(()) => return Some(Outcome::Fail),
                     Ok(Some(p)) => parsed = Some(p),
                     Ok(None) => tried = Some(limit),
@@ -1782,12 +1842,35 @@ impl Dial {
         }
     }
 
+    // RFC 9112 section 6.3: `transfer-encoding` overrides `content-length`, which must be removed before
+    // the head is forwarded. The lines are left grouped by name in the order hyper's
+    // `HeaderMap::remove` leaves them: the last name takes the removed one's place.
+    fn drop_content_length(&mut self, view: &[u8]) {
+        let hdrs = &self.hdrs;
+        self.groups.build(hdrs.len(), |i| at(view, hdrs[i].0));
+        let mut firsts: Vec<usize> = self.groups.firsts().collect();
+        if let Some(i) = firsts
+            .iter()
+            .position(|&i| at(view, hdrs[i].0).eq_ignore_ascii_case(b"content-length"))
+        {
+            firsts.swap_remove(i);
+        }
+        let kept = firsts
+            .into_iter()
+            .flat_map(|first| self.groups.members(first))
+            .map(|i| hdrs[i])
+            .collect();
+        self.hdrs = kept;
+    }
+
     fn parse_from(
         &mut self,
         buf: &[u8],
         from: usize,
         limit: usize,
     ) -> Result<Option<ParsedHead>, ()> {
+        #[cfg(test)]
+        crate::hub::cost::parsed_in();
         let view = &buf[from..from + limit];
         let mut empty = [];
         let mut headers = [std::mem::MaybeUninit::uninit(); MAX_HEADERS];
@@ -1810,7 +1893,7 @@ impl Dial {
         self.hdrs.clear();
         let mut seen_mask = 0u64;
         let mut maybe_dup = false;
-        let mut wire_size = Some(40usize);
+        let mut wire_size = Some(HEAD_RECORDS);
         let mut last_te = None;
         let mut cl = ClState::None;
         let mut saw_close = false;
@@ -1826,10 +1909,7 @@ impl Dial {
                 maybe_dup = true;
             }
             seen_mask |= bit;
-            wire_size = wire_size.and_then(|total| {
-                let pair = 8usize.checked_add(name.len())?.checked_add(value.len())?;
-                total.checked_add(HeadBuf::room(pair)?)
-            });
+            wire_size = with_pair(wire_size, name.len(), value.len());
             let n_span = span(view, name);
             let v_span = span(view, value);
             match name.len() {
@@ -1851,6 +1931,19 @@ impl Dial {
                 _ => {}
             }
             self.hdrs.push((n_span, v_span));
+        }
+        if last_te.is_some() && !matches!(cl, ClState::None) {
+            self.drop_content_length(view);
+            seen_mask = 0;
+            maybe_dup = false;
+            wire_size = Some(HEAD_RECORDS);
+            for &(n_span, v_span) in &self.hdrs {
+                let (name, value) = (at(view, n_span), at(view, v_span));
+                let bit = h1::name_bit(name);
+                maybe_dup |= seen_mask & bit != 0;
+                seen_mask |= bit;
+                wire_size = with_pair(wire_size, name.len(), value.len());
+            }
         }
         Ok(Some(ParsedHead {
             len,

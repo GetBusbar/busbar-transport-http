@@ -150,7 +150,8 @@ const PLAIN_TARGET_LUT: [bool; 256] = {
     lut
 };
 
-const HOST_VALUE_LUT: [bool; 256] = {
+// RFC 3986 section 3.2.2 `reg-name` bytes: unreserved, `%` and sub-delims.
+const REG_NAME_LUT: [bool; 256] = {
     let mut lut = [false; 256];
     let mut b = 0usize;
     while b < 256 {
@@ -173,9 +174,6 @@ const HOST_VALUE_LUT: [bool; 256] = {
                     | b','
                     | b';'
                     | b'='
-                    | b':'
-                    | b'['
-                    | b']'
             );
         b += 1;
     }
@@ -417,9 +415,49 @@ pub(crate) fn field_value(value: &[u8]) -> bool {
     rem.iter().all(|&b| FIELD_VALUE_LUT[usize::from(b)])
 }
 
-// Bytes of the RFC 9110 section 7.2 `Host` grammar (`uri-host [ ":" port ]`); empty is allowed.
+fn reg_name(name: &[u8]) -> bool {
+    name.iter().all(|&b| REG_NAME_LUT[usize::from(b)])
+}
+
+// RFC 3986 section 3.2.2 `IP-literal`, without its brackets: an IPv6 address or `IPvFuture`.
+fn ip_literal(literal: &[u8]) -> bool {
+    if let [b'v' | b'V', future @ ..] = literal {
+        let Some(dot) = future.iter().position(|&b| b == b'.') else {
+            return false;
+        };
+        let (version, address) = (&future[..dot], &future[dot + 1..]);
+        return !version.is_empty()
+            && version.iter().all(u8::is_ascii_hexdigit)
+            && !address.is_empty()
+            && address
+                .iter()
+                .all(|&b| b == b':' || (b != b'%' && REG_NAME_LUT[usize::from(b)]));
+    }
+    ascii(literal).parse::<std::net::Ipv6Addr>().is_ok()
+}
+
+// The RFC 9110 section 7.2 `Host` grammar (`uri-host [ ":" port ]`); empty is allowed.
 pub(crate) fn host_value(value: &[u8]) -> bool {
-    value.iter().all(|&b| HOST_VALUE_LUT[usize::from(b)])
+    let port = if let [b'[', rest @ ..] = value {
+        let Some(end) = rest.iter().position(|&b| b == b']') else {
+            return false;
+        };
+        if !ip_literal(&rest[..end]) {
+            return false;
+        }
+        &rest[end + 1..]
+    } else {
+        let end = value.iter().position(|&b| b == b':').unwrap_or(value.len());
+        if !reg_name(&value[..end]) {
+            return false;
+        }
+        &value[end..]
+    };
+    match port {
+        [] => true,
+        [b':', digits @ ..] => digits.iter().all(u8::is_ascii_digit),
+        _ => false,
+    }
 }
 
 // Origin-form targets that `http::uri::PathAndQuery` accepts verbatim without re-encoding.
@@ -679,6 +717,12 @@ impl NameGroups {
 
     pub(crate) fn firsts(&self) -> impl Iterator<Item = usize> + '_ {
         self.heads.iter().map(|&(first, _)| first as usize)
+    }
+
+    /// Whether no name of the last `build` repeats.
+    #[cfg(feature = "answer-slab")]
+    pub(crate) fn unique(&self) -> bool {
+        self.heads.len() == self.next.len()
     }
 
     fn group_count(&self) -> usize {

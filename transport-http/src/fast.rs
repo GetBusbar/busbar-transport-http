@@ -23,9 +23,10 @@ use zeroize::Zeroize;
 
 use crate::h1::{self, BodyLen, Enc, HeadLines, Lines, RefusalLines};
 use crate::hub::{Call, Event, Wire, FIRST_STREAM, HIGH_WATER, RESET_CANCEL};
+use crate::server::bodiless;
 use crate::{invalid, wire_part_size, Put, WireOutput, WIRE_END_SIZE};
 
-const HEAD_TIMEOUT_NS: u64 = 30_000_000_000;
+pub(crate) const HEAD_TIMEOUT_NS: u64 = crate::server::HEADER_READ_TIMEOUT.as_nanos() as u64;
 
 // Matches hyper's `DEFAULT_MAX_BUFFER_SIZE`; bytes beyond this spill to `MemIo`.
 pub(crate) const HOLD_MAX: usize = 8192 + 4096 * 100;
@@ -74,6 +75,8 @@ pub(crate) struct Fast {
     buf: Vec<u8>,
     lines: Lines,
     pub(crate) req_lines: Vec<h1::ReqLine>,
+    #[cfg(feature = "answer-slab")]
+    names: Vec<u8>,
     held: Vec<u8>,
     // Set if another HEAD overwrote `lines` before a held head received END.
     lines_stale: bool,
@@ -191,21 +194,56 @@ fn end_dirty(labels: &MemLabels, dirty: &mut bool, stream: u64, how: Ended) {
     labels.end(stream, how);
 }
 
-// Grow `v` by copying into a fresh buffer via `secure::copy_bytes` (no SIMD/memcpy staging)
-// and zeroizing the old backing allocation before free.
+// Copy `old` into a fresh buffer of `cap` bytes via `secure::copy_bytes` (no SIMD/memcpy staging) and
+// wipe all of `old`, which is left at its full capacity so a caller can see every byte is zero.
+pub(crate) fn copy_and_wipe(old: &mut Vec<u8>, cap: usize) -> Vec<u8> {
+    let mut grown = Vec::with_capacity(cap);
+    if !old.is_empty() {
+        grown.resize(old.len(), 0);
+        busbar_plugin_sdk::secure::copy_bytes(&mut grown, old);
+    }
+    old.resize(old.capacity(), 0);
+    old.as_mut_slice().zeroize();
+    grown
+}
+
+// Grow `v` into a fresh buffer, zeroizing the old backing allocation before free.
 pub(crate) fn grow_wiped(v: &mut Vec<u8>, more: usize) {
     if v.capacity() - v.len() >= more {
         return;
     }
     let cap = v.len().saturating_add(more).max(v.capacity() * 2);
-    let mut grown = Vec::with_capacity(cap);
-    let old_len = v.len();
-    if old_len > 0 {
-        grown.resize(old_len, 0);
-        busbar_plugin_sdk::secure::copy_bytes(&mut grown, v);
-    }
-    v.zeroize();
+    let grown = copy_and_wipe(v, cap);
     *v = grown;
+}
+
+// Whether an `AnswerSlab`, which borrows its names, needs a lowercase copy of this one.
+#[cfg(feature = "answer-slab")]
+fn needs_lower(name: &[u8]) -> bool {
+    name.iter().any(u8::is_ascii_uppercase) && h1::known_header_lower(name).is_none()
+}
+
+// Put a lowercase copy of every name that needs one into `lowered`, back to back.
+#[cfg(feature = "answer-slab")]
+pub(crate) fn lower_names<'a>(lowered: &mut Vec<u8>, names: impl Iterator<Item = &'a [u8]>) {
+    lowered.clear();
+    for name in names.filter(|name| needs_lower(name)) {
+        let from = lowered.len();
+        lowered.extend_from_slice(name);
+        lowered[from..].make_ascii_lowercase();
+    }
+}
+
+// `name` as a slab takes it. Called in the order `lower_names` saw the names: a copy it made is the
+// next one at the front of `lowered`.
+#[cfg(feature = "answer-slab")]
+pub(crate) fn slab_name<'a>(name: &'a [u8], lowered: &mut &'a [u8]) -> Option<&'a str> {
+    if !needs_lower(name) {
+        return std::str::from_utf8(name).ok();
+    }
+    let (copy, rest) = lowered.split_at_checked(name.len())?;
+    *lowered = rest;
+    std::str::from_utf8(copy).ok()
 }
 
 // Append `src` into `dst` via `secure::copy_bytes` (preventing SIMD/memcpy register staging
@@ -379,6 +417,8 @@ impl Fast {
             buf: Vec::new(),
             lines: Lines::default(),
             req_lines: Vec::new(),
+            #[cfg(feature = "answer-slab")]
+            names: Vec::new(),
             held: Vec::new(),
             lines_stale: false,
             wall: 0,
@@ -467,6 +507,12 @@ impl Fast {
         std::mem::take(&mut self.pending)
     }
 
+    // Give back what `take_pending` took, when nothing arrived since.
+    pub(crate) fn put_back(&mut self, read: Vec<u8>) {
+        debug_assert!(self.pending.is_empty() && !self.piped);
+        self.pending = read;
+    }
+
     pub(crate) fn wipe_pending(&mut self, mut read: Vec<u8>) {
         // Spare capacity is never written without passing through `grow_wiped`.
         read.as_mut_slice().zeroize();
@@ -514,6 +560,10 @@ impl Fast {
         self.ends.shrink_to_fit();
         self.lines.shrink();
         self.req_lines = Vec::new();
+        #[cfg(feature = "answer-slab")]
+        {
+            self.names = Vec::new();
+        }
         self.events.shrink_to_fit();
     }
 
@@ -559,8 +609,19 @@ impl Fast {
             return false;
         };
         if req.maybe_dup() {
-            return false;
+            // Different names can share a fingerprint bit; only a real repeat needs grouping.
+            let (_, groups, _, _) = self.lines.split();
+            let lines = &self.req_lines;
+            groups.build(lines.len(), |i| lines[i].name_bytes(bytes));
+            if !groups.unique() {
+                return false;
+            }
         }
+        lower_names(
+            &mut self.names,
+            self.req_lines.iter().map(|line| line.name_bytes(bytes)),
+        );
+        let mut lowered = &self.names[..];
         use busbar_plugin_sdk::slab::{flags, known_header, method, op, SlabBuilder};
         use busbar_plugin_sdk::vocab::head1::tag as generic;
         let method_id = method::from_str(req.method());
@@ -600,14 +661,10 @@ impl Fast {
                     slab.pair(k, val, 0);
                 }
             } else {
-                let name = line.name_bytes(bytes);
-                if name.iter().any(u8::is_ascii_uppercase) {
-                    return false;
-                }
-                let Ok(name_str) = std::str::from_utf8(name) else {
+                let Some(name) = slab_name(line.name_bytes(bytes), &mut lowered) else {
                     return false;
                 };
-                slab.pair(name_str, val, 0);
+                slab.pair(name, val, 0);
             }
         }
         if whole {
@@ -615,7 +672,9 @@ impl Fast {
         } else {
             slab.body_secret(body).flag(flags::T_STREAM_END);
         }
-        if out.write_slab(&slab).is_err() {
+        let written = out.write_slab(&slab).is_ok();
+        drop(slab);
+        if !written {
             return false;
         }
         #[cfg(test)]
@@ -782,11 +841,7 @@ impl Fast {
                 "this stream's head was already sent",
             ));
         }
-        let bodiless = matches!(
-            status,
-            StatusCode::NO_CONTENT | StatusCode::RESET_CONTENT | StatusCode::NOT_MODIFIED
-        );
-        let complete_alone = bodiless || s.head_method || empty;
+        let complete_alone = bodiless(status) || s.head_method || empty;
         s.queue = true;
         if whole {
             s.ended = true;

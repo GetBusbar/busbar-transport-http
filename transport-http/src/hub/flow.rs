@@ -13,11 +13,16 @@ const DEFAULT_WINDOW: i64 = 65_535;
 const HEADERS: u8 = 1;
 const CONTINUATION: u8 = 9;
 const END_HEADERS: u8 = 4;
+const RST_STREAM: u8 = 3;
 const SETTINGS: u8 = 4;
 const GOAWAY: u8 = 7;
 const WINDOW_UPDATE: u8 = 8;
 const MAX_CONCURRENT_STREAMS: u16 = 3;
 const INITIAL_WINDOW_SIZE: u16 = 4;
+
+// Unanswered requests an accepted conn's peer may reset beyond those it lets finish: every stream it
+// may have open at once.
+const RESET_BUDGET: u32 = crate::server::CONCURRENT_STREAMS;
 
 /// Match the initial limit passed to hyper until the first peer SETTINGS.
 pub(crate) const INITIAL_STREAMS: usize = 100;
@@ -134,6 +139,24 @@ impl Stream {
 }
 
 impl State {
+    // CVE-2023-44487: h2 counts only resets of streams still waiting to be accepted, and `H2Read` has
+    // every stream accepted before its reset is read, so the conn keeps its own count. An answered
+    // request takes one off (`State::handed`), so a long-lived conn that cancels now and then never
+    // reaches the budget.
+    fn peer_reset(&mut self, wire: u32) {
+        if self
+            .streams
+            .get(&u64::from(wire))
+            .is_some_and(|s| !s.quiet && !s.wire.handed)
+        {
+            self.unanswered_resets = self.unanswered_resets.saturating_add(1);
+        }
+    }
+
+    pub(crate) fn reset_too_often(&self) -> bool {
+        self.unanswered_resets > RESET_BUDGET
+    }
+
     pub(super) fn add_connection_credit(&mut self, amount: i64) {
         let blocked = self.send.connection == 0;
         self.send.connection = self.send.connection.saturating_add(amount);
@@ -196,8 +219,8 @@ pub(crate) struct Frames {
 }
 
 impl Frames {
-    /// On a server stop at each completed request header block. Return
-    /// the length through that block so the reader can yield to Accept.
+    /// On a server stop at each completed request header block, so the reader can yield to
+    /// Accept, and at the reset that spends the budget. Return the length through that frame.
     pub(crate) fn feed(
         &mut self,
         mut bytes: &[u8],
@@ -267,6 +290,12 @@ impl Frames {
             self.used = 0;
             self.initial = None;
             self.concurrent = None;
+            if !client && kind == RST_STREAM {
+                state.peer_reset(stream);
+                if state.reset_too_often() {
+                    return Some(len - bytes.len());
+                }
+            }
             if !client
                 && matches!(kind, HEADERS | CONTINUATION)
                 && self.head[4] & END_HEADERS != 0
