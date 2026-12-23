@@ -64,7 +64,8 @@ pub struct Settings {
     pub prior_knowledge: bool,
     /// Restrict dials to HTTP/1.1.
     pub http1_only: bool,
-    /// Per-exchange timeout from request head to response body end.
+    /// Bounds the wait for the response head on each dialled exchange. Once the head arrives,
+    /// this timeout no longer applies and the response body is unbounded by it.
     pub request_timeout: Duration,
     /// Maximum request body size in bytes for a dialled exchange.
     pub body_max: u64,
