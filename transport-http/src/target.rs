@@ -32,12 +32,20 @@ fn is_dot_dot(seg: &[u8]) -> bool {
             .any(|d| seg.eq_ignore_ascii_case(d))
 }
 
+const LITERAL_ORIGIN_LUT: [bool; 256] = {
+    let mut lut = [false; 256];
+    let mut b = 0usize;
+    while b < 256 {
+        let c = b as u8;
+        lut[b] = c.is_ascii_alphanumeric()
+            || matches!(c, b'/' | b'?' | b'&' | b'=' | b'-' | b'_' | b'~' | b':');
+        b += 1;
+    }
+    lut
+};
+
 fn literal_origin_form(target: &[u8]) -> bool {
-    target.starts_with(b"/")
-        && target.iter().all(|&b| {
-            b.is_ascii_alphanumeric()
-                || matches!(b, b'/' | b'?' | b'&' | b'=' | b'-' | b'_' | b'~' | b':')
-        })
+    target.first() == Some(&b'/') && target.iter().all(|&b| LITERAL_ORIGIN_LUT[usize::from(b)])
 }
 
 /// Normalize and percent-encode `target` in one pass without intermediate copies (queries may hold credentials).

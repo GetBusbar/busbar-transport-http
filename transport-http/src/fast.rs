@@ -21,7 +21,7 @@ use http::{HeaderMap, StatusCode};
 use hyper::rt::Write as _;
 use zeroize::Zeroize;
 
-use crate::h1::{self, BodyLen, Enc, HeadLines, LineSet, Lines, RefusalLines};
+use crate::h1::{self, BodyLen, Enc, HeadLines, Lines, RefusalLines};
 use crate::hub::{Call, Event, Wire, FIRST_STREAM, HIGH_WATER, RESET_CANCEL};
 use crate::{invalid, wire_part_size, Put, WireOutput, WIRE_END_SIZE};
 
@@ -191,15 +191,163 @@ fn end_dirty(labels: &MemLabels, dirty: &mut bool, stream: u64, how: Ended) {
     labels.end(stream, how);
 }
 
-// Grow `v` by copying into a fresh buffer and zeroizing the old backing allocation before free.
+// Grow `v` by copying into a fresh buffer via `secure::copy_bytes` (no SIMD/memcpy staging)
+// and zeroizing the old backing allocation before free.
 pub(crate) fn grow_wiped(v: &mut Vec<u8>, more: usize) {
     if v.capacity() - v.len() >= more {
         return;
     }
-    let mut grown = Vec::with_capacity(v.len().saturating_add(more).max(v.capacity() * 2));
-    grown.extend_from_slice(v);
+    let cap = v.len().saturating_add(more).max(v.capacity() * 2);
+    let mut grown = Vec::with_capacity(cap);
+    let old_len = v.len();
+    if old_len > 0 {
+        grown.resize(old_len, 0);
+        busbar_plugin_sdk::secure::copy_bytes(&mut grown, v);
+    }
     v.zeroize();
     *v = grown;
+}
+
+// Append `src` into `dst` via `secure::copy_bytes` (preventing SIMD/memcpy register staging
+// under Q24 custody) and zeroize any replaced backing buffer on growth.
+pub(crate) fn append_protected(dst: &mut Vec<u8>, src: &[u8]) {
+    if src.is_empty() {
+        return;
+    }
+    grow_wiped(dst, src.len());
+    let start = dst.len();
+    dst.resize(start + src.len(), 0);
+    busbar_plugin_sdk::secure::copy_bytes(&mut dst[start..], src);
+}
+
+/// Direct HTTP/1.1 wire byte target backing either a fixed slice (`SliceTarget`, e.g. an
+/// `AnswerSlab` arena or pre-sized scratch slice) or a growable `Vec<u8>`, preserving Q24
+/// custody separation between public structural bytes and secret header/target values.
+pub(crate) trait WireTarget {
+    /// Current number of bytes written to this target.
+    fn written(&self) -> usize;
+    /// Append public structural bytes (status line, lowercased names, delimiters, dates).
+    fn write_plain(&mut self, bytes: &[u8]);
+    /// Append potentially sensitive bytes (header/trailer values, targets) via `secure::copy_bytes`.
+    fn write_secret(&mut self, bytes: &[u8]);
+    /// Append an ASCII header name lowercased in place without heap allocation.
+    fn write_lower(&mut self, bytes: &[u8]);
+}
+
+impl WireTarget for Vec<u8> {
+    #[inline]
+    fn written(&self) -> usize {
+        self.len()
+    }
+
+    #[inline]
+    fn write_plain(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        grow_wiped(self, bytes.len());
+        self.extend_from_slice(bytes);
+    }
+
+    #[inline]
+    fn write_secret(&mut self, bytes: &[u8]) {
+        append_protected(self, bytes);
+    }
+
+    #[inline]
+    fn write_lower(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        grow_wiped(self, bytes.len());
+        let start = self.len();
+        self.extend_from_slice(bytes);
+        self[start..].make_ascii_lowercase();
+    }
+}
+
+/// Zero-reallocation `WireTarget` writing directly into a pre-reserved `&mut [u8]` slice
+/// (used both for pre-sized scratch slices and Wave B `AnswerSlab` arena writers).
+pub(crate) struct SliceTarget<'a> {
+    dst: &'a mut [u8],
+    pos: usize,
+    overflowed: bool,
+}
+
+impl<'a> SliceTarget<'a> {
+    #[inline]
+    pub(crate) fn new(dst: &'a mut [u8]) -> Self {
+        Self {
+            dst,
+            pos: 0,
+            overflowed: false,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn overflowed(&self) -> bool {
+        self.overflowed
+    }
+}
+
+impl WireTarget for SliceTarget<'_> {
+    #[inline]
+    fn written(&self) -> usize {
+        self.pos
+    }
+
+    #[inline]
+    fn write_plain(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() || self.overflowed {
+            return;
+        }
+        let Some(end) = self.pos.checked_add(bytes.len()) else {
+            self.overflowed = true;
+            return;
+        };
+        if let Some(slot) = self.dst.get_mut(self.pos..end) {
+            slot.copy_from_slice(bytes);
+            self.pos = end;
+        } else {
+            self.overflowed = true;
+        }
+    }
+
+    #[inline]
+    fn write_secret(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() || self.overflowed {
+            return;
+        }
+        let Some(end) = self.pos.checked_add(bytes.len()) else {
+            self.overflowed = true;
+            return;
+        };
+        if let Some(slot) = self.dst.get_mut(self.pos..end) {
+            busbar_plugin_sdk::secure::copy_bytes(slot, bytes);
+            self.pos = end;
+        } else {
+            self.overflowed = true;
+        }
+    }
+
+    #[inline]
+    fn write_lower(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() || self.overflowed {
+            return;
+        }
+        let Some(end) = self.pos.checked_add(bytes.len()) else {
+            self.overflowed = true;
+            return;
+        };
+        if let Some(slot) = self.dst.get_mut(self.pos..end) {
+            for (d, &b) in slot.iter_mut().zip(bytes) {
+                *d = b.to_ascii_lowercase();
+            }
+            self.pos = end;
+        } else {
+            self.overflowed = true;
+        }
+    }
 }
 
 pub(crate) fn wipe_free(v: &mut Vec<u8>) {
@@ -281,8 +429,7 @@ impl Fast {
     // `ServerSession::ingest_bounded` never offers more than `room`.
     pub(crate) fn hold(&mut self, mio: &mut MemIo, bytes: &[u8]) {
         if !self.piped && self.pending.len().saturating_add(bytes.len()) <= HOLD_MAX {
-            grow_wiped(&mut self.pending, bytes.len());
-            self.pending.extend_from_slice(bytes);
+            append_protected(&mut self.pending, bytes);
             return;
         }
         if !self.piped {
@@ -387,10 +534,118 @@ impl Fast {
         pick(&mut self.stream, &mut self.finishing, stream)
     }
 
+    #[cfg(feature = "answer-slab")]
+    pub(crate) fn can_take_slab(&self) -> bool {
+        !self.over
+            && !self.in_message()
+            && !self.has_pending()
+            && !self.mio_dirty
+            && self.ends.is_empty()
+            && self.events.is_empty()
+    }
+
+    // Emit an already-parsed inbound request as a single `TRANSPORT_INGEST` AnswerSlab
+    // (TAKEN + HEAD + BODY + END) without mutating session state unless `out.write_slab` succeeds.
+    #[cfg(feature = "answer-slab")]
+    pub(crate) fn try_emit_request_slab(
+        &mut self,
+        bytes: &[u8],
+        req: &h1::Request<'_>,
+        taken: usize,
+        tls: bool,
+        out: &mut impl Put,
+    ) -> bool {
+        let Ok(taken_u32) = u32::try_from(taken) else {
+            return false;
+        };
+        if req.maybe_dup() {
+            return false;
+        }
+        use busbar_plugin_sdk::slab::{flags, known_header, method, op, SlabBuilder};
+        use busbar_plugin_sdk::vocab::head1::tag as generic;
+        let method_id = method::from_str(req.method());
+        if method_id == method::CUSTOM || method_id == method::NONE {
+            return false;
+        }
+        let id = self.highest + 1;
+        let body = req.body(bytes);
+        let whole = body.is_empty();
+        let mut slab = SlabBuilder::new(op::TRANSPORT_INGEST);
+        slab.taken(taken_u32)
+            .stream(id)
+            .flag(flags::T_HEAD)
+            .method(method_id)
+            .path(req.path());
+        if let Some(host) = req.host_bytes(bytes) {
+            let Ok(host_str) = std::str::from_utf8(host) else {
+                return false;
+            };
+            slab.fact_text(u32::from(generic::H_AUTHORITY), host_str);
+        }
+        slab.fact_text(
+            u32::from(generic::H_SCHEME),
+            if tls { "https" } else { "http" },
+        );
+        let host_idx = req.host_idx();
+        for (i, line) in self.req_lines.iter().enumerate() {
+            if i == host_idx {
+                continue;
+            }
+            let val = line.value_bytes(bytes);
+            if let Some(k) = line.known() {
+                let kid = known_header::from_str(k);
+                if kid != 0 {
+                    slab.pair_known(kid, val, 0);
+                } else {
+                    slab.pair(k, val, 0);
+                }
+            } else {
+                let name = line.name_bytes(bytes);
+                if name.iter().any(u8::is_ascii_uppercase) {
+                    return false;
+                }
+                let Ok(name_str) = std::str::from_utf8(name) else {
+                    return false;
+                };
+                slab.pair(name_str, val, 0);
+            }
+        }
+        if whole {
+            slab.flag(flags::T_END_STREAM);
+        } else {
+            slab.body_secret(body).flag(flags::T_STREAM_END);
+        }
+        if out.write_slab(&slab).is_err() {
+            return false;
+        }
+        #[cfg(test)]
+        crate::hub::cost::walked_in(1);
+        self.settle();
+        self.highest = id;
+        self.armed = false;
+        self.wire_pending = false;
+        self.stream = Some(Stream {
+            id,
+            head_method: req.head_method,
+            te_trailers: req.te_trailers,
+            phase: Phase::Unanswered,
+            wire: Wire {
+                told: true,
+                ..Wire::default()
+            },
+            queue: false,
+            ended: false,
+            trailers: None,
+            last: false,
+            full: false,
+        });
+        true
+    }
+
     pub(crate) fn take(
         &mut self,
         bytes: &[u8],
-        req: &h1::Request,
+        req: &h1::Request<'_>,
         tls: bool,
         later: bool,
         wire_pending: bool,
@@ -418,7 +673,7 @@ impl Fast {
         let whole = body.is_empty();
         self.wire_pending = false;
         let later = later || !self.events.is_empty();
-        let (_, groups) = self.lines.split();
+        let (_, groups, _, _) = self.lines.split();
         let req_lines = &self.req_lines;
         let control = wire_pending || !self.ends.is_empty();
         // When no control record is owed on a request with a body, check the full
@@ -517,16 +772,7 @@ impl Fast {
                     "a response head's status is outside 200..=599 (101 only answers an upgrade)",
                 )
             })?;
-        let empty = {
-            let (spans, _) = self.lines.split();
-            let lines = HeadLines { head: bytes, spans };
-            (0..lines.count())
-                .find(|&i| lines.name(i).eq_ignore_ascii_case(b"content-length"))
-                .is_some_and(|i| {
-                    let value = lines.value(i);
-                    !value.is_empty() && value.iter().all(|byte| *byte == b'0')
-                })
-        };
+        let empty = self.lines.first_cl_zero();
         let Some(s) = pick(&mut self.stream, &mut self.finishing, stream) else {
             return Ok(false);
         };
@@ -556,8 +802,7 @@ impl Fast {
             // Spare capacity is never written without passing through `grow_wiped`.
             self.held.as_mut_slice().zeroize();
             self.held.clear();
-            grow_wiped(&mut self.held, bytes.len());
-            self.held.extend_from_slice(bytes);
+            append_protected(&mut self.held, bytes);
             self.lines_stale = false;
         } else {
             s.phase = Phase::Given {
@@ -707,13 +952,14 @@ impl Fast {
         &mut self,
         now: u64,
         stream: u64,
-        head: &'a [u8],
-        body: Option<&'a [u8]>,
-        text: &'a [u8],
+        (head, body, text): (&'a [u8], Option<&'a [u8]>, &'a [u8]),
+        can_slab: bool,
         out: &mut impl Put,
-    ) {
+    ) -> bool {
+        #[cfg(not(feature = "answer-slab"))]
+        let _ = can_slab;
         let Some(s) = self.stream.as_mut().filter(|s| s.id == stream) else {
-            return;
+            return false;
         };
         let id = s.id;
         let mut body = body;
@@ -725,21 +971,62 @@ impl Fast {
                     BodyLen::Unknown
                 };
                 let src = if held { &self.held[..] } else { head };
-                let more = (src.len() + HEAD_ROOM).saturating_sub(self.buf.len());
-                grow_wiped(&mut self.buf, more);
-                let (spans, groups) = self.lines.split();
-                Some((
-                    h1::encode_head(
-                        &mut self.buf,
+                let need = src.len() + HEAD_ROOM;
+                let old_len = self.buf.len();
+                if self.buf.capacity() < need {
+                    self.buf.as_mut_slice().zeroize();
+                    self.buf.clear();
+                    grow_wiped(&mut self.buf, need);
+                }
+                if self.buf.len() < need {
+                    self.buf.resize(need, 0);
+                }
+                let (spans, groups, maybe_dup, all_lower) = self.lines.split();
+                let hl = HeadLines {
+                    head: src,
+                    spans,
+                    maybe_dup,
+                    all_lower,
+                };
+                let (encoded, written, overflowed) = {
+                    let mut target = SliceTarget::new(&mut self.buf);
+                    let res = h1::encode_head_to(
+                        &mut target,
                         status,
-                        &HeadLines { head: src, spans },
+                        &hl,
                         groups,
                         len,
                         s.head_method,
                         self.wall,
-                    ),
-                    len,
-                ))
+                    );
+                    (res, target.written(), target.overflowed())
+                };
+                let encoded = if overflowed {
+                    self.buf.as_mut_slice().zeroize();
+                    self.buf.clear();
+                    h1::encode_head(
+                        &mut self.buf,
+                        status,
+                        &hl,
+                        groups,
+                        len,
+                        s.head_method,
+                        self.wall,
+                    )
+                } else {
+                    if encoded.is_ok() {
+                        if written < old_len {
+                            self.buf[written..old_len].zeroize();
+                        }
+                        self.buf.truncate(written);
+                    } else {
+                        let wipe_end = old_len.max(written).min(self.buf.len());
+                        self.buf[..wipe_end].zeroize();
+                        self.buf.clear();
+                    }
+                    encoded
+                };
+                Some((encoded, len))
             }
             Phase::Refused(status) => {
                 let len = if text.is_empty() {
@@ -748,10 +1035,32 @@ impl Fast {
                     BodyLen::Known(text.len() as u64)
                 };
                 body = (!text.is_empty()).then_some(text);
-                let more = HEAD_ROOM.saturating_sub(self.buf.len());
-                grow_wiped(&mut self.buf, more);
-                let (_, groups) = self.lines.split();
-                Some((
+                let old_len = self.buf.len();
+                if self.buf.capacity() < HEAD_ROOM {
+                    self.buf.as_mut_slice().zeroize();
+                    self.buf.clear();
+                    grow_wiped(&mut self.buf, HEAD_ROOM);
+                }
+                if self.buf.len() < HEAD_ROOM {
+                    self.buf.resize(HEAD_ROOM, 0);
+                }
+                let (_, groups, _, _) = self.lines.split();
+                let (encoded, written, overflowed) = {
+                    let mut target = SliceTarget::new(&mut self.buf);
+                    let res = h1::encode_head_to(
+                        &mut target,
+                        status,
+                        &RefusalLines,
+                        groups,
+                        len,
+                        s.head_method,
+                        self.wall,
+                    );
+                    (res, target.written(), target.overflowed())
+                };
+                let encoded = if overflowed {
+                    self.buf.as_mut_slice().zeroize();
+                    self.buf.clear();
                     h1::encode_head(
                         &mut self.buf,
                         status,
@@ -760,9 +1069,21 @@ impl Fast {
                         len,
                         s.head_method,
                         self.wall,
-                    ),
-                    len,
-                ))
+                    )
+                } else {
+                    if encoded.is_ok() {
+                        if written < old_len {
+                            self.buf[written..old_len].zeroize();
+                        }
+                        self.buf.truncate(written);
+                    } else {
+                        let wipe_end = old_len.max(written).min(self.buf.len());
+                        self.buf[..wipe_end].zeroize();
+                        self.buf.clear();
+                    }
+                    encoded
+                };
+                Some((encoded, len))
             }
             _ => None,
         };
@@ -772,6 +1093,41 @@ impl Fast {
                 Ok(h) => {
                     s.last = h.last;
                     if h.enc == Enc::Length(0) {
+                        #[cfg(feature = "answer-slab")]
+                        if can_slab
+                            && !self.mio_dirty
+                            && self.ends.is_empty()
+                            && self.events.is_empty()
+                            && self.pending.is_empty()
+                            && !self.piped
+                            && s.wire.open()
+                            && !self.buf.is_empty()
+                        {
+                            use busbar_plugin_sdk::slab::{op, SlabBuilder};
+                            let (as_stream, _) = s.wire.label(id, WIRE_CONTROL);
+                            let end_mark = s.wire.preview_end(0);
+                            let will_over = s.last || self.closing || self.eof;
+                            let wake = if will_over {
+                                now
+                            } else {
+                                now.saturating_add(HEAD_TIMEOUT_NS)
+                            };
+                            let mut slab = SlabBuilder::new(op::TRANSPORT_EMIT);
+                            for piece in self.buf.chunks(PART_MAX) {
+                                slab.wire_control(as_stream, piece);
+                            }
+                            if let Some((how, arg)) = end_mark {
+                                slab.wire_end(id, how, arg);
+                            }
+                            slab.wake_at(wake);
+                            if out.write_slab(&slab).is_ok() {
+                                s.wire.wrote(WIRE_CONTROL, self.buf.len());
+                                let _ = s.wire.end(Ended::Flush);
+                                self.wire_pending = false;
+                                self.message_done(now);
+                                return true;
+                            }
+                        }
                         let direct = !self.mio_dirty
                             && self.ends.is_empty()
                             && self.events.is_empty()
@@ -807,7 +1163,7 @@ impl Fast {
                             end_dirty(&self.labels, &mut self.mio_dirty, id, Ended::Flush);
                         }
                         self.message_done(now);
-                        return;
+                        return false;
                     }
                     s.phase = Phase::Writing(h.enc);
                     write_head = true;
@@ -824,12 +1180,12 @@ impl Fast {
                     s.phase = Phase::Done;
                     s.queue = false;
                     self.over = true;
-                    return;
+                    return false;
                 }
             }
         }
         let Phase::Writing(enc) = &mut s.phase else {
-            return;
+            return false;
         };
         if let Some(chunk) = body.filter(|b| !b.is_empty()) {
             if s.full {
@@ -846,7 +1202,7 @@ impl Fast {
                 s.phase = Phase::Done;
                 s.queue = false;
                 self.over = true;
-                return;
+                return false;
             }
         }
         let can_direct =
@@ -860,6 +1216,47 @@ impl Fast {
                         let owed = *rest;
                         let n = usize::try_from(owed).map_or(chunk.len(), |o| o.min(chunk.len()));
                         let completes = (chunk.len() as u64) >= owed;
+                        #[cfg(feature = "answer-slab")]
+                        if can_slab && completes && self.pending.is_empty() && !self.piped {
+                            use busbar_plugin_sdk::slab::{op, SlabBuilder};
+                            let (ctrl_s, _) = s.wire.label(id, WIRE_CONTROL);
+                            let (pay_s, pay_c) = s.wire.label(id, WIRE_PAYLOAD);
+                            let end_mark = s.wire.preview_end(n as u64);
+                            let will_over = s.last || self.closing || self.eof;
+                            let wake = if will_over {
+                                now
+                            } else {
+                                now.saturating_add(HEAD_TIMEOUT_NS)
+                            };
+                            let mut slab = SlabBuilder::new(op::TRANSPORT_EMIT);
+                            if write_head {
+                                for piece in self.buf.chunks(PART_MAX) {
+                                    slab.wire_control(ctrl_s, piece);
+                                }
+                            }
+                            for piece in chunk[..n].chunks(PART_MAX) {
+                                if pay_c == WIRE_PAYLOAD {
+                                    slab.wire_payload(pay_s, piece);
+                                } else {
+                                    slab.wire_control(pay_s, piece);
+                                }
+                            }
+                            if let Some((how, arg)) = end_mark {
+                                slab.wire_end(id, how, arg);
+                            }
+                            slab.wake_at(wake);
+                            if out.write_slab(&slab).is_ok() {
+                                if write_head {
+                                    s.wire.wrote(WIRE_CONTROL, self.buf.len());
+                                }
+                                s.wire.wrote(WIRE_PAYLOAD, n);
+                                *rest = owed.saturating_sub(n as u64);
+                                self.wire_pending = false;
+                                let _ = s.wire.end(Ended::Flush);
+                                self.message_done(now);
+                                return true;
+                            }
+                        }
                         let head_need = if write_head {
                             parts_wire_size(self.buf.len())
                         } else {
@@ -877,15 +1274,25 @@ impl Fast {
                         if total.is_some_and(|need| out.fits_before_control(need)) {
                             if write_head {
                                 let (as_stream, as_class) = s.wire.label(id, WIRE_CONTROL);
-                                for piece in self.buf.chunks(PART_MAX) {
-                                    let _ = out.part(as_stream, as_class, piece);
-                                    s.wire.wrote(WIRE_CONTROL, piece.len());
+                                if self.buf.len() <= PART_MAX {
+                                    let _ = out.part(as_stream, as_class, &self.buf);
+                                    s.wire.wrote(WIRE_CONTROL, self.buf.len());
+                                } else {
+                                    for piece in self.buf.chunks(PART_MAX) {
+                                        let _ = out.part(as_stream, as_class, piece);
+                                        s.wire.wrote(WIRE_CONTROL, piece.len());
+                                    }
                                 }
                             }
                             let (as_stream, as_class) = s.wire.label(id, WIRE_PAYLOAD);
-                            for piece in chunk[..n].chunks(PART_MAX) {
-                                let _ = out.part(as_stream, as_class, piece);
-                                s.wire.wrote(WIRE_PAYLOAD, piece.len());
+                            if n <= PART_MAX {
+                                let _ = out.part(as_stream, as_class, &chunk[..n]);
+                                s.wire.wrote(WIRE_PAYLOAD, n);
+                            } else {
+                                for piece in chunk[..n].chunks(PART_MAX) {
+                                    let _ = out.part(as_stream, as_class, piece);
+                                    s.wire.wrote(WIRE_PAYLOAD, piece.len());
+                                }
                             }
                             *rest = owed.saturating_sub(n as u64);
                             self.wire_pending = false;
@@ -894,10 +1301,10 @@ impl Fast {
                                     let _ = out.end(id, how, arg);
                                 }
                                 self.message_done(now);
-                                return;
+                                return false;
                             }
                             if !s.ended {
-                                return;
+                                return false;
                             }
                             // Incomplete length with END already received falls through to failure.
                             write_head = false;
@@ -914,7 +1321,7 @@ impl Fast {
                             s.wire.wrote(WIRE_CONTROL, piece.len());
                         }
                         self.wire_pending = false;
-                        return;
+                        return false;
                     }
                 }
                 Enc::Chunked(_) => {
@@ -963,10 +1370,10 @@ impl Fast {
                                         let _ = out.end(id, how, arg);
                                     }
                                     self.message_done(now);
-                                    return;
+                                    return false;
                                 }
                                 if !s.ended {
-                                    return;
+                                    return false;
                                 }
                                 write_head = false;
                                 body = None;
@@ -983,7 +1390,7 @@ impl Fast {
                             s.wire.wrote(WIRE_CONTROL, piece.len());
                         }
                         self.wire_pending = false;
-                        return;
+                        return false;
                     }
                 }
             }
@@ -1016,7 +1423,7 @@ impl Fast {
                     if (chunk.len() as u64) >= owed {
                         end_dirty(&self.labels, &mut self.mio_dirty, id, Ended::Flush);
                         self.message_done(now);
-                        return;
+                        return false;
                     }
                 }
                 Enc::Chunked(_) => {
@@ -1050,7 +1457,7 @@ impl Fast {
                         );
                         end_dirty(&self.labels, &mut self.mio_dirty, id, Ended::Flush);
                         self.message_done(now);
-                        return;
+                        return false;
                     }
                     put_dirty(
                         &mut self.io,
@@ -1064,7 +1471,7 @@ impl Fast {
             }
         }
         if !s.ended {
-            return;
+            return false;
         }
         if let Some(trailers) = s.trailers.take() {
             if let (true, Enc::Chunked(Some(allowed))) = (s.te_trailers, &*enc) {
@@ -1086,7 +1493,7 @@ impl Fast {
                     );
                     end_dirty(&self.labels, &mut self.mio_dirty, id, Ended::Flush);
                     self.message_done(now);
-                    return;
+                    return false;
                 }
             }
         }
@@ -1110,8 +1517,10 @@ impl Fast {
                 self.over = true;
             }
         }
+        false
     }
 
+    #[inline]
     fn settle(&mut self) {
         let gone = |s: &Stream| s.wire.ended && !s.queue && matches!(s.phase, Phase::Done);
         if self
@@ -1123,7 +1532,9 @@ impl Fast {
                 self.finishing.push(s);
             }
         }
-        self.finishing.retain(|s| !gone(s));
+        if !self.finishing.is_empty() {
+            self.finishing.retain(|s| !gone(s));
+        }
     }
 
     fn goodbye(&mut self, revoked: bool) {

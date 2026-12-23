@@ -39,7 +39,8 @@ impl Served {
     }
 
     fn check(&mut self, out: &Reply) -> Result<(), Breach> {
-        self.host.answer(out.as_bytes())
+        let bytes = crate::common::expand_slab_bytes(out.as_bytes());
+        self.host.answer(&bytes)
     }
 
     fn ingest(&mut self, bytes: &[u8]) -> Reply {
@@ -82,14 +83,15 @@ impl Served {
             .expect("emit");
         self.check(&out).expect("the answer keeps the output model");
         let more = self.timer();
-        let mut all = out.as_bytes().to_vec();
-        all.extend_from_slice(more.as_bytes());
+        let mut all = crate::common::expand_slab_bytes(out.as_bytes()).into_owned();
+        all.extend_from_slice(&crate::common::expand_slab_bytes(more.as_bytes()));
         all
     }
 }
 
 fn parts(answer: &[u8], stream: u64) -> Vec<(u32, Vec<u8>)> {
-    Answer::new(answer)
+    let expanded = crate::common::expand_slab_bytes(answer);
+    Answer::new(&expanded)
         .filter_map(|rec| match rec.expect("well-formed") {
             Rec::Part(p, bytes) if p.stream == stream => Some((p.class, bytes.to_vec())),
             _ => None,
@@ -313,9 +315,10 @@ impl Dialled {
         } else {
             0
         };
+        let expanded = crate::common::expand_slab_bytes(out.as_bytes());
         let id = self
             .host
-            .opening(out.as_bytes(), sealed, body, pieces & piece::END != 0)
+            .opening(&expanded, sealed, body, pieces & piece::END != 0)
             .expect("the request keeps the output model")?;
         self.pump();
         Some(id)
@@ -325,8 +328,9 @@ impl Dialled {
         self.now += 1;
         let mut out = Reply::new();
         self.session.timer(self.now, &mut out).expect("timer");
+        let expanded = crate::common::expand_slab_bytes(out.as_bytes());
         self.host
-            .answer(out.as_bytes())
+            .answer(&expanded)
             .expect("the answer keeps the output model");
     }
 
@@ -336,8 +340,9 @@ impl Dialled {
         self.session
             .ingest(self.now, bytes, &mut out)
             .expect("ingest");
+        let expanded = crate::common::expand_slab_bytes(out.as_bytes());
         self.host
-            .answer(out.as_bytes())
+            .answer(&expanded)
             .expect("the answer keeps the output model");
         out
     }
