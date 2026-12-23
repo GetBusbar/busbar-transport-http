@@ -114,8 +114,9 @@ fn whole(head: &[u8]) -> Call {
 
 // Coalesce adjacent STREAM_BODY records for the same stream so read-buffer chunk boundaries do not skew parity checks.
 fn records(answer: &[u8]) -> Vec<(u16, Vec<u8>)> {
+    let expanded = crate::common::expand_slab_bytes(answer);
     let mut kept: Vec<(u16, Vec<u8>)> = Vec::new();
-    for rec in Records::new(answer) {
+    for rec in Records::new(&expanded) {
         let rec = rec.expect("an answer is well-formed records");
         if rec.tag == tag::STREAM_BODY {
             if let Some((last, body)) = kept.last_mut() {
@@ -1619,7 +1620,8 @@ fn deferred_request_end_keeps_its_control_slot_after_request_retirement() {
     let mut s = ClientSession::begin("", false, Settings::default(), 1, &mut Reply::new()).unwrap();
     let mut full = Reply::new();
     call_into(&mut s, 2, &get, &mut full).unwrap();
-    let mut room = vec![0; full.as_bytes().len() - 24];
+    let expanded = crate::common::expand_slab_bytes(full.as_bytes());
+    let mut room = vec![0; expanded.len() - 24];
     let mut s = ClientSession::begin("", false, Settings::default(), 1, &mut Reply::new()).unwrap();
     let mut out = Fixed::new(&mut room);
     call_into(&mut s, 2, &get, &mut out).unwrap();
@@ -1857,5 +1859,55 @@ fn partly_received_trailers_are_wiped_when_the_decoder_is_dropped() {
     assert!(
         include_str!("../dial.rs").contains("impl Drop for Chunked"),
         "a failed, timed out or reset exchange frees its trailer bytes unwiped"
+    );
+}
+
+#[test]
+fn q24_custody_dial_unique_duplicate_mixed_case_sealed_growth_and_partial_consume() {
+    // Unique mixed-case secret headers + sealed placeholder (fast path, non-duplicate).
+    let unique_req = head(&[
+        P::Method("POST"),
+        P::Path("/v1/chat/completions"),
+        P::Authority("api.peer.test"),
+        P::Scheme("http"),
+        P::Line("Authorization", "Bearer sk-unique-canary-0123456789abcdef"),
+        P::Line("X-Api-Key", "sk-key-canary-fedcba9876543210"),
+        P::SealedPair("X-Sealed-Auth", 16),
+        P::Line("Content-Type", "application/json"),
+        P::BodyLen(2),
+    ]);
+
+    // Duplicate mixed-case headers + sealed placeholder (forces NameGroups fallback + protected copy)
+    // plus a large secret header value forcing `self.buf` growth.
+    let long_secret = format!("Bearer sk-growth-canary-{}", "a".repeat(320));
+    let dup_req = head(&[
+        P::Method("POST"),
+        P::Path("/v1/chat/completions"),
+        P::Authority("api.peer.test"),
+        P::Scheme("http"),
+        P::Line("X-Api-Key", "sk-dup-one-1111111111"),
+        P::Line("X-Large-Token", &long_secret),
+        P::Line("x-api-key", "sk-dup-two-2222222222"),
+        P::SealedPair("Authorization", 24),
+        P::Line("X-API-KEY", "sk-dup-three-3333333333"),
+        P::Line("Content-Type", "application/json"),
+        P::BodyLen(2),
+    ]);
+
+    // Response with Set-Cookie split across three reads to exercise `rbuf` protected append +
+    // partial `consume` compaction and keep-alive reuse.
+    let resp = b"HTTP/1.1 200 OK\r\nSet-Cookie: sid=resp-canary-0123456789abcdef; HttpOnly\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"ok\":true}";
+
+    golden(
+        "q24 dial custody unique, duplicate, mixed-case, sealed, growth, and partial consume",
+        &[
+            (2, emit(0, HEAD | BODY | END, 0, &[&unique_req, b"{}"])),
+            (3, ingest(&resp[..37])),
+            (4, ingest(&resp[37..95])),
+            (5, ingest(&resp[95..])),
+            (6, emit(0, HEAD | BODY | END, 0, &[&dup_req, b"{}"])),
+            (7, ingest(&resp[..48])),
+            (8, ingest(&resp[48..])),
+        ],
     );
 }

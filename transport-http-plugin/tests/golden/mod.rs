@@ -111,6 +111,18 @@ fn cross(
 // Normalizes per-run values (INSTANCE heap pointer, generated `date` headers, and HPACK dynamic
 // table indices) while leaving all other answer bytes untouched.
 fn recorded(label: &str, answer: &[u8], conn: &mut Conn) -> Vec<u8> {
+    #[cfg(feature = "answer-slab")]
+    let expanded;
+    #[cfg(feature = "answer-slab")]
+    let answer = if label == "describe" {
+        expanded = strip_answer_slab_declare(answer);
+        expanded.as_slice()
+    } else if let Some(records) = expand_answer_slab(answer) {
+        expanded = records;
+        expanded.as_slice()
+    } else {
+        answer
+    };
     let open = label == "open" || label.starts_with("open.");
     let mut out = Vec::with_capacity(answer.len());
     let mut at = 0;
@@ -141,6 +153,223 @@ fn recorded(label: &str, answer: &[u8], conn: &mut Conn) -> Vec<u8> {
     }
     out.extend_from_slice(answer.get(at..).unwrap_or_default());
     out
+}
+
+#[cfg(feature = "answer-slab")]
+fn strip_answer_slab_declare(answer: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(answer.len());
+    let mut at = 0;
+    let mut saw = false;
+    while let Some((rec_tag, len)) = record_head(answer, at) {
+        let end = at + 8 + len.next_multiple_of(8);
+        let Some(whole) = answer.get(at..end) else {
+            break;
+        };
+        if rec_tag == tp::tag::D_ANSWER_SLAB && len == 0 {
+            saw = true;
+        } else {
+            out.extend_from_slice(whole);
+        }
+        at = end;
+    }
+    assert!(saw, "answer-slab feature must declare D_ANSWER_SLAB");
+    out.extend_from_slice(answer.get(at..).unwrap_or_default());
+    out
+}
+
+#[cfg(feature = "answer-slab")]
+fn expand_answer_slab(answer: &[u8]) -> Option<Vec<u8>> {
+    use busbar_plugin_sdk::records::{Reply, U64Rec, Writer};
+    use busbar_plugin_sdk::slab::{
+        encode_slab_head, flags as sf, part_cls, validate_slab, TAG_ANSWER_SLAB,
+    };
+
+    let (rec_tag, len) = record_head(answer, 0)?;
+    if rec_tag != TAG_ANSWER_SLAB {
+        return None;
+    }
+    let end = 8 + len.next_multiple_of(8);
+    assert_eq!(end, answer.len(), "ANSWER_SLAB must be the sole record");
+    let slab = validate_slab(&answer[8..8 + len]).expect("valid AnswerSlab");
+    let hdr = slab.header();
+    let f = hdr.flags;
+    let mut rep = Reply::new();
+
+    if f & sf::T_SESSION != 0 {
+        rep.put_pod(
+            tp::tag::SESSION,
+            &tp::SessionRec {
+                flags: if f & sf::T_SESSION_MULTIPLEX != 0 {
+                    tp::S_MULTIPLEX
+                } else {
+                    0
+                },
+                stream_window: hdr.stream as u32,
+                conn_window: (hdr.stream >> 32) as u32,
+                _r: 0,
+            },
+        )
+        .expect("session");
+    }
+    if f & sf::T_STREAM_BUSY != 0 {
+        rep.put(tp::tag::STREAM_BUSY, &[]).expect("busy");
+        return Some(rep.as_bytes().to_vec());
+    }
+    if f & sf::T_TAKEN != 0 {
+        rep.put_pod(tp::tag::TAKEN, &U64Rec { value: hdr.taken })
+            .expect("taken");
+    }
+    if f & sf::T_HEAD != 0 {
+        let mut head_buf = Reply::new();
+        encode_slab_head(slab, &mut head_buf).expect("encode_slab_head");
+        let sh_flags = if f & sf::T_END_STREAM != 0 {
+            tp::SH_END_STREAM
+        } else {
+            0
+        };
+        rep.put_pod_tail(
+            tp::tag::STREAM_HEAD,
+            &tp::StreamHead {
+                stream: hdr.stream,
+                flags: sh_flags,
+                _r: 0,
+            },
+            head_buf.as_bytes(),
+        )
+        .expect("head");
+    }
+    if f & sf::T_BODY != 0 {
+        rep.put_pod_tail(
+            tp::tag::STREAM_BODY,
+            &tp::StreamBody {
+                stream: hdr.stream,
+                flags: 0,
+                _r: 0,
+            },
+            slab.bytes_span(hdr.body),
+        )
+        .expect("body");
+    }
+    for pt in slab.parts() {
+        match pt.cls {
+            part_cls::WIRE_CONTROL | part_cls::WIRE_PAYLOAD => {
+                let class = if pt.cls == part_cls::WIRE_PAYLOAD {
+                    tp::WIRE_PAYLOAD
+                } else {
+                    tp::WIRE_CONTROL
+                };
+                rep.put_pod_tail(
+                    tp::tag::WIRE_PART,
+                    &tp::WirePart {
+                        stream: pt.stream,
+                        class,
+                        _r: 0,
+                    },
+                    slab.bytes_span(pt.bytes),
+                )
+                .expect("wire_part");
+            }
+            part_cls::WIRE_SEALED => {
+                rep.put_pod(
+                    tp::tag::WIRE_SEALED,
+                    &tp::WireSealed {
+                        stream: pt.stream,
+                        slot: pt.flags,
+                        offset: pt.bytes.off,
+                        len: pt.bytes.len,
+                        _r: 0,
+                    },
+                )
+                .expect("wire_sealed");
+            }
+            part_cls::WIRE_END => {
+                rep.put_pod(
+                    tp::tag::WIRE_END,
+                    &tp::WireEnd {
+                        stream: pt.stream,
+                        how: pt.bytes.off,
+                        arg: pt.bytes.len,
+                    },
+                )
+                .expect("wire_end");
+            }
+            part_cls::STREAM_BODY => {
+                rep.put_pod_tail(
+                    tp::tag::STREAM_BODY,
+                    &tp::StreamBody {
+                        stream: pt.stream,
+                        flags: pt.flags,
+                        _r: 0,
+                    },
+                    slab.bytes_span(pt.bytes),
+                )
+                .expect("part body");
+            }
+            part_cls::STREAM_END => {
+                rep.put_pod(tp::tag::STREAM_END, &U64Rec { value: pt.stream })
+                    .expect("part end");
+            }
+            part_cls::STREAM_OPENED => {
+                rep.put_pod(tp::tag::STREAM_OPENED, &U64Rec { value: pt.stream })
+                    .expect("opened");
+            }
+            part_cls::STREAM_RESET => {
+                rep.put_pod(
+                    tp::tag::STREAM_RESET,
+                    &tp::StreamReset {
+                        stream: pt.stream,
+                        code: pt.bytes.off,
+                        flags: pt.flags,
+                    },
+                )
+                .expect("reset");
+            }
+            part_cls::STREAM_FULL => {
+                rep.put_pod(tp::tag::STREAM_FULL, &U64Rec { value: pt.stream })
+                    .expect("full");
+            }
+            part_cls::STREAM_WRITABLE => {
+                rep.put_pod(tp::tag::STREAM_WRITABLE, &U64Rec { value: pt.stream })
+                    .expect("writable");
+            }
+            other => panic!("unexpected AnswerSlab part class {other}"),
+        }
+    }
+    if f & sf::T_STREAM_END != 0 {
+        rep.put_pod(tp::tag::STREAM_END, &U64Rec { value: hdr.stream })
+            .expect("stream_end");
+    }
+    if f & sf::T_NO_NEW_STREAMS != 0 {
+        rep.put(tp::tag::NO_NEW_STREAMS, &[]).expect("no_new");
+    }
+    if f & sf::HAS_WAKE_AT != 0 {
+        rep.put_pod(
+            tp::tag::WAKE_AT,
+            &tp::WakeAt {
+                mono_ns: hdr.wake_at,
+            },
+        )
+        .expect("wake_at");
+    }
+    if f & (sf::T_CLOSE_GRACEFUL | sf::T_CLOSE_ABORT) != 0 {
+        rep.put_pod(
+            tp::tag::CLOSE,
+            &tp::CloseRec {
+                how: if f & sf::T_CLOSE_ABORT != 0 {
+                    tp::CLOSE_ABORT
+                } else {
+                    tp::CLOSE_GRACEFUL
+                },
+                _r: 0,
+            },
+        )
+        .expect("close");
+    }
+    for rec in slab.ext_records() {
+        let rec = rec.expect("ext rec");
+        rep.put(rec.tag, rec.body).expect("ext put");
+    }
+    Some(rep.as_bytes().to_vec())
 }
 
 fn record_head(bytes: &[u8], at: usize) -> Option<(u16, usize)> {
