@@ -371,3 +371,108 @@ fn a_sealed_query_never_grows_the_target_past_its_limit() {
         target.len()
     );
 }
+
+fn named_pairs(head: &Reply) -> Vec<(String, String)> {
+    Records::new(head.as_bytes())
+        .map(|rec| rec.expect("a record"))
+        .filter(|rec| rec.tag == generic::PAIR)
+        .map(|rec| {
+            let (name, value) = rec.pair().expect("a pair");
+            (name.to_owned(), String::from_utf8_lossy(value).into_owned())
+        })
+        .collect()
+}
+
+// RFC 9113 section 8.2.3
+#[test]
+fn split_http2_cookie_fields_leave_as_one_pair() {
+    use busbar_plugin_sdk::typed::transport::Sink;
+
+    let asked = |version| {
+        parts(
+            http::Request::builder()
+                .version(version)
+                .uri("https://h.test/")
+                .header("cookie", "a=1")
+                .header("x-a", "1")
+                .header("cookie", "b=2")
+                .header("cookie", "c=3")
+                .body(())
+                .unwrap(),
+        )
+    };
+    let pair = |name: &str, value: &str| (name.to_owned(), value.to_owned());
+    let h2 = asked(http::Version::HTTP_2);
+    assert_eq!(
+        named_pairs(&request_head(&h2, true).unwrap()),
+        [pair("cookie", "a=1; b=2; c=3"), pair("x-a", "1")]
+    );
+    let h1 = asked(http::Version::HTTP_11);
+    assert_eq!(
+        named_pairs(&request_head(&h1, true).unwrap()),
+        [
+            pair("cookie", "a=1"),
+            pair("cookie", "b=2"),
+            pair("cookie", "c=3"),
+            pair("x-a", "1"),
+        ]
+    );
+    for p in [&h2, &h1] {
+        let mut out = Reply::new();
+        out.head_with(1, true, |n| write_request_head(n, p, true))
+            .unwrap();
+        assert_eq!(
+            crate::wire::request_head_record_size(p, true),
+            Some(out.as_bytes().len())
+        );
+    }
+}
+
+// Hyper removes these fields from the map after the slots are numbered, and a removal moves the last
+// line into the gap.
+#[test]
+fn fields_http2_forbids_never_reach_the_map_that_orders_the_sealed_slots() {
+    let mut w = Reply::new();
+    w.put_text(generic::H_METHOD, "GET").expect("fits");
+    w.put_text(generic::H_PATH, "/").expect("fits");
+    for (name, value) in [
+        ("keep-alive", "timeout=5"),
+        ("Proxy-Connection", "keep-alive"),
+        ("te", "gzip"),
+        ("x-hop", "1"),
+        ("connection", "close, X-Hop"),
+    ] {
+        w.put_pair(generic::PAIR, name, value.as_bytes())
+            .expect("fits");
+    }
+    w.put(generic::H_SEALED_PAIR, &sealed_record(b"x-api-key", 7))
+        .expect("fits");
+    w.put(generic::H_SEALED_PAIR, &sealed_record(b"x-token", 9))
+        .expect("fits");
+    for (name, value) in [
+        ("upgrade", "h2c"),
+        ("transfer-encoding", "chunked"),
+        ("te", "trailers"),
+    ] {
+        w.put_pair(generic::PAIR, name, value.as_bytes())
+            .expect("fits");
+    }
+    let read = read_request_head(w.as_bytes(), true).expect("a head");
+    let lines: Vec<(&str, usize)> = read
+        .headers
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.len()))
+        .collect();
+    assert_eq!(lines, [("x-api-key", 7), ("x-token", 9), ("te", 8)]);
+    let kept = read_request_head(w.as_bytes(), false).expect("a head");
+    assert_eq!(kept.headers.keys_len(), 9, "HTTP/1.1 carries them all");
+
+    // Leaving a sealed line out would renumber the slots after it.
+    for name in [&b"keep-alive"[..], b"te", b"x-token"] {
+        let mut head = sealed_head(&[(generic::H_SEALED_PAIR, sealed_record(name, 4))]);
+        head.put_pair(generic::PAIR, "connection", b"x-token")
+            .expect("fits");
+        assert!(read_request_head(head.as_bytes(), true).is_err());
+        assert!(read_request_head(head.as_bytes(), false).is_ok());
+    }
+}

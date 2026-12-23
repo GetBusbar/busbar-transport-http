@@ -1911,3 +1911,104 @@ fn q24_custody_dial_unique_duplicate_mixed_case_sealed_growth_and_partial_consum
         ],
     );
 }
+
+// RFC 9112 section 6.3: a forwarded head never states a length `transfer-encoding` overrides.
+#[test]
+fn golden_an_answer_with_both_framings_loses_its_content_length() {
+    let get = req("GET", "/both");
+    let head_req = req("HEAD", "/both");
+    for (name, lines) in [
+        (
+            "length first",
+            "content-length: 3\r\nx-a: 1\r\ntransfer-encoding: chunked\r\nx-b: 2\r\n",
+        ),
+        (
+            "length last",
+            "x-a: 1\r\ntransfer-encoding: chunked\r\nx-b: 2\r\ncontent-length: 3\r\n",
+        ),
+        (
+            "two lengths",
+            "Content-Length: 3\r\nx-a: 1\r\ncontent-length: 4\r\nTransfer-Encoding: chunked\r\nx-a: 2\r\n",
+        ),
+    ] {
+        let answer = format!("HTTP/1.1 200 OK\r\n{lines}\r\n5\r\nhello\r\n0\r\n\r\n");
+        let mut out = Reply::new();
+        open_get(false)
+            .ingest(3, answer.as_bytes(), &mut out)
+            .expect("ingest");
+        let told = format!("{:?}", String::from_utf8_lossy(out.as_bytes()));
+        assert!(!told.contains("content-length"), "{name}: {told}");
+        golden(
+            name,
+            &[
+                (2, whole(&get)),
+                (3, ingest(answer.as_bytes())),
+                (4, whole(&get)),
+                (5, ingest(OK)),
+            ],
+        );
+        for (status, request) in [
+            ("204 No Content", &get),
+            ("304 Not Modified", &get),
+            ("200 OK", &head_req),
+        ] {
+            let answer = format!("HTTP/1.1 {status}\r\n{lines}\r\n");
+            golden(
+                &format!("{name}, {status}"),
+                &[
+                    (2, whole(request)),
+                    (3, ingest(answer.as_bytes())),
+                    (4, whole(&get)),
+                    (5, ingest(OK)),
+                ],
+            );
+        }
+    }
+}
+
+#[test]
+fn golden_a_bare_line_feed_in_the_trailers_is_refused() {
+    let get = req("GET", "/lf");
+    for (name, tail) in [
+        ("in place of the blank line", "0\r\n\n"),
+        ("at the end of a trailer", "0\r\nx-a: 1\n\r\nx-b: 2\r\n\r\n"),
+        ("after a trailer", "0\r\nx-a: 1\r\n\n"),
+    ] {
+        let answer =
+            format!("HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n2\r\nok\r\n{tail}");
+        golden(
+            name,
+            &[
+                (2, whole(&get)),
+                (3, ingest(answer.as_bytes())),
+                (4, Call::Timer),
+                (5, whole(&get)),
+                (6, Call::Timer),
+            ],
+        );
+    }
+}
+
+#[cfg(feature = "answer-slab")]
+#[test]
+fn a_dialled_answer_whose_names_collide_or_need_lowercasing_is_one_slab() {
+    let (a, b) = crate::common::colliding_names();
+    let answer = format!(
+        "HTTP/1.1 200 OK\r\n{a}: 1\r\nCF-RAY: r\r\n{b}: 2\r\nX-Stainless-Lang: rust\r\ncontent-length: 2\r\n\r\nok"
+    );
+    let mut out = Reply::new();
+    assert!(
+        open_get(false).try_ingest_slab(3, answer.as_bytes(), &mut out),
+        "a head with no repeated name was declined"
+    );
+    let mut got = records(out.as_bytes());
+    got.retain(|(t, _)| *t != tag::TAKEN);
+    let mut want = Reply::new();
+    open_get(true)
+        .ingest(3, answer.as_bytes(), &mut want)
+        .expect("hyper reads it");
+    assert_eq!(got, records(want.as_bytes()));
+
+    let repeated = b"HTTP/1.1 200 OK\r\nx-a: 1\r\nX-A: 2\r\ncontent-length: 2\r\n\r\nok";
+    assert!(!open_get(false).try_ingest_slab(3, repeated, &mut Reply::new()));
+}

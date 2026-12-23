@@ -1772,5 +1772,17 @@ impl Drop for Fast {
 }
 
 #[cfg(test)]
+impl Fast {
+    /// Bytes of storage kept between messages.
+    pub(crate) fn kept(&self) -> usize {
+        self.buf.capacity() + self.held.capacity() + self.pending.capacity()
+    }
+
+    pub(crate) fn held_at(&self) -> *const u8 {
+        self.pending.as_ptr()
+    }
+}
+
+#[cfg(test)]
 #[path = "tests/fast_queue_tests.rs"]
 mod tests;

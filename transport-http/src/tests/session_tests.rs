@@ -2412,3 +2412,128 @@ fn an_invalid_host_value_gets_400_and_closes() {
         assert_eq!(count(&answer, tag::CLOSE), 1, "hyper={hyper}: {answer:?}");
     }
 }
+
+#[test]
+fn an_idle_conn_lets_go_of_the_buffers_it_used_before_hyper() {
+    let mut s = accepted(1);
+    served_once(&mut s);
+    assert!(
+        s.fast_kept() > 0,
+        "the fast path kept no buffer to let go of"
+    );
+    let begun = ingest(&mut s, 4, b"GET /slow HTTP/1.1\r\nhost: t\r\n");
+    assert_eq!(heads(&begun), []);
+    assert_eq!(heads(&ingest(&mut s, 5, b"\r\n")), [(2, true)]);
+    answer_200(&mut s, 6, 2);
+    assert!(s.holders() > 1, "hyper did not take the second request");
+    assert_eq!(idle(&mut s, 7), Answer::new());
+    assert_eq!(s.holders(), 1);
+    assert_eq!(
+        s.fast_kept(),
+        0,
+        "bytes of fast-path buffers kept while idle"
+    );
+}
+
+// RFC 9112 section 3.2
+#[test]
+fn a_host_that_is_not_one_host_and_port_gets_400_and_closes() {
+    for hyper in [false, true] {
+        let ask = |host: &str| {
+            let mut s = accepted(1);
+            if hyper {
+                s = s.hyper_only();
+            }
+            let request = format!("GET /x HTTP/1.1\r\nhost: {host}\r\n\r\n");
+            ingest(&mut s, 2, request.as_bytes())
+        };
+        for host in [
+            "a.example:80:evil",
+            "h:abc",
+            "::1",
+            "[::1",
+            "[::1]x",
+            "[::1]:8x",
+            "[1.2.3.4]",
+            "[v1.]",
+            "a]b",
+        ] {
+            let answer = ask(host);
+            let wire = written(&answer);
+            assert!(
+                heads(&answer).is_empty(),
+                "hyper={hyper} {host}: {answer:?}"
+            );
+            assert!(
+                wire.starts_with(b"HTTP/1.1 400 Bad Request\r\n"),
+                "hyper={hyper} {host}: expected 400 Bad Request, got {:?}",
+                String::from_utf8_lossy(&wire)
+            );
+            assert_eq!(count(&answer, tag::CLOSE), 1, "hyper={hyper} {host}");
+        }
+        for host in [
+            "a.example",
+            "a.example:80",
+            "a.example:",
+            "127.0.0.1:9",
+            "[::1]",
+            "[::1]:8080",
+            "[v1.fe80::a]:1",
+        ] {
+            assert_eq!(heads(&ask(host)), [(1, true)], "hyper={hyper} {host}");
+        }
+    }
+}
+
+#[test]
+fn held_input_goes_back_uncopied_while_output_is_blocked() {
+    let mut s = accepted(1);
+    assert_eq!(heads(&ingest(&mut s, 2, GET)), [(1, true)]);
+    let next = b"GET /slow HTTP/1.1\r\nhost: t\r\n";
+    ingest(&mut s, 3, next);
+    let held_at = s.fast_held_at();
+    // Room for the wake alone, so the response stays queued.
+    let mut room = [0u8; 16];
+    let mut out = busbar_plugin_sdk::records::Fixed::new(&mut room);
+    s.emit(
+        4,
+        1,
+        E_HEAD,
+        (SH_END_STREAM, 0),
+        &[status(200, &[]).as_bytes()],
+        &mut out,
+    )
+    .expect("emit");
+    assert_eq!(s.fast_held(), next.len());
+    assert_eq!(s.fast_held_at(), held_at, "the held bytes were copied");
+    assert!(release(&mut s, 5, 1).starts_with(b"HTTP/1.1 200 OK\r\n"));
+    assert_eq!(heads(&ingest(&mut s, 6, b"\r\n")), [(2, true)]);
+}
+
+#[cfg(feature = "answer-slab")]
+#[test]
+fn a_request_whose_names_collide_or_need_lowercasing_is_one_slab() {
+    let (a, b) = crate::common::colliding_names();
+    let request = format!(
+        "POST /x HTTP/1.1\r\nHost: t\r\n{a}: 1\r\nX-Stainless-Lang: rust\r\n{b}: 2\r\nX-Trace-ID: 9\r\ncontent-length: 2\r\n\r\nhi"
+    );
+    let mut out = Reply::new();
+    accepted(1)
+        .ingest_bounded(2, request.as_bytes(), &mut out)
+        .expect("ingest");
+    let first = Records::new(out.as_bytes())
+        .next()
+        .expect("an answer")
+        .expect("a record");
+    assert_eq!(
+        first.tag,
+        busbar_plugin_sdk::slab::TAG_ANSWER_SLAB,
+        "a head with no repeated name was declined"
+    );
+    let mut want = Reply::new();
+    accepted(1)
+        .hyper_only()
+        .ingest_bounded(2, request.as_bytes(), &mut want)
+        .expect("hyper reads it");
+    assert_eq!(read(&out), read(&want));
+}

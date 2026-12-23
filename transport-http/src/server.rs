@@ -1500,5 +1500,16 @@ impl ServerSession {
 }
 
 #[cfg(test)]
+impl ServerSession {
+    pub(crate) fn fast_kept(&self) -> usize {
+        self.fast.kept()
+    }
+
+    pub(crate) fn fast_held_at(&self) -> *const u8 {
+        self.fast.held_at()
+    }
+}
+
+#[cfg(test)]
 #[path = "tests/abandonment_tests.rs"]
 mod abandonment_tests;

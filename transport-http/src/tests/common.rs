@@ -303,3 +303,18 @@ pub(crate) fn h2_get(stream: u32) -> Vec<u8> {
     frame.extend_from_slice(b"\x82\x86\x84\x41\x04test");
     frame
 }
+
+/// Two different field names with the same `h1::name_bit` fingerprint: 65 names cannot have 64
+/// different bits.
+#[cfg(feature = "answer-slab")]
+pub(crate) fn colliding_names() -> (String, String) {
+    let names: Vec<String> = (0..65).map(|i| format!("x-n{i}")).collect();
+    for (i, a) in names.iter().enumerate() {
+        for b in &names[i + 1..] {
+            if crate::h1::name_bit(a.as_bytes()) == crate::h1::name_bit(b.as_bytes()) {
+                return (a.clone(), b.clone());
+            }
+        }
+    }
+    unreachable!("65 names have at most 64 fingerprints")
+}
