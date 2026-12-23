@@ -686,3 +686,25 @@ fn input_behind_an_unanswered_request_is_taken_only_up_to_the_held_bound() {
     assert_eq!(taken(&log, "2.ingest "), 8192 + 4096 * 100);
     assert_eq!(taken(&log, "3.ingest "), 0);
 }
+
+#[test]
+fn a_conn_with_only_a_server_name_is_https() {
+    const HTTPS: &str = "6874747073";
+    for (sni, https) in [("svc.test", true), ("", false)] {
+        let mut info = conn(tp::ROLE_SERVER, "");
+        info.sni = Str::new(sni);
+        let log = transport(
+            &busbar_transport_http::PLUGIN,
+            b"{}",
+            &[
+                Step::Begin(info),
+                Step::Ingest(b"GET /a HTTP/1.1\r\nhost: t\r\n\r\n"),
+            ],
+        );
+        let told = log
+            .lines()
+            .find(|line| line.starts_with("1.ingest "))
+            .expect("the step ran");
+        assert_eq!(told.contains(HTTPS), https, "sni {sni:?}: {told}");
+    }
+}

@@ -1853,11 +1853,19 @@ fn non_head_emit_after_deadline_expires_exchange_before_late_response() {
     }
 }
 
-// Freed memory cannot be read back without `unsafe`, so this checks that the wipe on drop exists.
+// Freed memory cannot be read back without `unsafe`, so the wipe counts the zero bytes it leaves.
 #[test]
 fn partly_received_trailers_are_wiped_when_the_decoder_is_dropped() {
-    assert!(
-        include_str!("../dial.rs").contains("impl Drop for Chunked"),
+    const TRAILER: &[u8] = b"x-t: secret";
+    let mut s = open_get(false);
+    let mut answer = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n0\r\n".to_vec();
+    answer.extend_from_slice(TRAILER);
+    s.ingest(3, &answer, &mut Reply::new()).expect("ingest");
+    let _ = cost::take();
+    drop(s);
+    assert_eq!(
+        cost::take().wiped_trailer_bytes,
+        TRAILER.len() as u64,
         "a failed, timed out or reset exchange frees its trailer bytes unwiped"
     );
 }
@@ -2011,4 +2019,119 @@ fn a_dialled_answer_whose_names_collide_or_need_lowercasing_is_one_slab() {
 
     let repeated = b"HTTP/1.1 200 OK\r\nx-a: 1\r\nX-A: 2\r\ncontent-length: 2\r\n\r\nok";
     assert!(!open_get(false).try_ingest_slab(3, repeated, &mut Reply::new()));
+}
+
+#[test]
+fn golden_trailers_around_the_size_limit() {
+    let get = req("GET", "/trailers");
+    // The limit counts every trailer byte and the blank line: `x-t: ` + value + CRLF + CRLF.
+    for (total, whole_answer) in [(16_383, true), (16_384, false)] {
+        let value = "v".repeat(total - 9);
+        let answer = format!(
+            "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n0\r\nx-t: {value}\r\n\r\n"
+        );
+        golden(
+            &format!("{total} trailer bytes"),
+            &[
+                (2, whole(&get)),
+                (3, ingest(answer.as_bytes())),
+                (4, Call::Timer),
+            ],
+        );
+        let mut out = Reply::new();
+        open_get(false)
+            .ingest(3, answer.as_bytes(), &mut out)
+            .expect("ingest");
+        let ended = records(out.as_bytes())
+            .iter()
+            .any(|(t, _)| *t == tag::STREAM_END);
+        assert_eq!(ended, whole_answer, "{total} trailer bytes");
+    }
+}
+
+#[test]
+fn golden_chunk_extensions_around_the_size_limit() {
+    let get = req("GET", "/extensions");
+    for (len, whole_answer) in [(16_383, true), (16_384, false)] {
+        let extension = "e".repeat(len);
+        let answer = format!(
+            "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n2;{extension}\r\nok\r\n0\r\n\r\n"
+        );
+        golden(
+            &format!("{len} extension bytes"),
+            &[
+                (2, whole(&get)),
+                (3, ingest(answer.as_bytes())),
+                (4, Call::Timer),
+            ],
+        );
+        let mut out = Reply::new();
+        open_get(false)
+            .ingest(3, answer.as_bytes(), &mut out)
+            .expect("ingest");
+        let ended = records(out.as_bytes())
+            .iter()
+            .any(|(t, _)| *t == tag::STREAM_END);
+        assert_eq!(ended, whole_answer, "{len} extension bytes");
+    }
+}
+
+#[test]
+fn an_oversized_sealed_query_is_refused_with_nothing_written() {
+    let too_long = head(&[
+        P::Method("GET"),
+        P::Path("/x"),
+        P::Authority("peer.test"),
+        P::SealedQuery("key", 1 << 20),
+    ]);
+    for hyper in [false, true] {
+        let mut out = Reply::new();
+        let mut s = if hyper {
+            ClientSession::begin_hyper_only("", false, Settings::default(), 1, &mut out)
+        } else {
+            ClientSession::begin("", false, Settings::default(), 1, &mut out)
+        }
+        .unwrap();
+        let mut answer = Reply::new();
+        let err = call_into(&mut s, 2, &whole(&too_long), &mut answer).unwrap_err();
+        assert_eq!(
+            err.code(),
+            busbar_plugin_sdk::fail::refused::R_INVALID,
+            "hyper={hyper}"
+        );
+        s.timer(3, &mut answer).unwrap();
+        assert!(
+            crate::common::written(&records(answer.as_bytes())).is_empty(),
+            "hyper={hyper}: the refused request reached the wire"
+        );
+    }
+}
+
+#[cfg(feature = "answer-slab")]
+#[test]
+fn a_head_the_slab_declines_is_parsed_once() {
+    for (name, answer) in [
+        ("chunked", CHUNKED),
+        ("trailers", TRAILED),
+        (
+            "a repeated name",
+            b"HTTP/1.1 200 OK\r\nx-a: 1\r\nx-a: 2\r\ncontent-length: 2\r\n\r\nok" as &[u8],
+        ),
+        (
+            "a body still to come",
+            b"HTTP/1.1 200 OK\r\ncontent-length: 20000\r\n\r\nstart",
+        ),
+    ] {
+        let mut s = open_get(false);
+        let _ = cost::take();
+        let mut got = Reply::new();
+        assert!(!s.try_ingest_slab(3, answer, &mut got), "{name}");
+        s.ingest(3, answer, &mut got).expect("ingest");
+        assert_eq!(cost::take().dialled_head_parses, 1, "{name}");
+        let mut want = Reply::new();
+        open_get(false)
+            .ingest(3, answer, &mut want)
+            .expect("ingest");
+        assert_eq!(records(got.as_bytes()), records(want.as_bytes()), "{name}");
+    }
 }

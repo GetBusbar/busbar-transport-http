@@ -1636,3 +1636,14 @@ fn b4_answer_slab_host_decode_batch_differential_parity() {
         "Crossing 4 (retry after Full rollback) decoded event mismatch"
     );
 }
+
+#[test]
+fn growing_a_buffer_wipes_the_one_it_replaces() {
+    let secret = b"Bearer sk-replaced-buffer-canary";
+    let mut old = secret.to_vec();
+    let grown = copy_and_wipe(&mut old, 128);
+    assert_eq!(grown, secret);
+    assert!(grown.capacity() >= 128);
+    assert!(old.len() >= secret.len());
+    assert!(old.iter().all(|b| *b == 0), "the old buffer keeps {old:?}");
+}

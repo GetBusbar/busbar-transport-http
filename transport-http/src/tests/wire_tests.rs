@@ -476,3 +476,13 @@ fn fields_http2_forbids_never_reach_the_map_that_orders_the_sealed_slots() {
         assert!(read_request_head(head.as_bytes(), false).is_ok());
     }
 }
+
+#[test]
+fn the_sealed_header_limit_counts_every_sealed_value() {
+    let one = sealed_record(b"x-api-key", 600_000);
+    let two = sealed_record(b"x-token", 600_000);
+    let alone = sealed_head(&[(generic::H_SEALED_PAIR, one.clone())]);
+    assert!(read_request_head(alone.as_bytes(), false).is_ok());
+    let both = sealed_head(&[(generic::H_SEALED_PAIR, one), (generic::H_SEALED_PAIR, two)]);
+    assert!(read_request_head(both.as_bytes(), false).is_err());
+}

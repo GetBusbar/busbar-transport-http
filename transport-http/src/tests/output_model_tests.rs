@@ -1858,3 +1858,52 @@ fn h2_rapid_resets_close_the_conn_with_enhance_your_calm() {
         u32::from(h2::Reason::ENHANCE_YOUR_CALM).to_be_bytes()
     );
 }
+
+#[test]
+fn an_h2_answer_reset_after_its_end_stream_is_complete() {
+    for reason in [h2::Reason::NO_ERROR, h2::Reason::CANCEL] {
+        let mut d = Dialled::begin("h2");
+        empty_h2_request(&mut d);
+        let mut whole = h2_frame(1, 4, 1, &[0x88]);
+        whole.extend(h2_frame(0, 1, 1, b"all"));
+        whole.extend(h2_reset(1, reason));
+        let answer = d.ingest(&whole);
+        assert!(ended(&answer), "{reason:?}");
+        assert!(resets(&answer).is_empty(), "{reason:?}");
+    }
+}
+
+#[test]
+fn an_h2_upload_cut_by_a_no_error_reset_is_never_complete() {
+    for alpn in ["h2", ""] {
+        let mut s = Served::begin(alpn);
+        let mut opening = H2_OPENING.to_vec();
+        let mut head = h2_get(1);
+        head[4] = 4; // END_HEADERS, with a request body still to follow.
+        opening.extend(head);
+        s.ingest(&opening);
+        let mut cut = h2_frame(0, 0, 1, b"part");
+        cut.extend(h2_reset(1, h2::Reason::NO_ERROR));
+        let answer = s.ingest(&cut);
+        assert!(
+            !ended(&answer),
+            "alpn {alpn:?}: a cut upload was told whole"
+        );
+        assert_eq!(resets(&answer).len(), 1, "alpn {alpn:?}");
+    }
+}
+
+#[test]
+fn h2_resets_among_answered_requests_never_close_the_conn() {
+    let mut s = Served::begin("h2");
+    s.ingest(H2_OPENING);
+    for n in 0..300 {
+        let (cancelled, answered) = (4 * n + 1, 4 * n + 3);
+        let mut pair = h2_get(cancelled);
+        pair.extend(h2_reset(cancelled, h2::Reason::CANCEL));
+        pair.extend(h2_get(answered));
+        s.ingest(&pair);
+        s.emit(u64::from(answered), piece::REFUSE, 403, &[b"denied"]);
+    }
+    assert!(frame_payloads(s.host.wire(), 7, 0).is_empty());
+}
