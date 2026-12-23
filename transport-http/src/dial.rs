@@ -21,11 +21,14 @@ use busbar_plugin_sdk::typed::transport::{
 use busbar_plugin_sdk::typed::Full;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::fast::{grow_wiped, known, parts_wire_size, put, wipe_free, HOLD_MAX};
+use crate::fast::{
+    append_protected, grow_wiped, known, parts_wire_size, put, wipe_free, SliceTarget, WireTarget,
+    HOLD_MAX,
+};
 use crate::h1::{at, span, NameGroups};
 use crate::hub::{Call, Event, Wire, HIGH_WATER, JOIN_BELOW, RESET_PROTOCOL, RESET_TIMEOUT};
 use crate::settings::Settings;
-use crate::{h1, invalid, target, wire};
+use crate::{h1, invalid, target, wire, wire_part_size};
 use crate::{Put, WireOutput, WIRE_END_SIZE, WIRE_SEALED_SIZE};
 
 const READ_FIRST: usize = h1::FIRST_READ;
@@ -51,6 +54,11 @@ struct ReqHead {
     path: (u32, u32),
     authority: Option<(u32, u32)>,
     body_len: Option<u64>,
+    has_host: bool,
+    cl_lines: u8,
+    cl_value: Option<u64>,
+    maybe_dup: bool,
+    all_lower: bool,
 }
 
 fn read_request(
@@ -63,6 +71,12 @@ fn read_request(
     let (mut method, mut path, mut authority, mut body_len) = (None, None, None, None);
     let mut saw_sealed_pair = false;
     let mut sealed_bytes = 0;
+    let mut has_host = false;
+    let mut cl_lines = 0u8;
+    let mut cl_value = None;
+    let mut maybe_dup = false;
+    let mut all_lower = true;
+    let mut seen_mask = 0u64;
     for rec in Head::of(bytes).fields() {
         let rec = rec.ok()?;
         match rec.name {
@@ -78,8 +92,26 @@ fn read_request(
             }
             Name::SealedPair => {
                 let (name, len) = rec.value.sealed()?;
-                if !h1::field_name(name) || lines.len() >= LINES_MAX {
+                let (valid_name, has_upper) = h1::field_name_case(name);
+                if !valid_name || lines.len() >= LINES_MAX {
                     return None;
+                }
+                if has_upper {
+                    all_lower = false;
+                }
+                let bit = h1::name_bit(name);
+                if seen_mask & bit != 0 {
+                    maybe_dup = true;
+                }
+                seen_mask |= bit;
+                match name.len() {
+                    4 if name.eq_ignore_ascii_case(b"host") => has_host = true,
+                    6 if name.eq_ignore_ascii_case(b"expect") => return None,
+                    7 if name.eq_ignore_ascii_case(b"upgrade") => return None,
+                    10 if name.eq_ignore_ascii_case(b"connection") => return None,
+                    14 if name.eq_ignore_ascii_case(b"content-length") => return None,
+                    17 if name.eq_ignore_ascii_case(b"transfer-encoding") => return None,
+                    _ => {}
                 }
                 sealed_bytes = wire::sealed_total(sealed_bytes, len)?;
                 lines.push(Line {
@@ -111,9 +143,54 @@ fn read_request(
             Name::Pair => {
                 let (name, value) = rec.value.pair().ok()?;
                 let name = name.as_bytes();
-                if !h1::field_name(name) || !h1::field_value(value) || lines.len() >= LINES_MAX {
+                if lines.len() >= LINES_MAX {
                     return None;
                 }
+                if let Some(exact) = h1::known_exact_lower(name) {
+                    if !h1::field_value(value) {
+                        return None;
+                    }
+                    match exact {
+                        "host" => has_host = true,
+                        "connection" | "transfer-encoding" => return None,
+                        "content-length" => {
+                            if cl_lines > 0 {
+                                return None;
+                            }
+                            cl_lines = 1;
+                            cl_value = Some(h1::from_digits(value)?);
+                        }
+                        _ => {}
+                    }
+                } else {
+                    let (valid_name, has_upper) = h1::field_name_case(name);
+                    if !valid_name || !h1::field_value(value) {
+                        return None;
+                    }
+                    if has_upper {
+                        all_lower = false;
+                    }
+                    match name.len() {
+                        4 if name.eq_ignore_ascii_case(b"host") => has_host = true,
+                        6 if name.eq_ignore_ascii_case(b"expect") => return None,
+                        7 if name.eq_ignore_ascii_case(b"upgrade") => return None,
+                        10 if name.eq_ignore_ascii_case(b"connection") => return None,
+                        14 if name.eq_ignore_ascii_case(b"content-length") => {
+                            if cl_lines > 0 {
+                                return None;
+                            }
+                            cl_lines = 1;
+                            cl_value = Some(h1::from_digits(value)?);
+                        }
+                        17 if name.eq_ignore_ascii_case(b"transfer-encoding") => return None,
+                        _ => {}
+                    }
+                }
+                let bit = h1::name_bit(name);
+                if seen_mask & bit != 0 {
+                    maybe_dup = true;
+                }
+                seen_mask |= bit;
                 lines.push(Line {
                     name: span(bytes, name),
                     value: span(bytes, value),
@@ -128,6 +205,11 @@ fn read_request(
         path: path?,
         authority,
         body_len,
+        has_host,
+        cl_lines,
+        cl_value,
+        maybe_dup,
+        all_lower,
     })
 }
 
@@ -189,6 +271,55 @@ struct Exchange {
 
 type Lines = [((u32, u32), (u32, u32))];
 
+#[derive(Clone, Copy)]
+enum ClState {
+    None,
+    Valid(u64),
+    Bad,
+}
+
+impl ClState {
+    fn observe(self, value: &[u8]) -> Self {
+        if matches!(self, Self::Bad) {
+            return Self::Bad;
+        }
+        if !h1::visible(value) {
+            return Self::Bad;
+        }
+        let mut cur = match self {
+            Self::None => None,
+            Self::Valid(n) => Some(n),
+            Self::Bad => return Self::Bad,
+        };
+        if !value.contains(&b',') {
+            match h1::from_digits(value.trim_ascii()) {
+                Some(n) if cur.is_none_or(|l| l == n) => Self::Valid(n),
+                _ => Self::Bad,
+            }
+        } else {
+            for v in value.split(|&b| b == b',') {
+                match h1::from_digits(v.trim_ascii()) {
+                    Some(n) if cur.is_none_or(|l| l == n) => cur = Some(n),
+                    _ => return Self::Bad,
+                }
+            }
+            cur.map_or(Self::Bad, Self::Valid)
+        }
+    }
+}
+
+struct ParsedHead {
+    len: usize,
+    code: u16,
+    version: u8,
+    maybe_dup: bool,
+    wire_size: Option<usize>,
+    last_te: Option<(u32, u32)>,
+    cl: ClState,
+    saw_close: bool,
+    saw_keep_alive: bool,
+}
+
 enum Outcome {
     More,
     Done,
@@ -202,6 +333,8 @@ enum Told<'a> {
         status: u16,
         bytes: &'a [u8],
         lines: &'a Lines,
+        maybe_dup: bool,
+        wire_size: Option<usize>,
     },
     Body {
         stream: u64,
@@ -211,6 +344,7 @@ enum Told<'a> {
         stream: u64,
         bytes: &'a [u8],
         lines: &'a Lines,
+        maybe_dup: bool,
     },
     End(u64),
     Reset {
@@ -219,28 +353,46 @@ enum Told<'a> {
     },
 }
 
+#[inline]
+fn lower_name<'a>(name: &'a [u8], lowered: &'a mut [u8; 64], long: &'a mut Vec<u8>) -> &'a str {
+    if let Some(known) = h1::known_header_lower(name) {
+        return known;
+    }
+    if !name.iter().any(u8::is_ascii_uppercase) {
+        return std::str::from_utf8(name).unwrap_or_default();
+    }
+    let lower: &[u8] = if name.len() <= lowered.len() {
+        let l = &mut lowered[..name.len()];
+        l.copy_from_slice(name);
+        l.make_ascii_lowercase();
+        l
+    } else {
+        long.clear();
+        long.extend(name.iter().map(u8::to_ascii_lowercase));
+        long.as_slice()
+    };
+    std::str::from_utf8(lower).unwrap_or_default()
+}
+
 fn put_lines(
     w: &mut impl HeadWrite,
     bytes: &[u8],
     lines: &Lines,
     groups: &mut NameGroups,
+    maybe_dup: bool,
 ) -> Result<(), Full> {
     let mut lowered = [0u8; 64];
     let mut long = Vec::new();
+    if !maybe_dup {
+        for &(n_span, v_span) in lines {
+            let lower = lower_name(at(bytes, n_span), &mut lowered, &mut long);
+            w.pair(lower, at(bytes, v_span))?;
+        }
+        return Ok(());
+    }
     groups.build(lines.len(), |i| at(bytes, lines[i].0));
     for first in groups.firsts() {
-        let name = at(bytes, lines[first].0);
-        let lower: &[u8] = if name.len() <= lowered.len() {
-            let l = &mut lowered[..name.len()];
-            l.copy_from_slice(name);
-            l.make_ascii_lowercase();
-            l
-        } else {
-            long.clear();
-            long.extend(name.iter().map(u8::to_ascii_lowercase));
-            &long
-        };
-        let lower = std::str::from_utf8(lower).unwrap_or_default();
+        let lower = lower_name(at(bytes, lines[first].0), &mut lowered, &mut long);
         for i in groups.members(first) {
             w.pair(lower, at(bytes, lines[i].1))?;
         }
@@ -256,16 +408,19 @@ fn put_told(w: &mut impl Put, t: &Told<'_>, groups: &mut NameGroups) -> Result<(
             status,
             bytes,
             lines,
+            maybe_dup,
+            ..
         } => w.head_with(stream, end, |n| {
             n.status(u32::from(status))?;
-            put_lines(n, bytes, lines, groups)
+            put_lines(n, bytes, lines, groups, maybe_dup)
         }),
         Told::Body { stream, bytes } => w.body(stream, 0, bytes),
         Told::Trailers {
             stream,
             bytes,
             lines,
-        } => w.trailers_with(stream, |n| put_lines(n, bytes, lines, groups)),
+            maybe_dup,
+        } => w.trailers_with(stream, |n| put_lines(n, bytes, lines, groups, maybe_dup)),
         Told::End(stream) => w.stream_end(stream),
         Told::Reset { stream, code } => w.reset(stream, code, 0),
     }
@@ -275,7 +430,9 @@ impl Told<'_> {
     /// Record sizes include the stream prefix and the nested status and PAIR records.
     fn fits_before_control(&self, out: &mut impl Put) -> bool {
         let (base, lines): (usize, &Lines) = match self {
-            Told::Head { lines, .. } => (40, lines),
+            Told::Head { wire_size, .. } => {
+                return wire_size.is_some_and(|need| out.fits_before_control(need));
+            }
             Told::Trailers { lines, .. } => (16, lines),
             Told::Body { bytes, .. } => return out.fits_before_control(24 + bytes.len()),
             Told::End(_) => return out.fits_before_control(16),
@@ -345,17 +502,6 @@ impl Events {
         }
         Ok(())
     }
-}
-
-fn values<'a>(
-    bytes: &'a [u8],
-    lines: &'a Lines,
-    want: &'static str,
-) -> impl Iterator<Item = &'a [u8]> + 'a {
-    lines
-        .iter()
-        .filter(move |(n, _)| at(bytes, *n).eq_ignore_ascii_case(want.as_bytes()))
-        .map(move |(_, v)| at(bytes, *v))
 }
 
 // Fast scan matching hyper's `is_complete_fast` to avoid reparsing incomplete heads.
@@ -436,8 +582,7 @@ fn decode_chunked(
                         acc.as_mut_slice().zeroize();
                         acc.clear();
                     }
-                    grow_wiped(acc, chunk.len());
-                    acc.extend_from_slice(chunk);
+                    append_protected(acc, chunk);
                 }
                 continue;
             }
@@ -550,14 +695,113 @@ fn decode_chunked(
     }
 }
 
-// Shift remaining bytes to the front and zeroize the vacated tail.
-fn consume(v: &mut Vec<u8>, n: usize) {
+// Move `v[n..]` to `v[..v.len() - n]` byte-wise without SIMD/memmove staging (Q24 custody).
+#[inline(never)]
+fn shift_front_protected(v: &mut [u8], n: usize) {
+    for at in n..v.len() {
+        v[at - n] = std::hint::black_box(v[at]);
+    }
+}
+
+struct DialHeadParts<'a> {
+    head: &'a [u8],
+    method: &'a [u8],
+    target: &'a [u8],
+    spans: &'a [(u32, u32)],
+    lines: &'a [Line],
+    host: Option<&'a [u8]>,
+    length: Option<u64>,
+    v10: bool,
+    all_lower: bool,
+    maybe_dup: bool,
+}
+
+fn encode_dial_head_to(
+    dst: &mut impl WireTarget,
+    marks: &mut Vec<(usize, u32)>,
+    groups: &NameGroups,
+    p: &DialHeadParts<'_>,
+) {
+    dst.write_plain(p.method);
+    dst.write_plain(b" ");
+    if p.spans.is_empty() {
+        dst.write_secret(p.target);
+    } else {
+        let mut from = 0usize;
+        for &(offset, len) in p.spans {
+            let (offset, len) = (offset as usize, len as usize);
+            dst.write_secret(p.target.get(from..offset).unwrap_or_default());
+            marks.push((dst.written(), len as u32));
+            from = offset + len;
+        }
+        dst.write_secret(p.target.get(from..).unwrap_or_default());
+    }
+    dst.write_plain(if p.v10 {
+        b" HTTP/1.0\r\n"
+    } else {
+        b" HTTP/1.1\r\n"
+    });
+    if !p.maybe_dup {
+        for other in p.lines {
+            let name = at(p.head, other.name);
+            if p.all_lower {
+                dst.write_plain(name);
+            } else {
+                dst.write_lower(name);
+            }
+            dst.write_plain(b": ");
+            if other.sealed != 0 {
+                marks.push((dst.written(), other.sealed));
+            } else {
+                dst.write_secret(at(p.head, other.value));
+            }
+            dst.write_plain(b"\r\n");
+        }
+    } else {
+        for first in groups.firsts() {
+            let name = at(p.head, p.lines[first].name);
+            let has_upper = !p.all_lower && name.iter().any(u8::is_ascii_uppercase);
+            for i in groups.members(first) {
+                let other = &p.lines[i];
+                if has_upper {
+                    dst.write_lower(name);
+                } else {
+                    dst.write_plain(name);
+                }
+                dst.write_plain(b": ");
+                if other.sealed != 0 {
+                    marks.push((dst.written(), other.sealed));
+                } else {
+                    dst.write_secret(at(p.head, other.value));
+                }
+                dst.write_plain(b"\r\n");
+            }
+        }
+    }
+    if let Some(host) = p.host {
+        dst.write_plain(b"host: ");
+        dst.write_plain(host);
+        dst.write_plain(b"\r\n");
+    }
+    if let Some(n) = p.length {
+        dst.write_plain(b"content-length: ");
+        h1::push_u64_to(dst, n);
+        dst.write_plain(b"\r\n");
+    }
+    if p.v10 {
+        dst.write_plain(b"connection: keep-alive\r\n");
+    }
+    dst.write_plain(b"\r\n");
+}
+
+// Shift remaining bytes to the front without SIMD/memmove staging and zeroize the vacated tail.
+pub(crate) fn consume(v: &mut Vec<u8>, n: usize) {
     let n = n.min(v.len());
     if n == 0 {
         return;
     }
     let left = v.len() - n;
-    v.copy_within(n.., 0);
+    shift_front_protected(v, n);
     v[left..].zeroize();
     v.truncate(left);
 }
@@ -736,6 +980,15 @@ impl Dial {
                     ));
                 }
                 if self.over || self.no_new || self.ex.is_some() {
+                    #[cfg(feature = "answer-slab")]
+                    {
+                        use busbar_plugin_sdk::slab::{flags, op, SlabBuilder};
+                        let mut slab = SlabBuilder::new(op::TRANSPORT_EMIT);
+                        slab.flag(flags::T_STREAM_BUSY);
+                        if out.write_slab(&slab).is_ok() {
+                            return Ok(true);
+                        }
+                    }
                     records::put_stream_busy(out)?;
                     return Ok(true);
                 }
@@ -764,12 +1017,16 @@ impl Dial {
                 let Some(id) = taken else {
                     return Ok(false);
                 };
-                out.opened(id)?;
                 let sent = if whole {
                     &[][..]
                 } else {
                     body.unwrap_or_default()
                 };
+                #[cfg(feature = "answer-slab")]
+                if self.emit_slab(id, sent, out) {
+                    return Ok(true);
+                }
+                out.opened(id)?;
                 if !self.emit_direct(id, sent, out) {
                     self.enqueue_memio(id, sent);
                 }
@@ -846,59 +1103,46 @@ impl Dial {
         let m = body.len() as u64;
         if req.body_len.is_some_and(|n| n != m)
             || (!whole && (req.body_len.is_none() || body.len() >= HIGH_WATER))
+            || (req.cl_lines > 0 && req.cl_value != Some(m))
         {
             return None;
         }
-        let is = |l: &Line, name: &str| at(head, l.name).eq_ignore_ascii_case(name.as_bytes());
-        let mut cl_lines = 0usize;
-        for l in &self.lines {
-            if ["connection", "transfer-encoding", "upgrade", "expect"]
-                .iter()
-                .any(|n| is(l, n))
-            {
+        let lines = &self.lines;
+        if req.maybe_dup {
+            self.groups.build(lines.len(), |i| at(head, lines[i].name));
+            // Reordering a repeated sealed name would change its slot. Leave it to hyper.
+            if self.groups.firsts().any(|first| {
+                self.groups
+                    .members(first)
+                    .skip(1)
+                    .any(|i| lines[first].sealed != 0 || lines[i].sealed != 0)
+            }) {
                 return None;
             }
-            if is(l, "content-length") {
-                if l.sealed != 0 {
-                    return None;
-                }
-                cl_lines += 1;
-                if cl_lines > 1 || h1::from_digits(at(head, l.value)) != Some(m) {
-                    return None;
-                }
-            }
-        }
-        let lines = &self.lines;
-        self.groups.build(lines.len(), |i| at(head, lines[i].name));
-        // Reordering a repeated sealed name would change its slot. Leave it to hyper.
-        if self.groups.firsts().any(|first| {
-            self.groups
-                .members(first)
-                .skip(1)
-                .any(|i| lines[first].sealed != 0 || lines[i].sealed != 0)
-        }) {
-            return None;
         }
         let method = at(head, req.method);
         let mut owned_target = None;
-        let (target, spans) = match target::encode_target_borrowed(at(head, req.path)).ok()? {
-            Cow::Borrowed(path) if self.queries.is_empty() => (path, Vec::new()),
-            encoded => {
-                let target = owned_target.insert(Zeroizing::new(encoded.into_owned()));
-                let queries = self
-                    .queries
-                    .iter()
-                    .map(|(name, len)| (at(head, *name), *len));
-                let spans = wire::try_seal_target(target, queries)?;
-                (target.as_slice(), spans)
-            }
-        };
-        if !h1::plain_target(target) {
+        let (target, spans, known_plain) =
+            match target::encode_target_borrowed(at(head, req.path)).ok()? {
+                Cow::Borrowed(path) if self.queries.is_empty() => {
+                    (path, Vec::new(), path.len() <= h1::TARGET_MAX)
+                }
+                encoded => {
+                    let target = owned_target.insert(Zeroizing::new(encoded.into_owned()));
+                    let queries = self
+                        .queries
+                        .iter()
+                        .map(|(name, len)| (at(head, *name), *len));
+                    let spans = wire::try_seal_target(target, queries)?;
+                    (target.as_slice(), spans, false)
+                }
+            };
+        if !known_plain && !h1::plain_target(target) {
             return None;
         }
         #[cfg(test)]
         crate::hub::cost::walked_out(1);
-        let host = if self.lines.iter().any(|l| is(l, "host")) {
+        let host = if req.has_host {
             None
         } else {
             req.authority
@@ -906,72 +1150,52 @@ impl Dial {
                 .filter(|a| h1::field_value(a))
         };
         let length = match req.body_len {
-            Some(n) if cl_lines == 0 => Some(n),
-            None if whole && cl_lines == 0 && matches!(method, b"POST" | b"PUT" | b"PATCH") => {
+            Some(n) if req.cl_lines == 0 => Some(n),
+            None if whole && req.cl_lines == 0 && matches!(method, b"POST" | b"PUT" | b"PATCH") => {
                 Some(0)
             }
             _ => None,
         };
 
-        // Spare capacity is never written without passing through `grow_wiped`.
-        self.buf.as_mut_slice().zeroize();
-        self.buf.clear();
-        grow_wiped(
-            &mut self.buf,
-            head.len() + target.len() + host.map_or(0, <[u8]>::len) + 96,
-        );
+        let need = head.len() + target.len() + host.map_or(0, <[u8]>::len) + 96;
+        let old_len = self.buf.len();
+        if self.buf.capacity() < need {
+            self.buf.as_mut_slice().zeroize();
+            self.buf.clear();
+            grow_wiped(&mut self.buf, need);
+        }
+        if self.buf.len() < need {
+            self.buf.resize(need, 0);
+        }
         self.marks.clear();
-        let buf = &mut self.buf;
-        let marks = &mut self.marks;
-        buf.extend_from_slice(method);
-        buf.push(b' ');
-        let mut from = 0usize;
-        for (offset, len) in &spans {
-            let (offset, len) = (*offset as usize, *len as usize);
-            buf.extend_from_slice(target.get(from..offset).unwrap_or_default());
-            marks.push((buf.len(), len as u32));
-            from = offset + len;
-        }
-        buf.extend_from_slice(target.get(from..).unwrap_or_default());
-        buf.extend_from_slice(if self.v10 {
-            b" HTTP/1.0\r\n"
+        let parts = DialHeadParts {
+            head,
+            method,
+            target,
+            spans: &spans,
+            lines: &self.lines,
+            host,
+            length,
+            v10: self.v10,
+            all_lower: req.all_lower,
+            maybe_dup: req.maybe_dup,
+        };
+        let (written, overflowed) = {
+            let mut slice_target = SliceTarget::new(&mut self.buf);
+            encode_dial_head_to(&mut slice_target, &mut self.marks, &self.groups, &parts);
+            (slice_target.written(), slice_target.overflowed())
+        };
+        if overflowed {
+            self.buf.as_mut_slice().zeroize();
+            self.buf.clear();
+            self.marks.clear();
+            encode_dial_head_to(&mut self.buf, &mut self.marks, &self.groups, &parts);
         } else {
-            b" HTTP/1.1\r\n"
-        });
-        for first in self.groups.firsts() {
-            let name = at(head, lines[first].name);
-            for i in self.groups.members(first) {
-                let other = &lines[i];
-                if name.iter().any(u8::is_ascii_uppercase) {
-                    let start = buf.len();
-                    buf.extend_from_slice(name);
-                    buf[start..].make_ascii_lowercase();
-                } else {
-                    buf.extend_from_slice(name);
-                }
-                buf.extend_from_slice(b": ");
-                if other.sealed != 0 {
-                    marks.push((buf.len(), other.sealed));
-                } else {
-                    buf.extend_from_slice(at(head, other.value));
-                }
-                buf.extend_from_slice(b"\r\n");
+            if written < old_len {
+                self.buf[written..old_len].zeroize();
             }
+            self.buf.truncate(written);
         }
-        if let Some(host) = host {
-            buf.extend_from_slice(b"host: ");
-            buf.extend_from_slice(host);
-            buf.extend_from_slice(b"\r\n");
-        }
-        if let Some(n) = length {
-            buf.extend_from_slice(b"content-length: ");
-            h1::push_u64(buf, n);
-            buf.extend_from_slice(b"\r\n");
-        }
-        if self.v10 {
-            buf.extend_from_slice(b"connection: keep-alive\r\n");
-        }
-        buf.extend_from_slice(b"\r\n");
         drop(owned_target);
 
         let id = self.highest + 1;
@@ -1000,6 +1224,57 @@ impl Dial {
         total.checked_add(WIRE_END_SIZE)
     }
 
+    // Emit the entire outbound request answer (OPENED + WIRE_CONTROL + WIRE_SEALED + WIRE_PAYLOAD
+    // + WIRE_END + WAKE_AT) as one `AnswerSlab` record, keeping WIRE_CONTROL in the protected
+    // secret region via `SlabBuilder::wire_control`.
+    #[cfg(feature = "answer-slab")]
+    fn emit_slab(&mut self, id: u64, sent: &[u8], out: &mut impl Put) -> bool {
+        if self.mio_dirty
+            || !self.ends.is_empty()
+            || !self.reqs.is_empty()
+            || !self.events.owed.is_empty()
+            || self.over
+            || self.no_new
+            || self.notice.needs(false)
+            || self.marks.iter().any(|(_, len)| *len == 0)
+        {
+            return false;
+        }
+        use busbar_plugin_sdk::slab::{op, SlabBuilder};
+        let mut slab = SlabBuilder::new(op::TRANSPORT_EMIT);
+        slab.stream_opened(id);
+        let mut was = 0usize;
+        for (slot, &(mark, len)) in self.marks.iter().enumerate() {
+            for piece in self.buf[was..mark].chunks(PART_MAX) {
+                if !piece.is_empty() {
+                    slab.wire_control(id, piece);
+                }
+            }
+            slab.wire_sealed(id, u32::try_from(slot).unwrap_or(u32::MAX), 0, len);
+            was = mark;
+        }
+        for piece in self.buf[was..].chunks(PART_MAX) {
+            if !piece.is_empty() {
+                slab.wire_control(id, piece);
+            }
+        }
+        for piece in sent.chunks(PART_MAX) {
+            if !piece.is_empty() {
+                slab.wire_payload(id, piece);
+            }
+        }
+        slab.wire_end(id, END_FLUSH, 0);
+        if let Some(deadline) = self.ex.as_ref().map(|e| e.deadline) {
+            slab.wake_at(deadline);
+        }
+        if out.write_slab(&slab).is_ok() {
+            self.wire_pending = false;
+            true
+        } else {
+            false
+        }
+    }
+
     // Emit direct WIRE_PART + WIRE_SEALED + WIRE_END records atomically into `out` when the whole
     // request fits with the 16-byte trailing control reserve; otherwise fall back to MemIo.
     fn emit_direct(&mut self, id: u64, sent: &[u8], out: &mut impl Put) -> bool {
@@ -1007,8 +1282,40 @@ impl Dial {
             || !self.ends.is_empty()
             || !self.reqs.is_empty()
             || !self.events.owed.is_empty()
-            || self.marks.iter().any(|(_, len)| *len == 0)
         {
+            return false;
+        }
+        if self.marks.is_empty() && self.buf.len() <= PART_MAX && sent.len() <= PART_MAX {
+            let head_need = if self.buf.is_empty() {
+                Some(0)
+            } else {
+                wire_part_size(self.buf.len())
+            };
+            let body_need = if sent.is_empty() {
+                Some(0)
+            } else {
+                wire_part_size(sent.len())
+            };
+            let Some(need) = head_need
+                .and_then(|h| h.checked_add(body_need?))
+                .and_then(|t| t.checked_add(WIRE_END_SIZE))
+            else {
+                return false;
+            };
+            if !out.fits_before_control(need) {
+                return false;
+            }
+            if !self.buf.is_empty() {
+                let _ = out.part(id, WIRE_CONTROL, &self.buf);
+            }
+            if !sent.is_empty() {
+                let _ = out.part(id, WIRE_PAYLOAD, sent);
+            }
+            let _ = out.end(id, END_FLUSH, 0);
+            self.wire_pending = false;
+            return true;
+        }
+        if self.marks.iter().any(|(_, len)| *len == 0) {
             return false;
         }
         let Some(need) = self.direct_wire_size(sent) else {
@@ -1060,6 +1367,109 @@ impl Dial {
         ));
     }
 
+    // Emit a single-read keep-alive outbound `TRANSPORT_INGEST` AnswerSlab (TAKEN + HEAD + BODY
+    // + END) without mutating session state unless `out.write_slab` succeeds.
+    #[cfg(feature = "answer-slab")]
+    pub(crate) fn try_ingest_slab(&mut self, now: u64, bytes: &[u8], out: &mut impl Put) -> bool {
+        if self.over
+            || self.eof
+            || bytes.is_empty()
+            || !self.rbuf.is_empty()
+            || self.mio_dirty
+            || !self.ends.is_empty()
+            || !self.reqs.is_empty()
+            || !self.events.owed.is_empty()
+            || self.no_new
+            || self.notice.needs(false)
+        {
+            return false;
+        }
+        let Ok(taken_u32) = u32::try_from(bytes.len()) else {
+            return false;
+        };
+        let Some((ex_id, head_method)) = self
+            .ex
+            .as_ref()
+            .filter(|e| now < e.deadline && matches!(e.phase, Phase::Head { partial: None }))
+            .map(|e| (e.id, e.head_method))
+        else {
+            return false;
+        };
+        let limit = bytes.len().min(READ_FIRST);
+        let Ok(Some(parsed)) = self.parse_from(bytes, 0, limit) else {
+            return false;
+        };
+        if parsed.code == 100
+            || parsed.code == 101
+            || (102..=199).contains(&parsed.code)
+            || parsed.code > 599
+            || parsed.version != 1
+            || parsed.saw_close
+            || parsed.maybe_dup
+            || parsed.last_te.is_some()
+        {
+            return false;
+        }
+        let body: Option<&[u8]> = if parsed.code == 204 || parsed.code == 304 || head_method {
+            None
+        } else {
+            match parsed.cl {
+                ClState::Valid(0) => None,
+                ClState::Valid(n) if n <= PIECE as u64 => {
+                    let body_len = n as usize;
+                    if bytes.len() - parsed.len != body_len {
+                        return false;
+                    }
+                    Some(&bytes[parsed.len..parsed.len + body_len])
+                }
+                _ => return false,
+            }
+        };
+        if body.is_none() && bytes.len() != parsed.len {
+            return false;
+        }
+        use busbar_plugin_sdk::slab::{flags, known_header, op, SlabBuilder};
+        let mut slab = SlabBuilder::new(op::TRANSPORT_INGEST);
+        slab.taken(taken_u32)
+            .stream(ex_id)
+            .status(parsed.code)
+            .flag(flags::T_HEAD);
+        for &(n_span, v_span) in &self.hdrs {
+            let name = at(bytes, n_span);
+            let val = at(bytes, v_span);
+            if let Some(k) = h1::known_header_lower(name) {
+                let kid = known_header::from_str(k);
+                if kid != 0 {
+                    slab.pair_known(kid, val, 0);
+                } else {
+                    slab.pair(k, val, 0);
+                }
+            } else {
+                if name.iter().any(u8::is_ascii_uppercase) {
+                    return false;
+                }
+                let Ok(name_str) = std::str::from_utf8(name) else {
+                    return false;
+                };
+                slab.pair(name_str, val, 0);
+            }
+        }
+        if let Some(body) = body {
+            slab.body_secret(body).flag(flags::T_STREAM_END);
+        } else {
+            slab.flag(flags::T_END_STREAM);
+        }
+        if out.write_slab(&slab).is_err() {
+            return false;
+        }
+        #[cfg(test)]
+        crate::hub::cost::walked_in(1);
+        self.v10 = false;
+        self.ex = None;
+        self.wire_pending = false;
+        true
+    }
+
     pub(crate) fn ingest(
         &mut self,
         now: u64,
@@ -1083,8 +1493,7 @@ impl Dial {
                 } else if self.rbuf.is_empty() {
                     self.read_borrowed(bytes, out);
                 } else {
-                    grow_wiped(&mut self.rbuf, bytes.len());
-                    self.rbuf.extend_from_slice(bytes);
+                    append_protected(&mut self.rbuf, bytes);
                     self.read_buffered(out);
                 }
                 if late
@@ -1179,8 +1588,7 @@ impl Dial {
         };
         let rem = &bytes[at.min(bytes.len())..];
         if !rem.is_empty() && matches!(outcome, Outcome::More) {
-            grow_wiped(&mut self.rbuf, rem.len());
-            self.rbuf.extend_from_slice(rem);
+            append_protected(&mut self.rbuf, rem);
         }
         self.finish_read(ex, outcome, !rem.is_empty(), out);
     }
@@ -1243,7 +1651,7 @@ impl Dial {
                     }
                 }
             }
-            let Some((len, code, version)) = parsed else {
+            let Some(parsed) = parsed else {
                 let held = have.min(READ_MAX);
                 if held >= READ_MAX {
                     return Some(Outcome::Fail);
@@ -1257,22 +1665,21 @@ impl Dial {
                     Outcome::More
                 });
             };
+            let (len, code, version) = (parsed.len, parsed.code, parsed.version);
             if code == 100 || (102..=199).contains(&code) {
                 *at += len;
                 ex.phase = Phase::Head { partial: None };
                 continue;
             }
-            let lines = &self.hdrs[..];
             let bytes = &buf[*at..];
-            let named = |want: &'static str| values(bytes, lines, want);
             let upgrade = code == 101;
             let dec = if upgrade || code == 204 || code == 304 || ex.head_method {
                 None
-            } else if let Some(last) = named("transfer-encoding").last() {
+            } else if let Some(last_te) = parsed.last_te {
                 if version == 0 {
                     return Some(Outcome::Fail);
                 }
-                if h1::is_chunked(last) {
+                if h1::is_chunked(h1::at(bytes, last_te)) {
                     Some(Dec::Chunked(Chunked {
                         st: Ck::Start,
                         size: 0,
@@ -1284,52 +1691,76 @@ impl Dial {
                     Some(Dec::Eof)
                 }
             } else {
-                let mut length: Option<u64> = None;
-                let mut any = false;
-                let mut bad = false;
-                for value in named("content-length") {
-                    any = true;
-                    if !h1::visible(value) {
-                        bad = true;
-                        break;
-                    }
-                    if !value.contains(&b',') {
-                        match h1::from_digits(value.trim_ascii()) {
-                            Some(n) if length.is_none_or(|l| l == n) => length = Some(n),
-                            _ => bad = true,
-                        }
-                    } else {
-                        for v in value.split(|&b| b == b',') {
-                            match h1::from_digits(v.trim_ascii()) {
-                                Some(n) if length.is_none_or(|l| l == n) => length = Some(n),
-                                _ => bad = true,
-                            }
-                        }
-                    }
-                }
-                match (any, bad, length) {
-                    (false, _, _) => Some(Dec::Eof),
-                    (true, false, Some(n)) if n > LEN_MAX => return Some(Outcome::Fail),
-                    (true, false, Some(0)) => None,
-                    (true, false, Some(n)) => Some(Dec::Length(n)),
-                    _ => return Some(Outcome::Fail),
+                match parsed.cl {
+                    ClState::None => Some(Dec::Eof),
+                    ClState::Valid(n) if n > LEN_MAX => return Some(Outcome::Fail),
+                    ClState::Valid(0) => None,
+                    ClState::Valid(n) => Some(Dec::Length(n)),
+                    ClState::Bad => return Some(Outcome::Fail),
                 }
             };
             // hyper's keep-alive: HTTP/1.1 keeps unless a `connection` line says close; HTTP/1.0 only when one
             // says keep-alive (and a close said once is never undone).
-            let mut keep = version == 1;
-            let mut saw_close = false;
-            for value in named("connection") {
-                if saw_close || h1::has_token(value, "close") {
-                    saw_close = true;
-                    keep = false;
-                } else if !keep {
-                    keep = h1::has_token(value, "keep-alive");
-                }
-            }
+            let saw_close = parsed.saw_close;
+            let keep = if saw_close {
+                false
+            } else {
+                version == 1 || parsed.saw_keep_alive
+            };
             #[cfg(test)]
             crate::hub::cost::walked_in(1);
             let head_at = *at;
+            self.v10 = version == 0;
+            if saw_close {
+                self.no_new = true;
+            }
+            ex.keep_alive = keep && !upgrade;
+            *at += len;
+            // Fused single-read response fast path: emit HEAD + BODY + END in one room check
+            // when a complete Content-Length body (<= PIECE) arrived in the same read.
+            if let Some(Dec::Length(n)) = &dec {
+                if self.events.owed.is_empty() && *n <= PIECE as u64 {
+                    let body_len = *n as usize;
+                    if buf.len() - *at >= body_len {
+                        let body = &buf[*at..*at + body_len];
+                        let batch_need = parsed.wire_size.and_then(|h| {
+                            let b = 16usize.checked_add(body_len).and_then(HeadBuf::room)?;
+                            h.checked_add(b)?.checked_add(16)
+                        });
+                        if batch_need.is_some_and(|need| out.fits_before_control(need))
+                            && out
+                                .head_with(ex.id, false, |w| {
+                                    w.status(u32::from(code))?;
+                                    put_lines(
+                                        w,
+                                        &buf[head_at..],
+                                        &self.hdrs,
+                                        &mut self.groups,
+                                        parsed.maybe_dup,
+                                    )
+                                })
+                                .is_ok()
+                        {
+                            self.events.wrote = true;
+                            if out.body(ex.id, 0, body).is_err() {
+                                self.events.tell(
+                                    out,
+                                    &Told::Body {
+                                        stream: ex.id,
+                                        bytes: body,
+                                    },
+                                    &mut self.groups,
+                                );
+                                self.events.tell(out, &Told::End(ex.id), &mut self.groups);
+                            } else if out.stream_end(ex.id).is_err() {
+                                self.events.tell(out, &Told::End(ex.id), &mut self.groups);
+                            }
+                            *at += body_len;
+                            return Some(Outcome::Done);
+                        }
+                    }
+                }
+            }
             let end = dec.is_none();
             let t = Told::Head {
                 stream: ex.id,
@@ -1337,14 +1768,10 @@ impl Dial {
                 status: code,
                 bytes: &buf[head_at..],
                 lines: &self.hdrs,
+                maybe_dup: parsed.maybe_dup,
+                wire_size: parsed.wire_size,
             };
             self.events.tell(out, &t, &mut self.groups);
-            self.v10 = version == 0;
-            if saw_close {
-                self.no_new = true;
-            }
-            ex.keep_alive = keep && !upgrade;
-            *at += len;
             return match dec {
                 None => Some(Outcome::Done),
                 Some(dec) => {
@@ -1360,7 +1787,7 @@ impl Dial {
         buf: &[u8],
         from: usize,
         limit: usize,
-    ) -> Result<Option<(usize, u16, u8)>, ()> {
+    ) -> Result<Option<ParsedHead>, ()> {
         let view = &buf[from..from + limit];
         let mut empty = [];
         let mut headers = [std::mem::MaybeUninit::uninit(); MAX_HEADERS];
@@ -1381,14 +1808,61 @@ impl Dial {
             return Err(());
         }
         self.hdrs.clear();
+        let mut seen_mask = 0u64;
+        let mut maybe_dup = false;
+        let mut wire_size = Some(40usize);
+        let mut last_te = None;
+        let mut cl = ClState::None;
+        let mut saw_close = false;
+        let mut saw_keep_alive = false;
         for h in res.headers.iter() {
-            if h.name.len() >= 1 << 16 {
+            let name = h.name.as_bytes();
+            let value = h.value;
+            if name.len() >= 1 << 16 {
                 return Err(());
             }
-            self.hdrs
-                .push((span(view, h.name.as_bytes()), span(view, h.value)));
+            let bit = h1::name_bit(name);
+            if seen_mask & bit != 0 {
+                maybe_dup = true;
+            }
+            seen_mask |= bit;
+            wire_size = wire_size.and_then(|total| {
+                let pair = 8usize.checked_add(name.len())?.checked_add(value.len())?;
+                total.checked_add(HeadBuf::room(pair)?)
+            });
+            let n_span = span(view, name);
+            let v_span = span(view, value);
+            match name.len() {
+                10 if name.eq_ignore_ascii_case(b"connection") => {
+                    if !saw_close {
+                        if h1::has_token(value, "close") {
+                            saw_close = true;
+                        } else if version == 0 && !saw_keep_alive {
+                            saw_keep_alive = h1::has_token(value, "keep-alive");
+                        }
+                    }
+                }
+                14 if name.eq_ignore_ascii_case(b"content-length") => {
+                    cl = cl.observe(value);
+                }
+                17 if name.eq_ignore_ascii_case(b"transfer-encoding") => {
+                    last_te = Some(v_span);
+                }
+                _ => {}
+            }
+            self.hdrs.push((n_span, v_span));
         }
-        Ok(Some((len, code, version)))
+        Ok(Some(ParsedHead {
+            len,
+            code,
+            version,
+            maybe_dup,
+            wire_size,
+            last_te,
+            cl,
+            saw_close,
+            saw_keep_alive,
+        }))
     }
 
     fn body_from(
@@ -1481,12 +1955,20 @@ impl Dial {
         };
         let mut lines = std::mem::take(&mut self.hdrs);
         lines.clear();
+        let mut seen_mask = 0u64;
+        let mut maybe_dup = false;
         for h in parsed.iter() {
             if !h1::field_value(h.value) {
                 self.hdrs = lines;
                 return Err(());
             }
-            lines.push((span(t, h.name.as_bytes()), span(t, h.value)));
+            let name = h.name.as_bytes();
+            let bit = h1::name_bit(name);
+            if seen_mask & bit != 0 {
+                maybe_dup = true;
+            }
+            seen_mask |= bit;
+            lines.push((span(t, name), span(t, h.value)));
         }
         self.tell(
             out,
@@ -1494,6 +1976,7 @@ impl Dial {
                 stream: id,
                 bytes: t,
                 lines: &lines,
+                maybe_dup,
             },
         );
         self.hdrs = lines;

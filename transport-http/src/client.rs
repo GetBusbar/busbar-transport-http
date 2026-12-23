@@ -446,6 +446,11 @@ impl ClientSession {
         Self::begin_with(alpn, tls, settings, now, out, true)
     }
 
+    #[cfg(feature = "answer-slab")]
+    pub(crate) fn try_ingest_slab(&mut self, now: u64, bytes: &[u8], out: &mut impl Put) -> bool {
+        !self.hyper && self.dial.try_ingest_slab(now, bytes, out)
+    }
+
     pub(crate) fn ingest(
         &mut self,
         now: u64,

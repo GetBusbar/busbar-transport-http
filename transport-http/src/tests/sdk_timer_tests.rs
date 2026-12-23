@@ -14,7 +14,8 @@ const MINUTE: u64 = 60_000_000_000;
 const GET: &[u8] = b"GET /x/entries HTTP/1.1\r\nhost: peer.test\r\n\r\n";
 
 fn tags(reply: &Reply) -> Vec<u16> {
-    Records::new(reply.as_bytes())
+    let expanded = crate::common::expand_slab_bytes(reply.as_bytes());
+    Records::new(&expanded)
         .map(|rec| match rec {
             Ok(rec) => rec.tag,
             Err(_) => panic!("an answer is not well-formed records"),

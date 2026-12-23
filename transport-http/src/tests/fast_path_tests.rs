@@ -57,7 +57,8 @@ const GIVEN_DATE: &str = "Mon, 01 Jan 2024 00:00:00 GMT";
 // Mask generated `date:` values so hyper and fast-path replies compare deterministically. A value
 // that is not a whole HTTP date, or that a test gave, is compared as it is.
 fn records(answer: &[u8]) -> Vec<(u16, Vec<u8>)> {
-    Records::new(answer)
+    let expanded = crate::common::expand_slab_bytes(answer);
+    Records::new(&expanded)
         .map(|rec| {
             let rec = rec.expect("an answer is well-formed records");
             let mut body = rec.body.to_vec();
