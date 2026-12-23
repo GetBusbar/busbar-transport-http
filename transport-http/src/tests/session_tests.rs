@@ -1323,11 +1323,106 @@ fn an_open_h2_body_with_no_answer_head_times_out() {
 }
 
 #[test]
-fn a_sized_h2_body_stays_bounded_over_the_whole_exchange() {
+fn a_sized_h2_streaming_response_is_not_bounded_by_the_request_timeout_after_the_head() {
     let (mut s, _) = open_post(tight(), "h2", Some(2));
+    emit_to(&mut s, 3, E_BODY, b"hi").expect("body");
+    emit_to(&mut s, 3, E_END, b"").expect("end");
     let mut out = Reply::new();
     s.ingest(4, &h2_open_answer(), &mut out).expect("ingest");
+    assert_eq!(heads(&read(&out)), [(1, false)]);
+    assert_eq!(count(&timer_at(&mut s, 10 * SECOND), tag::STREAM_RESET), 0);
+    let mut chunk1 = Reply::new();
+    s.ingest(
+        11 * SECOND,
+        b"\x00\x00\x02\x00\x00\x00\x00\x00\x01hi",
+        &mut chunk1,
+    )
+    .expect("first chunk");
+    let a1 = read(&chunk1);
+    assert_eq!(count(&a1, tag::STREAM_RESET), 0);
+    assert_eq!(count(&timer_at(&mut s, 25 * SECOND), tag::STREAM_RESET), 0);
+    let mut chunk2 = Reply::new();
+    s.ingest(
+        26 * SECOND,
+        b"\x00\x00\x02\x00\x01\x00\x00\x00\x01ok",
+        &mut chunk2,
+    )
+    .expect("final chunk");
+    let a2 = read(&chunk2);
+    assert_eq!(count(&a2, tag::STREAM_RESET), 0);
+    assert_eq!(count(&a2, tag::STREAM_END), 1);
+    let mut body = Vec::new();
+    for (t, b) in a1.iter().chain(a2.iter()) {
+        if *t == tag::STREAM_BODY {
+            body.extend_from_slice(&b[16..]);
+        }
+    }
+    assert_eq!(body, b"hiok");
+}
+
+#[test]
+fn a_sized_h2_body_with_no_answer_head_times_out() {
+    let (mut s, _) = open_post(tight(), "h2", Some(2));
+    emit_to(&mut s, 3, E_BODY, b"hi").expect("body");
+    emit_to(&mut s, 3, E_END, b"").expect("end");
     assert_eq!(count(&timer_at(&mut s, 10 * SECOND), tag::STREAM_RESET), 1);
+}
+
+#[test]
+fn an_h1_streaming_response_is_not_bounded_by_the_request_timeout_after_the_head() {
+    for hyper in [false, true] {
+        let mut head = Reply::new();
+        head.put_text(generic::H_METHOD, "GET").expect("fits");
+        head.put_text(generic::H_PATH, "/stream").expect("fits");
+        head.put_text(generic::H_AUTHORITY, "peer.test")
+            .expect("fits");
+        let mut out = Reply::new();
+        let mut s = if hyper {
+            ClientSession::begin_hyper_only("http/1.1", false, tight(), 1, &mut out)
+        } else {
+            ClientSession::begin("http/1.1", false, tight(), 1, &mut out)
+        }
+        .expect("begin");
+        let mut out = Reply::new();
+        s.emit(2, 0, E_HEAD | E_END, (0, 0), &[head.as_bytes()], &mut out)
+            .expect("request");
+        let mut out = Reply::new();
+        s.ingest(
+            4,
+            b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n",
+            &mut out,
+        )
+        .expect("headers");
+        assert_eq!(heads(&read(&out)), [(1, false)], "hyper={hyper}");
+        assert_eq!(
+            count(&timer_at(&mut s, 10 * SECOND), tag::STREAM_RESET),
+            0,
+            "hyper={hyper}"
+        );
+        let mut chunk1 = Reply::new();
+        s.ingest(11 * SECOND, b"5\r\nhello\r\n", &mut chunk1)
+            .expect("first chunk");
+        let a1 = read(&chunk1);
+        assert_eq!(count(&a1, tag::STREAM_RESET), 0, "hyper={hyper}");
+        assert_eq!(
+            count(&timer_at(&mut s, 25 * SECOND), tag::STREAM_RESET),
+            0,
+            "hyper={hyper}"
+        );
+        let mut chunk2 = Reply::new();
+        s.ingest(26 * SECOND, b"0\r\n\r\n", &mut chunk2)
+            .expect("final chunk");
+        let a2 = read(&chunk2);
+        assert_eq!(count(&a2, tag::STREAM_RESET), 0, "hyper={hyper}");
+        assert_eq!(count(&a2, tag::STREAM_END), 1, "hyper={hyper}");
+        let mut body = Vec::new();
+        for (t, b) in a1.iter().chain(a2.iter()) {
+            if *t == tag::STREAM_BODY {
+                body.extend_from_slice(&b[16..]);
+            }
+        }
+        assert_eq!(body, b"hello", "hyper={hyper}");
+    }
 }
 
 #[test]
