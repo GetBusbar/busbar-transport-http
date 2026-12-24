@@ -7,6 +7,7 @@ use busbar_plugin_sdk::fail::Fail;
 use busbar_plugin_sdk::typed::transport::{Head, HeadBuf, HeadWrite, Name, Value};
 use busbar_plugin_sdk::typed::Full;
 use http::{HeaderMap, HeaderName, HeaderValue};
+use zeroize::Zeroize;
 
 use crate::invalid;
 
@@ -60,6 +61,35 @@ fn request_line(parts: &http::request::Parts, tls: bool) -> (&str, Option<&str>,
     (target, authority, scheme)
 }
 
+// The length of the one `cookie` value that stands for several, on an HTTP/2 request that has them.
+fn joined_cookie_len(parts: &http::request::Parts) -> Option<usize> {
+    if parts.version != http::Version::HTTP_2 {
+        return None;
+    }
+    let mut lines = parts.headers.get_all(http::header::COOKIE).iter();
+    let first = lines.next()?.len();
+    let second = lines.next()?.len();
+    Some(lines.fold(first + 2 + second, |len, line| len + 2 + line.len()))
+}
+
+// RFC 9113 section 8.2.3: HTTP/2 may split `cookie` into several fields, and they are joined with
+// `; ` before they leave HTTP/2. The caller wipes the joined copy.
+fn joined_cookie(parts: &http::request::Parts, len: usize) -> Vec<u8> {
+    let mut joined = Vec::with_capacity(len);
+    for (i, line) in parts
+        .headers
+        .get_all(http::header::COOKIE)
+        .iter()
+        .enumerate()
+    {
+        if i > 0 {
+            joined.extend_from_slice(b"; ");
+        }
+        crate::fast::append_protected(&mut joined, line.as_bytes());
+    }
+    joined
+}
+
 // Omit `host` from PAIR records because authority already carries it.
 pub(crate) fn write_request_head(
     w: &mut impl HeadWrite,
@@ -73,8 +103,19 @@ pub(crate) fn write_request_head(
         w.authority(authority)?;
     }
     w.scheme(scheme)?;
+    let cookie_len = joined_cookie_len(parts);
+    let mut unwritten = cookie_len;
     for (name, value) in &parts.headers {
         if name == http::header::HOST {
+            continue;
+        }
+        if cookie_len.is_some() && name == http::header::COOKIE {
+            if let Some(len) = unwritten.take() {
+                let mut joined = joined_cookie(parts, len);
+                let put = w.pair(name.as_str(), &joined);
+                joined.zeroize();
+                put?;
+            }
             continue;
         }
         w.pair(name.as_str(), value.as_bytes())?;
@@ -93,8 +134,15 @@ pub(crate) fn request_head_record_size(parts: &http::request::Parts, tls: bool) 
     if let Some(authority) = authority {
         total = total.checked_add(HeadBuf::room(authority.len())?)?;
     }
+    let cookie_len = joined_cookie_len(parts);
+    if let Some(len) = cookie_len {
+        let pair = 8usize
+            .checked_add(http::header::COOKIE.as_str().len())?
+            .checked_add(len)?;
+        total = total.checked_add(HeadBuf::room(pair)?)?;
+    }
     for (name, value) in &parts.headers {
-        if name == http::header::HOST {
+        if name == http::header::HOST || (cookie_len.is_some() && name == http::header::COOKIE) {
             continue;
         }
         let pair = 8usize
@@ -243,9 +291,40 @@ pub(crate) fn valid_sealed_query_name(name: &[u8]) -> bool {
             .all(|&b| b > 0x20 && b < 0x7f && !matches!(b, b'#' | b'&' | b'=' | b'?'))
 }
 
-// When `drop_host` is set (HTTP/2), skip inserting `host` into `headers` rather than removing it
-// afterward, because `HeaderMap::remove` swaps the last bucket and would reorder sealed slots.
-pub(crate) fn read_request_head(bytes: &[u8], drop_host: bool) -> Result<RequestHead<'_>, Fail> {
+// The names a request's `connection` lines list: fields meant for one HTTP/1.1 hop.
+fn connection_names(bytes: &[u8]) -> Vec<&[u8]> {
+    Head::of(bytes)
+        .fields()
+        .map_while(Result::ok)
+        .filter(|rec| rec.name == Name::Pair)
+        .filter_map(|rec| rec.value.pair().ok())
+        .filter(|(name, value)| {
+            name.eq_ignore_ascii_case("connection") && crate::h1::visible(value)
+        })
+        .flat_map(|(_, value)| value.split(|&b| b == b','))
+        .map(<[u8]>::trim_ascii)
+        .collect()
+}
+
+// RFC 9113 section 8.2.2: connection-specific fields an HTTP/2 request must not carry.
+fn one_hop(name: &HeaderName, listed: &[&[u8]]) -> bool {
+    matches!(
+        name.as_str(),
+        "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade"
+    ) || listed
+        .iter()
+        .any(|other| other.eq_ignore_ascii_case(name.as_str().as_bytes()))
+}
+
+// When `h2` is set, `host` and the fields HTTP/2 forbids are never inserted into `headers`. Hyper
+// would otherwise remove them after this, and `HeaderMap::remove` swaps the last entry into the gap,
+// which would reorder the sealed slots.
+pub(crate) fn read_request_head(bytes: &[u8], h2: bool) -> Result<RequestHead<'_>, Fail> {
+    let listed = if h2 {
+        connection_names(bytes)
+    } else {
+        Vec::new()
+    };
     let mut host = None;
     let mut method = None;
     let mut path = None;
@@ -281,6 +360,12 @@ pub(crate) fn read_request_head(bytes: &[u8], drop_host: bool) -> Result<Request
                 let (name, len) = sealed(&rec.value)?;
                 let name = HeaderName::from_bytes(name)
                     .map_err(|_| invalid("a sealed header's name is not a field name"))?;
+                // Leaving a sealed line out would renumber every slot after it.
+                if h2 && (name == http::header::TE || one_hop(&name, &listed)) {
+                    return Err(invalid(
+                        "a sealed header's name is one HTTP/2 does not carry",
+                    ));
+                }
                 if headers.contains_key(&name) {
                     return Err(invalid(
                         "a sealed header's name repeats a line already in the head",
@@ -345,9 +430,14 @@ pub(crate) fn read_request_head(bytes: &[u8], drop_host: bool) -> Result<Request
                 let v = HeaderValue::from_maybe_shared(shared).map_err(|_| {
                     invalid("a head line's value holds a byte an HTTP field cannot carry")
                 })?;
-                if drop_host && n == http::header::HOST {
-                    host = Some(v);
-                    continue;
+                if h2 {
+                    if n == http::header::HOST {
+                        host = Some(v);
+                        continue;
+                    }
+                    if one_hop(&n, &listed) || (n == http::header::TE && v != "trailers") {
+                        continue;
+                    }
                 }
                 if saw_sealed_pair && headers.get(&n).is_some_and(HeaderValue::is_sensitive) {
                     return Err(invalid("a plain line repeats a sealed header's name"));

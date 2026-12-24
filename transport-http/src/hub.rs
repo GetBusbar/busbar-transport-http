@@ -65,6 +65,12 @@ pub(crate) const RESET_REFUSED: u32 = 7;
 pub(crate) const RESET_CANCEL: u32 = 8;
 pub(crate) const RESET_TIMEOUT: u32 = 0xFFFF_0002;
 
+// Whether an emit states a whole message with no body: HEAD with END, or HEAD alone flagged END_STREAM.
+// `arg` holds HEAD flags only when HEAD arrives without BODY.
+pub(crate) fn is_whole(pieces: u32, arg: u32) -> bool {
+    pieces == (piece::HEAD | piece::END) || (pieces == piece::HEAD && arg & piece::END_STREAM != 0)
+}
+
 pub(crate) enum Event {
     /// Pre-encoded response head records in a zeroizing buffer.
     Head {
@@ -513,6 +519,8 @@ pub(crate) struct State {
     highest: u64,
     pub(crate) h2: bool,
     pub(crate) h2_server: bool,
+    // Requests an accepted HTTP/2 peer reset before their answer, less the answered ones.
+    unanswered_resets: u32,
     pub(crate) request_wire: u32,
     order: VecDeque<u64>,
     submitted: VecDeque<u64>,
@@ -689,6 +697,9 @@ impl State {
 
     pub(crate) fn handed(&mut self, stream: u64) {
         if let Some(s) = self.streams.get_mut(&stream) {
+            if self.h2_server && !s.wire.handed {
+                self.unanswered_resets = self.unanswered_resets.saturating_sub(1);
+            }
             s.wire.handed = true;
         }
     }
@@ -1104,6 +1115,7 @@ impl Hub {
                 highest: 0,
                 h2: false,
                 h2_server: false,
+                unanswered_resets: 0,
                 request_wire: 0,
                 order: VecDeque::new(),
                 submitted: VecDeque::new(),
@@ -1930,6 +1942,8 @@ pub(crate) mod cost {
         static SPAWNS: Cell<u64> = const { Cell::new(0) };
         static INBOUND: Cell<u64> = const { Cell::new(0) };
         static OUTBOUND: Cell<u64> = const { Cell::new(0) };
+        static PARSES: Cell<u64> = const { Cell::new(0) };
+        static WIPED: Cell<u64> = const { Cell::new(0) };
     }
 
     fn add(c: &'static std::thread::LocalKey<Cell<u64>>, n: u64) {
@@ -1952,12 +1966,23 @@ pub(crate) mod cost {
         add(&OUTBOUND, n);
     }
 
+    pub(crate) fn parsed_in() {
+        add(&PARSES, 1);
+    }
+
+    /// Counts the zero bytes of a buffer about to be freed.
+    pub(crate) fn wiped(freed: &[u8]) {
+        add(&WIPED, freed.iter().filter(|b| **b == 0).count() as u64);
+    }
+
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub(crate) struct Cost {
         pub(crate) hub_locks: u64,
         pub(crate) spawned_tasks: u64,
         pub(crate) inbound_head_walks: u64,
         pub(crate) outbound_head_walks: u64,
+        pub(crate) dialled_head_parses: u64,
+        pub(crate) wiped_trailer_bytes: u64,
     }
 
     pub(crate) fn take() -> Cost {
@@ -1967,6 +1992,8 @@ pub(crate) mod cost {
             spawned_tasks: read(&SPAWNS),
             inbound_head_walks: read(&INBOUND),
             outbound_head_walks: read(&OUTBOUND),
+            dialled_head_parses: read(&PARSES),
+            wiped_trailer_bytes: read(&WIPED),
         }
     }
 }

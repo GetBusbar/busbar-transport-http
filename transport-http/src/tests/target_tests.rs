@@ -102,3 +102,34 @@ fn the_target_encoder_matches_the_url_parser_1_5_5_used() {
         assert_eq!(String::from_utf8(got).unwrap(), want, "{t:?}");
     }
 }
+
+#[test]
+fn a_dot_inside_a_segment_takes_the_literal_fast_path() {
+    for literal in [
+        "/v1beta/models/gemini-2.5-pro:generateContent",
+        "/.well-known/a..b/...",
+        "/x?v=1/../2.0",
+    ] {
+        let raw = literal.as_bytes();
+        let Cow::Borrowed(encoded) = encode_target_borrowed(raw).unwrap() else {
+            panic!("literal target did not borrow: {literal}");
+        };
+        assert!(std::ptr::eq(encoded, raw));
+        let url = url::Url::parse(&format!("http://h{literal}")).unwrap();
+        assert_eq!(
+            &url[url::Position::BeforePath..url::Position::AfterQuery],
+            literal
+        );
+    }
+    for (raw, expected) in [
+        ("/a/../b", "/b"),
+        ("/a/./b?x=.", "/a/b?x=."),
+        ("/a/.", "/a/"),
+        ("/..", "/"),
+    ] {
+        let Cow::Owned(encoded) = encode_target_borrowed(raw.as_bytes()).unwrap() else {
+            panic!("target did not take the normalization path: {raw}");
+        };
+        assert_eq!(encoded, expected.as_bytes());
+    }
+}

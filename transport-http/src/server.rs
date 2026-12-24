@@ -14,21 +14,21 @@ use std::time::Duration;
 use busbar_plugin_sdk::fail::{failed::F_LIMIT, refused, Fail};
 use busbar_plugin_sdk::memio::records::{piece, SessionRec};
 use busbar_plugin_sdk::memio::{MemIo, MemStream};
-use busbar_plugin_sdk::typed::transport::{close, piece::END_STREAM, piece::REFUSE_HEAD_SENT};
+use busbar_plugin_sdk::typed::transport::{close, piece::REFUSE_HEAD_SENT};
 use bytes::Bytes;
 use http::{HeaderValue, Method, Request, Response, StatusCode};
 use hyper::body::{Body as _, Incoming};
 use hyper::rt::{Read as _, Timer as _, Write as _};
 use zeroize::Zeroize;
 
-use crate::fast::{append_protected, Fast, HOLD_MAX};
+use crate::fast::{append_protected, Fast, HEAD_TIMEOUT_NS, HOLD_MAX};
 use crate::hub::{
-    finish, put_taken, Aborted, Call, Event, Hub, OutBody, OutQueue, Served, Sink, FIRST_STREAM,
-    H2_SESSION, RESET_PROTOCOL, RUN_BUDGET,
+    finish, is_whole, put_taken, Aborted, Call, Event, Hub, OutBody, OutQueue, Served, Sink,
+    FIRST_STREAM, H2_SESSION, RESET_PROTOCOL, RUN_BUDGET,
 };
 use crate::{h1, invalid, wire, Put};
 
-const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const CONCURRENT_STREAMS: u32 = 200;
 const RAW_MAX: usize = 64 * 1024;
 // RFC 9113 §3.4 HTTP/2 client connection preface.
@@ -286,6 +286,7 @@ fn serve(mio: &mut MemIo, hub: &Arc<Hub>, tls: bool, multiplex: bool, http1_only
                         bytes: vec![0; 8192].into_boxed_slice(),
                         unread: 0..0,
                         yield_head: false,
+                        calm: None,
                     });
                     let mut builder = hyper::server::conn::http2::Builder::new(exec);
                     builder
@@ -346,7 +347,27 @@ struct H2Read {
     bytes: Box<[u8]>,
     unread: std::ops::Range<usize>,
     yield_head: bool,
+    // How much of `CALM` h2 was given, once the peer has reset too many unanswered requests.
+    calm: Option<usize>,
 }
+
+// h2 closes with GOAWAY `ENHANCE_YOUR_CALM` when a header block spans too many CONTINUATION frames,
+// and hyper has no call that sends that GOAWAY. This block never ends: h2 reads it in place of the
+// peer's next bytes and closes the conn itself, with the right last stream ID and wire labels.
+const CALM_FRAMES: usize = 32;
+const CALM: [u8; 9 * CALM_FRAMES] = {
+    const HEADERS: u8 = 1;
+    const CONTINUATION: u8 = 9;
+    let mut bytes = [0; 9 * CALM_FRAMES];
+    let mut frame = 0;
+    while frame < CALM_FRAMES {
+        bytes[frame * 9 + 3] = if frame == 0 { HEADERS } else { CONTINUATION };
+        // Stream 1: h2 only checks that every frame of the block names the same stream.
+        bytes[frame * 9 + 8] = 1;
+        frame += 1;
+    }
+    bytes
+};
 
 impl H2Read {
     fn poll_read(
@@ -355,6 +376,16 @@ impl H2Read {
         cx: &mut Context<'_>,
         mut buf: hyper::rt::ReadBufCursor<'_>,
     ) -> Poll<std::io::Result<()>> {
+        if let Some(given) = self.calm {
+            let rest = &CALM[given..];
+            if rest.is_empty() {
+                return Poll::Ready(Err(std::io::ErrorKind::ConnectionAborted.into()));
+            }
+            let n = rest.len().min(buf.remaining());
+            buf.put_slice(&rest[..n]);
+            self.calm = Some(given + n);
+            return Poll::Ready(Ok(()));
+        }
         if std::mem::take(&mut self.yield_head) {
             // poll_accept drains input until Pending before calling the service.
             cx.waker().wake_by_ref();
@@ -370,9 +401,19 @@ impl H2Read {
         let skip = self.preface.min(n);
         self.preface -= skip;
         let frames = &self.bytes[start + skip..start + n];
-        let take = match self.frames.feed(frames, &mut self.hub.lock(), false) {
+        let (stop, calm) = {
+            let mut st = self.hub.lock();
+            (
+                self.frames.feed(frames, &mut st, false),
+                st.reset_too_often(),
+            )
+        };
+        if calm {
+            self.calm = Some(0);
+        }
+        let take = match stop {
             Some(end) => {
-                self.yield_head = true;
+                self.yield_head = !calm;
                 skip + end
             }
             None => n,
@@ -731,6 +772,16 @@ pub(crate) async fn pump(
                 });
                 return None;
             }
+            // Hyper reads a peer `RST_STREAM(NO_ERROR)` as the end of the body. Without END_STREAM the
+            // body is cut short (RFC 9113 section 8.1) and must not look complete.
+            None if body.wire_stream().is_some() && !body.is_end_stream() => {
+                hub.tell(Event::Reset {
+                    stream: id,
+                    code: RESET_PROTOCOL,
+                    flags: 0,
+                });
+                return None;
+            }
             None => {
                 hub.tell(Event::End(id));
                 return (credit && owed != 0).then_some((body, owed));
@@ -767,7 +818,7 @@ fn refusal_status(arg: u32) -> Result<StatusCode, Fail> {
         .ok_or_else(|| invalid("a refusal's status is outside 400..=599"))
 }
 
-fn bodiless(status: StatusCode) -> bool {
+pub(crate) fn bodiless(status: StatusCode) -> bool {
     matches!(
         status,
         StatusCode::NO_CONTENT | StatusCode::RESET_CONTENT | StatusCode::NOT_MODIFIED
@@ -846,7 +897,9 @@ impl ServerSession {
             self.fast.idle();
             return;
         }
-        self.retire();
+        if self.retire() {
+            self.fast.idle();
+        }
     }
 
     fn fast_mode(&self) -> bool {
@@ -894,8 +947,10 @@ impl ServerSession {
             st.shrink();
             (st.carried(), st.highest())
         };
-        let timeout = u64::try_from(HEADER_READ_TIMEOUT.as_nanos()).unwrap_or(u64::MAX);
-        let since = self.mio.next_wake().map(|at| at.saturating_sub(timeout));
+        let since = self
+            .mio
+            .next_wake()
+            .map(|at| at.saturating_sub(HEAD_TIMEOUT_NS));
         if http1 {
             self.raw = None;
         }
@@ -1082,7 +1137,15 @@ impl ServerSession {
         let read = self.fast.take_pending();
         let answer = match h1::parse_request_into(&read, &mut self.fast.req_lines) {
             Some(req) => self.fast_take(now, &read, &req, out, call),
-            None => self.fall_back(now, &read, eof, false, call, out),
+            None => match self.fast.drained(&mut self.mio, out, call == Call::Ingest) {
+                Ok(true) => self.give_to_hyper(now, &read, eof, false, call, out),
+                Ok(false) => {
+                    // Output is still blocked: the held bytes go back as they are, uncopied.
+                    self.fast.put_back(read);
+                    return self.fast.finish(&mut self.mio, out, now, call);
+                }
+                Err(fail) => Err(fail),
+            },
         };
         self.fast.wipe_pending(read);
         answer
@@ -1111,6 +1174,19 @@ impl ServerSession {
             }
             return self.fast.finish(&mut self.mio, out, now, call);
         }
+        self.give_to_hyper(now, bytes, eof, fed, call, out)
+    }
+
+    // Hand the conn and `bytes` to hyper once the fast path owes no output.
+    fn give_to_hyper(
+        &mut self,
+        now: u64,
+        bytes: &[u8],
+        eof: bool,
+        fed: bool,
+        call: Call,
+        out: &mut impl Put,
+    ) -> Result<(), Fail> {
         let highest = self.fast.highest;
         if let Some(retired) = self.retired.as_mut() {
             retired.since = self.fast.since;
@@ -1213,9 +1289,7 @@ impl ServerSession {
             let trailers = (pieces & piece::TRAILERS != 0)
                 .then(|| wire::read_pairs(next()?))
                 .transpose()?;
-            // `arg` holds HEAD flags only when HEAD arrives without BODY.
-            let whole = pieces == (piece::HEAD | piece::END)
-                || (pieces == piece::HEAD && arg & END_STREAM != 0);
+            let whole = is_whole(pieces, arg);
             if let Some(head) = head {
                 if let Some(protocol) = self.head(stream, whole, head)? {
                     return self.hand_over(&protocol, out);
@@ -1308,8 +1382,7 @@ impl ServerSession {
         let trailers = (pieces & piece::TRAILERS != 0)
             .then(|| wire::read_pairs(next()?))
             .transpose()?;
-        let whole = pieces == (piece::HEAD | piece::END)
-            || (pieces == piece::HEAD && arg & END_STREAM != 0);
+        let whole = is_whole(pieces, arg);
         let mut head: &[u8] = &[];
         if let Some(bytes) = head_bytes {
             if self.fast.head(stream, whole, bytes)? {
@@ -1496,6 +1569,17 @@ impl ServerSession {
             out.leftover(leftover)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+impl ServerSession {
+    pub(crate) fn fast_kept(&self) -> usize {
+        self.fast.kept()
+    }
+
+    pub(crate) fn fast_held_at(&self) -> *const u8 {
+        self.fast.held_at()
     }
 }
 

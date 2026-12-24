@@ -31,10 +31,11 @@ This plugin turns the bytes of an accepted connection into HTTP/1.1 or HTTP/2 st
 | Idle | Between messages, an HTTP/1.1 server session releases hyper's connection and its buffers, wiped, and rebuilds them at the next byte. HTTP/2 keeps its connection. A dial refuses the idle notice. |
 | Upgrade | `UPGRADE` is answered only to a `101` head, on a stream whose request asked to upgrade and carried no body, and only for the first request on the connection. The plugin writes nothing for the 101 and hands over the bytes it read after the request's head. It keeps up to 64 KiB of these leftover bytes; if there are more, it returns `F_LIMIT` before emitting `UPGRADE`. |
 | Streaming | An SSE response is carried incrementally as body data. `STREAM_FULL` and `STREAM_WRITABLE` bound each stream's outbound queue. |
-| Flow control | An HTTP/2 connection reports multiplexing and its two windows. It reopens a stream's window only when the engine grants `CONSUMED` credit. An HTTP/1.1 connection reports neither. |
+| Flow control | A dialled HTTP/2 connection, and an accepted one that negotiated `h2` by ALPN, reports multiplexing and its two windows. It reopens a stream's window only when the engine grants `CONSUMED` credit. An accepted cleartext connection found to be HTTP/2 by its preface reports neither, reopens its windows as it reads, and refuses `CONSUMED`. An HTTP/1.1 connection also reports neither and refuses `CONSUMED`. |
+| Reset limit | An accepted HTTP/2 connection counts requests the peer resets before they are answered; each answered request takes one off the count. Past 200 the connection ends with `GOAWAY` `ENHANCE_YOUR_CALM`. |
 | Dial back-pressure | A dial answers `STREAM_BUSY` when it cannot carry a request now. It reports `NO_NEW_STREAMS` when the far end is closing (`GOAWAY`, `connection: close`). It marks a reset `RESET_NOT_PROCESSED` only when the far end guarantees it did not act on the stream. |
 | Output model | Every byte either role writes is a labelled wire part. Each part names its stream (`0` is the connection's own control) and its class: control (heads, framing, connection frames) or payload (body bytes from the engine). Parts are written in the order hyper encoded them. |
-| Sealed values | A sealed header or query value never enters this plugin. Its place is emitted as `WIRE_SEALED` and the engine writes those bytes. Each stream's output ends with one `WIRE_END` (`END_FLUSH`, `END_SHUTDOWN` or `END_FAILED`), stated only after the engine's END piece. |
+| Sealed values | A sealed header or query value never enters this plugin. Its place is emitted as `WIRE_SEALED` and the engine writes those bytes. Each stream's output ends with one `WIRE_END` (`END_FLUSH`, `END_SHUTDOWN` or `END_FAILED`). `END_FLUSH` and `END_SHUTDOWN` are stated only after the engine's END piece; `END_FAILED` can come before it. |
 
 ## Configuration (Busbar 1.6.0)
 
@@ -68,7 +69,7 @@ The settings object core passes to the plugin uses four flat, dotted keys. They 
 |---|---|---|
 | `advanced.upstream_h2_prior_knowledge` | `false` | Uses HTTP/2 without protocol negotiation, including on cleartext dials. |
 | `advanced.upstream_http1_only` | `false` | Restricts dials to HTTP/1.1. Takes precedence over prior knowledge. |
-| `limits.upstream_request_timeout_secs` | `300` | Bounds each dialled exchange, from its head to the end of its response body. On an HTTP/2 request whose body is open (no length stated, no end with the head), it bounds only the wait for the response head; the engine bounds the rest. |
+| `limits.upstream_request_timeout_secs` | `300` | Bounds the wait for the upstream response head on each dialled exchange. Once response headers arrive, response body streaming is unbounded by this timeout; the plugin has no stalled-body guard. |
 | `limits.request_body_max_bytes` | `33554432` (32 MiB) | Bounds a dialled request body. Applies to the whole length, or to each piece the engine emits on an open HTTP/2 request body. |
 
 ALPN offered on a TLS dial:
@@ -84,8 +85,8 @@ Validation:
 - Empty or blank settings mean `{}`.
 - Counts must be integers above zero and flags must be booleans.
 - Unknown keys, `null` values and wrong types are refused with `R_CONFIG`.
-  - A count out of range is refused with an error that names its key.
-  - A parse error, unknown key or wrong type is refused with the parser's error and the list of accepted keys.
+  - A count that is out of range, `null` or not an integer is refused with an error that names its key.
+  - A parse error, unknown key or flag that is not a boolean (`null` included) is refused with a fixed reason and the list of accepted keys. The reason never quotes the input.
   - A document that is not a JSON object is refused with `settings: the document must be an object`.
 
 ## Upgrading from 1.5.5

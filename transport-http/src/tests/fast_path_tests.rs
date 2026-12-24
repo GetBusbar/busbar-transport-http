@@ -2162,6 +2162,8 @@ fn on_stream_two(steps: &[(u64, Call)]) -> Vec<(u64, Call)> {
 #[test]
 fn golden_negotiated_protocols_the_fast_path_never_takes() {
     let ok = status(200, &[("content-length", "2")]);
+    // HPACK hides a generated date from the mask, so this answer states its own.
+    let dated = status(200, &[("content-length", "2"), ("date", GIVEN_DATE)]);
     golden(
         "alpn h2 with h1 bytes",
         "h2",
@@ -2177,7 +2179,7 @@ fn golden_negotiated_protocols_the_fast_path_never_takes() {
                 2,
                 ingest(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00\x00\x00\x09\x01\x05\x00\x00\x00\x01\x82\x86\x84\x41\x04test"),
             ),
-            (3, emit(1, HEAD | BODY | END, 0, &[&ok, b"ok"])),
+            (3, emit(1, HEAD | BODY | END, 0, &[&dated, b"ok"])),
             (4, Call::Timer),
         ],
     );

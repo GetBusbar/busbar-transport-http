@@ -1669,21 +1669,30 @@ fn a_blocked_no_new_streams_retries_immediately_even_if_the_exchange_closes() {
         let mut full = Reply::new();
         open_get(hyper).ingest(3, response, &mut full).unwrap();
         let prefix = records(full.as_bytes());
-        assert_eq!(prefix[1].0, tag::NO_NEW_STREAMS);
-        assert_eq!(prefix[2].0, tag::WAKE_AT);
+        // The head ends the request timeout, so no deadline follows the notice.
+        let tags: Vec<_> = prefix.iter().map(|r| r.0).collect();
+        assert_eq!(
+            tags,
+            [tag::STREAM_HEAD, tag::NO_NEW_STREAMS],
+            "hyper={hyper}"
+        );
         for close in [false, true] {
             let mut s = open_get(hyper);
-            // The head and one control slot fit, leaving no room for NO_NEW_STREAMS.
-            let mut room = vec![0; full.as_bytes().len() - 8];
+            // The head and one 16-byte control slot, 8 bytes more than the head and the notice.
+            let mut room = vec![0; full.as_bytes().len() + 8];
             let mut out = Fixed::new(&mut room);
             s.ingest(3, response, &mut out).unwrap();
-            assert_eq!(
-                records(out.as_bytes()),
-                [
+            // The fast path keeps the control slot free while the exchange is open, which blocks
+            // the notice. hyper has no timer left to keep it for, so the notice fits at once.
+            let first = if hyper {
+                prefix.clone()
+            } else {
+                vec![
                     prefix[0].clone(),
-                    (tag::WAKE_AT, 3u64.to_le_bytes().to_vec())
+                    (tag::WAKE_AT, 3u64.to_le_bytes().to_vec()),
                 ]
-            );
+            };
+            assert_eq!(records(out.as_bytes()), first, "hyper={hyper}");
             let mut retry = Reply::new();
             if close {
                 s.ingest(4, b"x", &mut retry).unwrap();
@@ -1692,7 +1701,8 @@ fn a_blocked_no_new_streams_retries_immediately_even_if_the_exchange_closes() {
             }
             assert_eq!(
                 crate::common::count(&records(retry.as_bytes()), tag::NO_NEW_STREAMS),
-                1
+                usize::from(!hyper),
+                "hyper={hyper}"
             );
             let mut later = Reply::new();
             s.timer(5, &mut later).unwrap();
@@ -1853,11 +1863,19 @@ fn non_head_emit_after_deadline_expires_exchange_before_late_response() {
     }
 }
 
-// Freed memory cannot be read back without `unsafe`, so this checks that the wipe on drop exists.
+// Freed memory cannot be read back without `unsafe`, so the wipe counts the zero bytes it leaves.
 #[test]
 fn partly_received_trailers_are_wiped_when_the_decoder_is_dropped() {
-    assert!(
-        include_str!("../dial.rs").contains("impl Drop for Chunked"),
+    const TRAILER: &[u8] = b"x-t: secret";
+    let mut s = open_get(false);
+    let mut answer = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n0\r\n".to_vec();
+    answer.extend_from_slice(TRAILER);
+    s.ingest(3, &answer, &mut Reply::new()).expect("ingest");
+    let _ = cost::take();
+    drop(s);
+    assert_eq!(
+        cost::take().wiped_trailer_bytes,
+        TRAILER.len() as u64,
         "a failed, timed out or reset exchange frees its trailer bytes unwiped"
     );
 }
@@ -1910,4 +1928,220 @@ fn q24_custody_dial_unique_duplicate_mixed_case_sealed_growth_and_partial_consum
             (8, ingest(&resp[48..])),
         ],
     );
+}
+
+// RFC 9112 section 6.3: a forwarded head never states a length `transfer-encoding` overrides.
+#[test]
+fn golden_an_answer_with_both_framings_loses_its_content_length() {
+    let get = req("GET", "/both");
+    let head_req = req("HEAD", "/both");
+    for (name, lines) in [
+        (
+            "length first",
+            "content-length: 3\r\nx-a: 1\r\ntransfer-encoding: chunked\r\nx-b: 2\r\n",
+        ),
+        (
+            "length last",
+            "x-a: 1\r\ntransfer-encoding: chunked\r\nx-b: 2\r\ncontent-length: 3\r\n",
+        ),
+        (
+            "two lengths",
+            "Content-Length: 3\r\nx-a: 1\r\ncontent-length: 4\r\nTransfer-Encoding: chunked\r\nx-a: 2\r\n",
+        ),
+    ] {
+        let answer = format!("HTTP/1.1 200 OK\r\n{lines}\r\n5\r\nhello\r\n0\r\n\r\n");
+        let mut out = Reply::new();
+        open_get(false)
+            .ingest(3, answer.as_bytes(), &mut out)
+            .expect("ingest");
+        let told = format!("{:?}", String::from_utf8_lossy(out.as_bytes()));
+        assert!(!told.contains("content-length"), "{name}: {told}");
+        golden(
+            name,
+            &[
+                (2, whole(&get)),
+                (3, ingest(answer.as_bytes())),
+                (4, whole(&get)),
+                (5, ingest(OK)),
+            ],
+        );
+        for (status, request) in [
+            ("204 No Content", &get),
+            ("304 Not Modified", &get),
+            ("200 OK", &head_req),
+        ] {
+            let answer = format!("HTTP/1.1 {status}\r\n{lines}\r\n");
+            golden(
+                &format!("{name}, {status}"),
+                &[
+                    (2, whole(request)),
+                    (3, ingest(answer.as_bytes())),
+                    (4, whole(&get)),
+                    (5, ingest(OK)),
+                ],
+            );
+        }
+    }
+}
+
+#[test]
+fn golden_a_bare_line_feed_in_the_trailers_is_refused() {
+    let get = req("GET", "/lf");
+    for (name, tail) in [
+        ("in place of the blank line", "0\r\n\n"),
+        ("at the end of a trailer", "0\r\nx-a: 1\n\r\nx-b: 2\r\n\r\n"),
+        ("after a trailer", "0\r\nx-a: 1\r\n\n"),
+    ] {
+        let answer =
+            format!("HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n2\r\nok\r\n{tail}");
+        golden(
+            name,
+            &[
+                (2, whole(&get)),
+                (3, ingest(answer.as_bytes())),
+                (4, Call::Timer),
+                (5, whole(&get)),
+                (6, Call::Timer),
+            ],
+        );
+    }
+}
+
+#[cfg(feature = "answer-slab")]
+#[test]
+fn a_dialled_answer_whose_names_collide_or_need_lowercasing_is_one_slab() {
+    let (a, b) = crate::common::colliding_names();
+    let answer = format!(
+        "HTTP/1.1 200 OK\r\n{a}: 1\r\nCF-RAY: r\r\n{b}: 2\r\nX-Stainless-Lang: rust\r\ncontent-length: 2\r\n\r\nok"
+    );
+    let mut out = Reply::new();
+    assert!(
+        open_get(false).try_ingest_slab(3, answer.as_bytes(), &mut out),
+        "a head with no repeated name was declined"
+    );
+    let mut got = records(out.as_bytes());
+    got.retain(|(t, _)| *t != tag::TAKEN);
+    let mut want = Reply::new();
+    open_get(true)
+        .ingest(3, answer.as_bytes(), &mut want)
+        .expect("hyper reads it");
+    assert_eq!(got, records(want.as_bytes()));
+
+    let repeated = b"HTTP/1.1 200 OK\r\nx-a: 1\r\nX-A: 2\r\ncontent-length: 2\r\n\r\nok";
+    assert!(!open_get(false).try_ingest_slab(3, repeated, &mut Reply::new()));
+}
+
+#[test]
+fn golden_trailers_around_the_size_limit() {
+    let get = req("GET", "/trailers");
+    // The limit counts every trailer byte and the blank line: `x-t: ` + value + CRLF + CRLF.
+    for (total, whole_answer) in [(16_383, true), (16_384, false)] {
+        let value = "v".repeat(total - 9);
+        let answer = format!(
+            "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n0\r\nx-t: {value}\r\n\r\n"
+        );
+        golden(
+            &format!("{total} trailer bytes"),
+            &[
+                (2, whole(&get)),
+                (3, ingest(answer.as_bytes())),
+                (4, Call::Timer),
+            ],
+        );
+        let mut out = Reply::new();
+        open_get(false)
+            .ingest(3, answer.as_bytes(), &mut out)
+            .expect("ingest");
+        let ended = records(out.as_bytes())
+            .iter()
+            .any(|(t, _)| *t == tag::STREAM_END);
+        assert_eq!(ended, whole_answer, "{total} trailer bytes");
+    }
+}
+
+#[test]
+fn golden_chunk_extensions_around_the_size_limit() {
+    let get = req("GET", "/extensions");
+    for (len, whole_answer) in [(16_383, true), (16_384, false)] {
+        let extension = "e".repeat(len);
+        let answer = format!(
+            "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n2;{extension}\r\nok\r\n0\r\n\r\n"
+        );
+        golden(
+            &format!("{len} extension bytes"),
+            &[
+                (2, whole(&get)),
+                (3, ingest(answer.as_bytes())),
+                (4, Call::Timer),
+            ],
+        );
+        let mut out = Reply::new();
+        open_get(false)
+            .ingest(3, answer.as_bytes(), &mut out)
+            .expect("ingest");
+        let ended = records(out.as_bytes())
+            .iter()
+            .any(|(t, _)| *t == tag::STREAM_END);
+        assert_eq!(ended, whole_answer, "{len} extension bytes");
+    }
+}
+
+#[test]
+fn an_oversized_sealed_query_is_refused_with_nothing_written() {
+    let too_long = head(&[
+        P::Method("GET"),
+        P::Path("/x"),
+        P::Authority("peer.test"),
+        P::SealedQuery("key", 1 << 20),
+    ]);
+    for hyper in [false, true] {
+        let mut out = Reply::new();
+        let mut s = if hyper {
+            ClientSession::begin_hyper_only("", false, Settings::default(), 1, &mut out)
+        } else {
+            ClientSession::begin("", false, Settings::default(), 1, &mut out)
+        }
+        .unwrap();
+        let mut answer = Reply::new();
+        let err = call_into(&mut s, 2, &whole(&too_long), &mut answer).unwrap_err();
+        assert_eq!(
+            err.code(),
+            busbar_plugin_sdk::fail::refused::R_INVALID,
+            "hyper={hyper}"
+        );
+        s.timer(3, &mut answer).unwrap();
+        assert!(
+            crate::common::written(&records(answer.as_bytes())).is_empty(),
+            "hyper={hyper}: the refused request reached the wire"
+        );
+    }
+}
+
+#[cfg(feature = "answer-slab")]
+#[test]
+fn a_head_the_slab_declines_is_parsed_once() {
+    for (name, answer) in [
+        ("chunked", CHUNKED),
+        ("trailers", TRAILED),
+        (
+            "a repeated name",
+            b"HTTP/1.1 200 OK\r\nx-a: 1\r\nx-a: 2\r\ncontent-length: 2\r\n\r\nok" as &[u8],
+        ),
+        (
+            "a body still to come",
+            b"HTTP/1.1 200 OK\r\ncontent-length: 20000\r\n\r\nstart",
+        ),
+    ] {
+        let mut s = open_get(false);
+        let _ = cost::take();
+        let mut got = Reply::new();
+        assert!(!s.try_ingest_slab(3, answer, &mut got), "{name}");
+        s.ingest(3, answer, &mut got).expect("ingest");
+        assert_eq!(cost::take().dialled_head_parses, 1, "{name}");
+        let mut want = Reply::new();
+        open_get(false)
+            .ingest(3, answer, &mut want)
+            .expect("ingest");
+        assert_eq!(records(got.as_bytes()), records(want.as_bytes()), "{name}");
+    }
 }

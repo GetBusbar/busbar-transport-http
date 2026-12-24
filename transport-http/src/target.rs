@@ -38,14 +38,25 @@ const LITERAL_ORIGIN_LUT: [bool; 256] = {
     while b < 256 {
         let c = b as u8;
         lut[b] = c.is_ascii_alphanumeric()
-            || matches!(c, b'/' | b'?' | b'&' | b'=' | b'-' | b'_' | b'~' | b':');
+            || matches!(
+                c,
+                b'/' | b'?' | b'&' | b'=' | b'-' | b'_' | b'~' | b':' | b'.'
+            );
         b += 1;
     }
     lut
 };
 
+// Only a path segment that is `.` or `..` is rewritten; any other dot is literal.
 fn literal_origin_form(target: &[u8]) -> bool {
-    target.first() == Some(&b'/') && target.iter().all(|&b| LITERAL_ORIGIN_LUT[usize::from(b)])
+    target.first() == Some(&b'/')
+        && target.iter().all(|&b| LITERAL_ORIGIN_LUT[usize::from(b)])
+        && !target
+            .split(|&b| b == b'?')
+            .next()
+            .unwrap_or_default()
+            .split(|&b| b == b'/')
+            .any(|segment| matches!(segment, b"." | b".."))
 }
 
 /// Normalize and percent-encode `target` in one pass without intermediate copies (queries may hold credentials).
